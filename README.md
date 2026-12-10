@@ -26,7 +26,7 @@ cargo build --release --locked
 ./target/release/tapshift
 ```
 
-Для Linux-адаптера нужны Wayland, Waydroid и GNU `timeout`. Интерфейс и веб-страница магазина также работают в X11. Отсутствие Android-среды видно в разделе Brawl Stars. Эта сборка не подготавливает потребительский Android с нуля.
+Для Linux-адаптера нужны Wayland, Waydroid и GNU `timeout`. Для пробуждения приостановленного контейнера используется `gdbus` (в Debian/Ubuntu входит в `libglib2.0-bin`). Интерфейс и веб-страница магазина также работают в X11. Отсутствие Android-среды видно в разделе Brawl Stars. Эта сборка не подготавливает потребительский Android с нуля.
 
 **Windows.** Для обычной сборки используйте Rust для Windows и инструменты C++ из Visual Studio Build Tools. В PowerShell выполните
 
