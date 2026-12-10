@@ -12,6 +12,9 @@ mod command;
 mod lifecycle;
 
 #[cfg(target_os = "linux")]
+mod presentation;
+
+#[cfg(target_os = "linux")]
 mod setup;
 
 #[cfg(target_os = "linux")]
@@ -22,6 +25,7 @@ mod linux {
         lifecycle::{
             Startup, lock_launcher, pause, require_wayland, session_manager_present, thaw, uid,
         },
+        presentation::{MULTI_WINDOWS, WindowSetup},
         setup,
     };
     use crate::game::BRAWL_STARS;
@@ -34,7 +38,6 @@ mod linux {
 
     const CLOCK: &str = "com.android.deskclock";
     const STORE: &str = "com.android.vending";
-    const WINDOWS_PROP: &str = "persist.waydroid.multi_windows";
     const READY_TIMEOUT: Duration = Duration::from_secs(90);
     const INSPECT_TIMEOUT: Duration = Duration::from_secs(12);
     const SOURCE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -198,7 +201,7 @@ mod linux {
         deadline: Instant,
     ) -> Result<Availability, String> {
         let store = listed(apps, STORE);
-        let windows = store && separate_windows(deadline)?;
+        let windows = store && WindowSetup::inspect(deadline)?.is_ready();
         let game = listed(apps, BRAWL_STARS.package);
         let installer = if game {
             AndroidUser::from_existing_transport(serial, deadline)
@@ -284,11 +287,11 @@ mod linux {
         if store {
             let _ = write!(
                 report,
-                "\nОтдельные окна: {}",
+                "\nОкно Waydroid: {}",
                 if windows {
-                    "включены"
+                    "настроено"
                 } else {
-                    "выключены"
+                    "требуется настройка"
                 }
             );
         }
@@ -410,10 +413,6 @@ mod linux {
         run("waydroid", &["prop", "get", name], deadline)
     }
 
-    fn separate_windows(deadline: Instant) -> Result<bool, String> {
-        property(WINDOWS_PROP, deadline).map(|value| value == "true")
-    }
-
     fn ready_packages(deadline: Instant) -> Result<String, String> {
         if run("waydroid", &["prop", "get", "sys.boot_completed"], deadline)? != "1" {
             return Err("Android ещё загружается.".into());
@@ -480,22 +479,17 @@ mod linux {
         Ok(())
     }
 
-    fn restart_for_windows(deadline: Instant) -> Result<ReadyApps, String> {
-        run("waydroid", &["prop", "set", WINDOWS_PROP, "true"], deadline)?;
-        if !separate_windows(deadline)? {
-            return Err("Waydroid не сохранил режим отдельных окон.".into());
-        }
+    fn restart_for_windows(setup: WindowSetup, deadline: Instant) -> Result<ReadyApps, String> {
+        setup.apply(deadline)?;
         run("waydroid", &["session", "stop"], deadline)?;
         while Instant::now() < deadline {
             if matches!(session(deadline)?, Session::Stopped) && !session_manager_present(deadline)?
             {
                 let apps = ready_apps(deadline)?;
-                if separate_windows(deadline)? {
+                if WindowSetup::inspect(deadline)?.is_ready() {
                     return Ok(apps);
                 }
-                return Err(
-                    "Режим отдельных окон Waydroid не сохранился после перезапуска.".into(),
-                );
+                return Err("Настройка окна Waydroid не сохранилась после перезапуска.".into());
             }
             pause(deadline);
         }
@@ -508,7 +502,8 @@ mod linux {
         if !listed(&apps.list, STORE) {
             return Err("В этой среде Waydroid нет запускаемого Google Play.".into());
         }
-        if !separate_windows(deadline)? {
+        let setup = WindowSetup::inspect(deadline)?;
+        if !setup.is_ready() {
             let started_here = apps
                 .startup
                 .as_ref()
@@ -516,7 +511,7 @@ mod linux {
             if !enable_windows && !started_here {
                 return Ok(PlayOpen::NeedsWindows);
             }
-            apps = restart_for_windows(deadline)?;
+            apps = restart_for_windows(setup, deadline)?;
             if !listed(&apps.list, STORE) {
                 return Err("После перезапуска Waydroid не нашёл Google Play.".into());
             }
@@ -539,8 +534,8 @@ mod linux {
         if !listed(&apps.list, BRAWL_STARS.package) {
             return Err("Brawl Stars отсутствует. Установите игру через Google Play.".into());
         }
-        if !separate_windows(deadline)? {
-            return Err("Включите отдельные окна Waydroid в разделе Google Play.".into());
+        if !WindowSetup::inspect(deadline)?.is_ready() {
+            return Err("Настройте окно Waydroid в разделе Google Play.".into());
         }
         let unverified =
             "TapShift не смог подтвердить источник установки. Откройте Brawl Stars в Google Play.";
@@ -588,7 +583,7 @@ mod linux {
         if listed(&apps.list, STORE) || !listed(&apps.list, CLOCK) {
             return Err("Для пробы нужен образ VANILLA с системными часами".into());
         }
-        if !separate_windows(deadline)? {
+        if property(MULTI_WINDOWS, deadline)? != "true" {
             return Err("Для пробы требуется режим отдельных окон Waydroid".into());
         }
         launch_package(CLOCK, apps.serial.as_deref(), deadline)?;

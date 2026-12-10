@@ -124,7 +124,7 @@ pub fn inspect() -> Result<Status, String> {
                         ("Android указал Google Play как установщик игры.", true)
                     }
                     GameState::Play => (
-                        "Игра установлена. Включите отдельные окна в разделе Google Play.",
+                        "Игра установлена. Настройте окно Waydroid в разделе Google Play.",
                         false,
                     ),
                     GameState::Unverified => (
@@ -193,7 +193,7 @@ fn open_pc_store(enable_windows: bool) -> Result<&'static str, String> {
             Ok("Запрос на открытие Google Play передан. В магазине найдите Brawl Stars.")
         }
         runtime::PlayOpen::NeedsWindows => Err(
-            "Включите отдельные окна кнопкой в TapShift или командой tapshift store --enable-windows."
+            "Настройте окно Waydroid в TapShift или командой tapshift store --enable-windows."
                 .into(),
         ),
     }

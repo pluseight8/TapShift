@@ -265,7 +265,7 @@ impl App {
             }),
             #[cfg(target_os = "linux")]
             (Page::Play, Action::EnablePlayWindows) => {
-                Some("Перезапускаем Android и открываем Google Play…")
+                Some("Настраиваем окно и перезапускаем Android…")
             }
             (Page::Play, action) if action.opens_store() => Some(if slow {
                 "Ждём ответа магазина…"
@@ -494,7 +494,7 @@ impl App {
             Some(Store::EnableWindows) => {
                 ui.label("Текущая сессия Android будет перезапущена.");
                 Some((
-                    "Включить отдельные окна и открыть Play",
+                    "Настроить окно Waydroid и открыть Play",
                     Action::EnablePlayWindows,
                 ))
             }

@@ -21,7 +21,7 @@ TapShift — Same game. New platform.
 tapshift                   Открыть окно TapShift
 tapshift launch            Запросить запуск установленной Brawl Stars
 tapshift store             Открыть Google Play для этой платформы
-tapshift store --enable-windows  Включить отдельные окна Waydroid и открыть Google Play
+tapshift store --enable-windows  Применить настройки окна Waydroid и открыть Google Play
 tapshift doctor            Проверить состояние Android-среды
 tapshift pc start          Загрузить Android в подготовленном Waydroid
 tapshift pc setup          Подготовить Android с Google Apps через Waydroid
