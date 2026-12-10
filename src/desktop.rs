@@ -1,11 +1,83 @@
-use crate::official;
 #[cfg(target_os = "linux")]
 use crate::runtime;
+use crate::{official, phone};
 
 pub struct Status {
     pub game: String,
     pub launch_label: Option<&'static str>,
     pub local_store: bool,
+    pub phone_setup: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Desktop,
+    Phone,
+}
+
+impl Target {
+    pub fn inspect(self) -> Result<Status, String> {
+        match self {
+            Self::Desktop => inspect(),
+            Self::Phone => inspect_phone(),
+        }
+    }
+
+    pub fn launch(self) -> Result<(), String> {
+        match self {
+            Self::Desktop => launch(),
+            Self::Phone => phone::launch(),
+        }
+    }
+
+    pub fn open_store(self) -> Result<(), String> {
+        match self {
+            Self::Desktop => local_store(),
+            Self::Phone => phone::open_store(),
+        }
+    }
+}
+
+fn inspect_phone() -> Result<Status, String> {
+    use phone::{Availability, GameState};
+    Ok(match phone::availability()? {
+        Availability::NeedsTools(reason) => Status {
+            game: reason,
+            launch_label: None,
+            local_store: false,
+            phone_setup: true,
+        },
+        Availability::Connected { store, game } => {
+            let (message, launch_label) = if !store {
+                ("На телефоне нет доступного приложения Google Play.", None)
+            } else {
+                match game {
+                    GameState::Uninstalled => (
+                        "Установите Brawl Stars через Google Play на телефоне.",
+                        None,
+                    ),
+                    GameState::FromPlay => (
+                        "Brawl Stars установлена через Google Play. Для игры используйте экран телефона.",
+                        Some("Запустить и вывести экран"),
+                    ),
+                    GameState::OtherSource => (
+                        "Android сообщает другой источник установки. Нужна версия из Google Play.",
+                        None,
+                    ),
+                    GameState::UnknownSource => (
+                        "Android не подтвердил установку Brawl Stars через Google Play.",
+                        None,
+                    ),
+                }
+            };
+            Status {
+                game: message.into(),
+                launch_label,
+                local_store: store,
+                phone_setup: false,
+            }
+        }
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -17,6 +89,7 @@ pub fn inspect() -> Result<Status, String> {
                 .into(),
             launch_label: Some("Открыть Brawl Stars"),
             local_store: true,
+            phone_setup: false,
         },
         Availability::Running { store, game } => {
             let (message, ready) = if !store {
@@ -42,6 +115,7 @@ pub fn inspect() -> Result<Status, String> {
                 game: message.into(),
                 launch_label: ready.then_some("Запустить Brawl Stars"),
                 local_store: store,
+                phone_setup: false,
             }
         }
     })
@@ -56,6 +130,7 @@ pub fn inspect() -> Result<Status, String> {
         }.into(),
         launch_label: found.then_some("Запустить Brawl Stars"),
         local_store: false,
+        phone_setup: false,
     })
 }
 

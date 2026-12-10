@@ -1,7 +1,8 @@
 use crate::{
     controls::Controls,
-    desktop,
+    desktop::{self, Target},
     game::BRAWL_STARS,
+    phone, settings,
     theme::{self, Appearance, Palette, heading},
 };
 use eframe::egui::{self, Align, Button, Frame, Layout, Margin, RichText, Stroke, pos2, vec2};
@@ -36,19 +37,21 @@ enum Action {
     #[cfg(windows)]
     OpenWindowsStore,
     OpenStore,
+    PreparePhone,
     Inspect,
     LaunchGame,
 }
 
 impl Action {
-    fn run(self) -> Result<Outcome, String> {
+    fn run(self, target: Target) -> Result<Outcome, String> {
         match self {
             Self::OpenWeb => desktop::open_web().map(|()| Outcome::WebOpened),
             #[cfg(windows)]
             Self::OpenWindowsStore => desktop::open_windows_store().map(|()| Outcome::WebOpened),
-            Self::OpenStore => desktop::local_store().map(|()| Outcome::StoreOpened),
-            Self::Inspect => desktop::inspect().map(Outcome::Inspected),
-            Self::LaunchGame => desktop::launch().map(|()| Outcome::LaunchRequested),
+            Self::OpenStore => target.open_store().map(|()| Outcome::StoreOpened),
+            Self::PreparePhone => phone::prepare().map(|()| Outcome::PhonePrepared),
+            Self::Inspect => target.inspect().map(Outcome::Inspected),
+            Self::LaunchGame => target.launch().map(|()| Outcome::LaunchRequested),
         }
     }
 
@@ -65,6 +68,7 @@ impl Action {
 enum Outcome {
     WebOpened,
     StoreOpened,
+    PhonePrepared,
     Inspected(desktop::Status),
     LaunchRequested,
 }
@@ -92,6 +96,7 @@ impl Notice {
 
 struct App {
     page: Page,
+    target: Target,
     appearance: Appearance,
     appearance_error: Option<String>,
     controls: Option<Controls>,
@@ -100,6 +105,7 @@ struct App {
     status_error: Option<String>,
     pending: Option<Pending>,
     inspect_when_idle: bool,
+    mirror_running: bool,
     store_notice: Option<Notice>,
     game_notice: Option<Notice>,
     focused: bool,
@@ -116,6 +122,10 @@ impl App {
         }
         let mut app = Self {
             page: Page::Play,
+            target: match settings::read("target").as_deref().map(str::trim) {
+                Ok("phone") => Target::Phone,
+                _ => Target::Desktop,
+            },
             appearance,
             appearance_error,
             controls: None,
@@ -124,6 +134,7 @@ impl App {
             status_error: None,
             pending: None,
             inspect_when_idle: false,
+            mirror_running: false,
             store_notice: None,
             game_notice: None,
             focused: true,
@@ -145,10 +156,11 @@ impl App {
         }
         let (sender, receiver) = mpsc::channel();
         let wake = ctx.clone();
+        let target = self.target;
         let task = thread::Builder::new()
             .name("tapshift-desktop-action".into())
             .spawn(move || {
-                let result = catch_unwind(|| action.run())
+                let result = catch_unwind(|| action.run(target))
                     .unwrap_or_else(|_| Err("Действие прервано. Попробуйте ещё раз.".into()));
                 let _ = sender.send(result);
                 wake.request_repaint();
@@ -182,7 +194,9 @@ impl App {
         // Refresh the inventory, leaving a second launch up to the user.
         let failed_start =
             matches!(action, Action::LaunchGame | Action::OpenStore) && result.is_err();
-        let refresh = std::mem::take(&mut self.inspect_when_idle) || failed_start;
+        let refresh = std::mem::take(&mut self.inspect_when_idle)
+            || failed_start
+            || matches!(&result, Ok(Outcome::PhonePrepared));
         self.pending = None;
         self.complete(action, result);
         if refresh {
@@ -196,14 +210,28 @@ impl App {
                 self.store_notice = Some(Notice::Info("Запрос передан системному браузеру."));
             }
             Ok(Outcome::StoreOpened) => {
-                self.store_notice = Some(Notice::Info("Запрос передан Google Play."));
+                self.store_notice = Some(Notice::Info(if self.target == Target::Phone {
+                    "Google Play открыт на телефоне. Продолжите установку там."
+                } else {
+                    "Запрос передан Google Play."
+                }));
+            }
+            Ok(Outcome::PhonePrepared) => {
+                self.status = None;
+                self.store_notice = Some(Notice::Info("Инструменты USB готовы."));
             }
             Ok(Outcome::Inspected(status)) => {
                 self.status = Some(status);
                 self.status_error = None;
             }
             Ok(Outcome::LaunchRequested) => {
-                self.game_notice = Some(Notice::Info("Запрос запуска передан игровой среде."));
+                self.game_notice = Some(Notice::Info(match self.target {
+                    Target::Phone => {
+                        self.mirror_running = true;
+                        "Процесс трансляции запущен. Управление остаётся на телефоне."
+                    }
+                    Target::Desktop => "Запрос запуска передан игровой среде.",
+                }));
             }
             Err(error) => match action {
                 Action::LaunchGame => self.game_notice = Some(Notice::Error(error)),
@@ -220,6 +248,7 @@ impl App {
         let pending = self.pending.as_ref()?;
         let slow = pending.started.elapsed() >= WAIT_NOTICE;
         match (page, pending.action) {
+            (_, Action::PreparePhone) => Some("Загружаем и проверяем инструменты USB…"),
             (Page::Play, action) if action.opens_store() => Some(if slow {
                 "Ждём ответа магазина…"
             } else {
@@ -374,6 +403,43 @@ impl App {
             }
         });
         ui.separator();
+        ui.add_enabled_ui(self.pending.is_none(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (target, label) in [
+                    (Target::Desktop, "Среда ПК"),
+                    (Target::Phone, "Телефон по USB"),
+                ] {
+                    if ui.selectable_label(self.target == target, label).clicked()
+                        && self.target != target
+                    {
+                        self.select_target(target, ui.ctx());
+                    }
+                }
+            });
+        });
+    }
+
+    fn select_target(&mut self, target: Target, ctx: &egui::Context) {
+        if self.target == Target::Phone {
+            phone::close_mirror();
+            self.mirror_running = false;
+        }
+        self.target = target;
+        self.status = None;
+        self.status_error = None;
+        self.store_notice = None;
+        self.game_notice = None;
+        self.hide_controls();
+        let saved = match target {
+            Target::Desktop => "desktop\n",
+            Target::Phone => "phone\n",
+        };
+        if let Err(error) = settings::write("target", saved) {
+            self.store_notice = Some(Notice::Error(format!(
+                "Не удалось сохранить выбор среды. {error}"
+            )));
+        }
+        self.request(Action::Inspect, ctx);
     }
 
     fn store(&mut self, ui: &mut egui::Ui, colors: &Palette) {
@@ -384,7 +450,9 @@ impl App {
             let local = self.status.as_ref().is_some_and(|s| s.local_store);
             let busy = self.pending.is_some();
             ui.add_space(5.0);
-            if local {
+            if self.target == Target::Phone {
+                self.phone_store_actions(ui, colors);
+            } else if local {
                 ui.label("Войдите в Google Play, чтобы установить или обновить игру.");
                 ui.horizontal_wrapped(|ui| {
                     if primary(ui, !busy, "Открыть Google Play", colors) {
@@ -420,6 +488,33 @@ impl App {
                 notice.show(ui, colors);
             }
         });
+    }
+
+    fn phone_store_actions(&mut self, ui: &mut egui::Ui, colors: &Palette) {
+        let busy = self.pending.is_some();
+        if let Some(error) = &self.status_error {
+            ui.label(error);
+        }
+        if let Some(status) = &self.status {
+            if status.phone_setup {
+                ui.label("Для трансляции TapShift загрузит официальный пакет scrcpy.");
+                if primary(ui, !busy, "Подготовить USB-трансляцию", colors) {
+                    self.request(Action::PreparePhone, ui.ctx());
+                }
+            } else if status.local_store {
+                ui.label(
+                    "Войдите в Google Play на телефоне. TapShift выводит экран после запуска игры.",
+                );
+                if primary(ui, !busy, "Открыть Play на телефоне", colors) {
+                    self.request(Action::OpenStore, ui.ctx());
+                }
+            } else {
+                ui.label(&status.game);
+            }
+        }
+        if secondary(ui, !busy, "Проверить подключение") {
+            self.request(Action::Inspect, ui.ctx());
+        }
     }
 
     fn hide_controls(&mut self) {
@@ -470,6 +565,9 @@ impl App {
                 notice.show(ui, colors);
             }
         });
+        if self.target == Target::Phone {
+            return;
+        }
         ui.add_space(8.0);
         let label = if self.controls_open {
             "Закрыть проверку управления"
@@ -527,6 +625,17 @@ fn primary(ui: &mut egui::Ui, enabled: bool, label: &str, colors: &Palette) -> b
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.receive(ctx);
+        if self.mirror_running {
+            if let Some(result) = phone::poll_mirror() {
+                self.mirror_running = false;
+                self.game_notice = Some(match result {
+                    Ok(()) => Notice::Info("Трансляция завершена."),
+                    Err(error) => Notice::Error(error),
+                });
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(750));
+            }
+        }
         let focused = ctx.input(|input| input.focused);
         if focused && !self.focused && self.page == Page::Game {
             self.request(Action::Inspect, ctx);
@@ -578,6 +687,12 @@ impl eframe::App for App {
                     );
                 });
             });
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        phone::close_mirror();
     }
 }
 

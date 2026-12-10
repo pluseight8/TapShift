@@ -46,11 +46,21 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libwayland-dev libudev-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libwayland-dev libudev-dev libvulkan-dev pkg-config
       - run: cargo fmt --all --check
       - run: cargo clippy --release --locked --all-targets -- -D warnings
       - run: cargo test --release --locked
       - run: cargo build --release --locked
+      - name: Prepare the official USB bundle in a fresh profile
+        run: |
+          export XDG_DATA_HOME="$RUNNER_TEMP/tapshift-usb-smoke"
+          target/release/tapshift phone prepare
+          "$XDG_DATA_HOME/TapShift/phone/scrcpy-linux-x86_64-v5.0.1/scrcpy" --version
+      - name: Test Android measurement tools
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: cc -fsyntax-only -Wall -Wextra -Werror tools/android-probe/vk_probe.c &&
+          python3 -m unittest discover -s tools -p 'test_measure_android.py' -v
       - name: Build AppImage and check the packaged executable
         run: |
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
@@ -74,6 +84,14 @@ jobs:
           persist-credentials: false
       - run: cargo clippy --release --locked --all-targets --all-features -- -D warnings
       - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Prepare the official USB bundle in a fresh profile
+        shell: pwsh
+        run: |
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'tapshift-usb-smoke'
+          & target/release/tapshift.exe phone prepare
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $env:LOCALAPPDATA 'TapShift/phone/scrcpy-win64-v5.0.1/scrcpy.exe') --version
       - run: cargo build --release --locked --features windows-gui
       - name: Build and verify Windows Setup
         shell: pwsh

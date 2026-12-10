@@ -1,0 +1,46 @@
+{
+  "android_release": "13",
+  "android_api": "33",
+  "abi": "x86_64,x86",
+  "surfaceflinger_gles": "GLES: Mesa, virgl (Mesa Intel(R) Arc(tm) B390 (PTL)), OpenGL ES 3.2 Mesa 26.0.8",
+  "surfaceflinger_software_markers": [],
+  "guest_vulkan": {
+    "loader_api_version": "1.3.0",
+    "devices": [],
+    "incomplete_device_entries": 1
+  },
+  "workload": {
+    "app_gles": {
+      "display": "1280x768@120.00001",
+      "vendor": "Mesa",
+      "renderer": "virgl (Mesa Intel(R) Arc(tm) B390 (PTL))",
+      "version": "OpenGL ES 3.2 Mesa 26.0.8",
+      "size": "424x597"
+    },
+    "app_software_markers": [],
+    "draw_callbacks": {
+      "count": 1802,
+      "elapsed_seconds": 15.005,
+      "callbacks_per_second": 120.023,
+      "retained_intervals": 1801,
+      "interval_ms": {
+        "p50": 8.323,
+        "p95": 8.717,
+        "max": 24.768
+      }
+    },
+    "input_ms": {},
+    "surfaceflinger": {
+      "layer": "TID:34#io.github.pluseight8.tapshiftprobe/io.github.pluseight8.tapshiftprobe.ProbeActivity(BLAST)#126",
+      "refresh_period_ms": 8.333,
+      "present_interval_ms": {
+        "count": 1798,
+        "min": 1.787,
+        "p50": 8.334,
+        "p95": 8.392,
+        "max": 17.133
+      },
+      "error": null
+    }
+  }
+}

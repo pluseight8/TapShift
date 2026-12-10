@@ -8,6 +8,7 @@ mod controls;
 mod desktop;
 mod game;
 mod official;
+mod phone;
 mod runtime;
 mod settings;
 mod theme;
@@ -22,6 +23,8 @@ tapshift launch            Запросить запуск установлен�
 tapshift store             Открыть Google Play для этой платформы
 tapshift doctor            Проверить состояние Android-среды
 tapshift probe             Запустить системное приложение в подготовленном Waydroid
+tapshift phone prepare     Подготовить инструменты Android по USB
+tapshift phone doctor      Проверить Android по USB
 tapshift --version         Версия программы
 tapshift --help            Справка";
 
@@ -37,6 +40,12 @@ fn main() -> ExitCode {
         }
         [arg] if arg == "doctor" => Ok(runtime::report()),
         [arg] if arg == "probe" => runtime::run_probe(),
+        [phone, action] if phone == "phone" && action == "prepare" => {
+            phone::prepare().map(|()| "Инструменты Android по USB готовы.".into())
+        }
+        [phone, action] if phone == "phone" && action == "doctor" => {
+            desktop::Target::Phone.inspect().map(|status| status.game)
+        }
         [arg] if arg == "--help" || arg == "-h" => Ok(HELP.to_string()),
         [arg] if arg == "--version" || arg == "-V" => {
             Ok(format!("TapShift {}", env!("CARGO_PKG_VERSION")))

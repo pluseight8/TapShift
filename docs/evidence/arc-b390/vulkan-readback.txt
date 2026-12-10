@@ -1,0 +1,5 @@
+device=Virtio-GPU Venus (Intel(R) Arc(tm) B390 (PTL))
+vendor_id=32902
+device_id=45184
+vulkan=1.4.334
+readback=4096 bytes match vkCmdFillBuffer pattern
