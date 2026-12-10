@@ -28,8 +28,13 @@ tapshift pc setup          Подготовить Android с Google Apps чер�
 tapshift pc check-arm64    Выполнить ARM64-пробу в активной сессии Waydroid
 tapshift pc arm64 prepare  Подготовить отдельный профиль Android 17
 tapshift pc arm64 start    Запустить Android 17 и открыть его окно
+tapshift pc arm64 start --headless  Дождаться загрузки Android 17 без окна
 tapshift pc arm64 status   Состояние отдельного профиля Android 17
 tapshift pc arm64 stop     Остановить отдельный профиль Android 17
+tapshift pc arm64 stop PROFILE  Остановить указанный профиль Android 17
+tapshift pc arm64 update   Проверить версию образа и подготовить обновление
+tapshift pc arm64 repair   Подготовить чистый профиль, сохранив прежние диски
+tapshift pc arm64 profiles Показать сохранённые профили Android 17
 tapshift pc arm64 rollback Остановить профиль и убрать его из TapShift, сохранив данные
 tapshift pc arm64 restore PROFILE  Вернуть сохранённый профиль Android 17
 tapshift probe             Запустить системное приложение в подготовленном Waydroid
@@ -59,8 +64,17 @@ fn main() -> ExitCode {
             runtime::arm64::dispatch(action, None)
         }
         #[cfg(target_os = "linux")]
-        [pc, arm64, action, profile] if pc == "pc" && arm64 == "arm64" && action == "restore" => {
-            runtime::arm64::dispatch(action, profile.to_str())
+        [pc, arm64, action, detail]
+            if pc == "pc"
+                && arm64 == "arm64"
+                && (action == "restore"
+                    || action == "stop"
+                    || (action == "start" && detail == "--headless")) =>
+        {
+            detail
+                .to_str()
+                .ok_or_else(|| "Ожидался идентификатор профиля или параметр в UTF-8.".to_owned())
+                .and_then(|detail| runtime::arm64::dispatch(action, Some(detail)))
         }
         [arg] if arg == "probe" => runtime::run_probe(),
         [phone, action] if phone == "phone" && action == "prepare" => {

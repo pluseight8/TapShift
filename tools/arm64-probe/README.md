@@ -29,10 +29,11 @@ ANDROID_NDK_HOME=/path/to/android-ndk-r29 bash tools/arm64-probe/build.sh /tmp/t
 adb -s "$SERIAL" install /tmp/tapshift-arm64-probe.apk
 adb -s "$SERIAL" shell am instrument -w -e gpu gles io.github.pluseight8.tapshiftarm64/.Arm64Probe
 adb -s "$SERIAL" shell am instrument -w -e gpu vulkan io.github.pluseight8.tapshiftarm64/.Arm64Probe
+adb -s "$SERIAL" shell am instrument -w -e gpu vulkan -e cpu_prefill true io.github.pluseight8.tapshiftarm64/.Arm64Probe
 adb -s "$SERIAL" uninstall io.github.pluseight8.tapshiftarm64
 ```
 
 - **GLES** создаёт EGL pbuffer, записывает цвет в четыре пикселя и сверяет 16 байт через `glReadPixels`. Вывод содержит названия поставщика и рендерера и версию GLES. Программа сообщает ошибку при обнаружении известного программного рендерера.
-- **Vulkan** выбирает встроенный или дискретный GPU, выполняет `vkCmdFillBuffer`, ждёт fence и сверяет 4096 байт. Вывод содержит имя устройства, его тип, идентификаторы и версию API. Ошибка выбора устройства включает имя обнаруженного программного рендерера, когда оно доступно.
+- **Vulkan** выбирает встроенный или дискретный GPU, выполняет `vkCmdFillBuffer`, ждёт fence и сверяет по 4096 байт для двух разных шаблонов. По умолчанию память отображается на CPU после GPU-команды. С `-e cpu_prefill true` CPU записывает инвертированный шаблон перед GPU-командой, после чего проба снова отображает буфер и сверяет все слова. При несовпадении выводятся индекс первого слова, полученное и ожидаемое значения.
 
 Каждая графическая проба выполняется отдельной Android-командой. Успех подтверждает выполнение конкретной операции через ARM64 в этой среде. Статус Google Play, игровой FPS и задержка измеряются отдельно.

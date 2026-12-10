@@ -8,7 +8,8 @@ enum { READBACK_BYTES = 4096 };
 static
 #endif
 VkResult tapshift_vk_readback(VkPhysicalDevice gpu, uint32_t family, uint32_t pattern,
-                             const char **failure, bool *pending) {
+                             bool prefill, const char **failure, bool *pending,
+                             uint32_t *bad_index, uint32_t *actual) {
     VkDevice device = VK_NULL_HANDLE;
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory storage = VK_NULL_HANDLE;
@@ -20,6 +21,7 @@ VkResult tapshift_vk_readback(VkPhysicalDevice gpu, uint32_t family, uint32_t pa
     VkResult result;
     *failure = NULL;
     *pending = false;
+    *bad_index = UINT32_MAX;
 
 #define CHECK_VK(call) do { \
     result = call; \
@@ -71,12 +73,14 @@ VkResult tapshift_vk_readback(VkPhysicalDevice gpu, uint32_t family, uint32_t pa
     };
     CHECK_VK(vkAllocateMemory(device, &allocation, 0, &storage));
     CHECK_VK(vkBindBufferMemory(device, buffer, storage, 0));
-    CHECK_VK(vkMapMemory(device, storage, 0, READBACK_BYTES, 0, &mapped));
-    uint32_t *words = mapped;
-    for (unsigned i = 0; i < READBACK_BYTES / sizeof *words; ++i) {
-        words[i] = ~pattern;
+    if (prefill) {
+        CHECK_VK(vkMapMemory(device, storage, 0, READBACK_BYTES, 0, &mapped));
+        volatile uint32_t *words = mapped;
+        for (unsigned i = 0; i < READBACK_BYTES / sizeof *words; ++i) {
+            words[i] = ~pattern;
+        }
+        vkUnmapMemory(device, storage);
     }
-    vkUnmapMemory(device, storage);
 
     const VkCommandPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family,
@@ -109,9 +113,12 @@ VkResult tapshift_vk_readback(VkPhysicalDevice gpu, uint32_t family, uint32_t pa
     *pending = false;
 
     CHECK_VK(vkMapMemory(device, storage, 0, READBACK_BYTES, 0, &mapped));
-    words = mapped;
+    const volatile uint32_t *words = mapped;
     for (unsigned i = 0; i < READBACK_BYTES / sizeof *words; ++i) {
-        if (words[i] != pattern) {
+        uint32_t value = words[i];
+        if (value != pattern) {
+            *bad_index = i;
+            *actual = value;
             *failure = "Vulkan readback differs from the vkCmdFillBuffer pattern";
             result = VK_ERROR_UNKNOWN;
             break;
@@ -215,7 +222,9 @@ __attribute__((noreturn)) void probe(void) {
     }
     const char *failure;
     bool pending;
-    VkResult result = tapshift_vk_readback(gpu, family, pattern, &failure, &pending);
+    uint32_t bad_index, actual;
+    VkResult result = tapshift_vk_readback(gpu, family, pattern, false, &failure, &pending,
+                                          &bad_index, &actual);
     expect(result, failure);
     vkDestroyInstance(instance, 0);
     print("readback=4096 bytes match vkCmdFillBuffer pattern\n");

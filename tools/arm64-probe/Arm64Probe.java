@@ -20,7 +20,7 @@ public final class Arm64Probe extends Instrumentation {
 
     private static native long fold(long seed, int rounds);
     private static native boolean glesReadback(Bundle result);
-    private static native boolean vulkanReadback(Bundle result);
+    private static native boolean vulkanReadback(Bundle result, boolean prefill);
 
     private static long reference(long seed, int rounds) {
         long state = seed;
@@ -83,7 +83,8 @@ public final class Arm64Probe extends Instrumentation {
                 throw new IllegalStateException("Expected a 64-bit process");
             }
             System.loadLibrary("tapshift_arm64_" + gpu);
-            passed = gpu.equals("gles") ? glesReadback(result) : vulkanReadback(result);
+            boolean prefill = Boolean.parseBoolean(options.getString("cpu_prefill", "false"));
+            passed = gpu.equals("gles") ? glesReadback(result) : vulkanReadback(result, prefill);
         } catch (RuntimeException | LinkageError error) {
             result.putString(gpu + "_error", error.toString());
         }

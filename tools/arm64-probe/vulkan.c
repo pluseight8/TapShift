@@ -5,7 +5,8 @@
 #include <vulkan/vulkan.h>
 
 VkResult tapshift_vk_readback(VkPhysicalDevice gpu, uint32_t family, uint32_t pattern,
-                             const char **failure, bool *pending);
+                             bool prefill, const char **failure, bool *pending,
+                             uint32_t *bad_index, uint32_t *actual);
 
 static bool transfer_family(VkPhysicalDevice device, uint32_t *family) {
     uint32_t count = 0;
@@ -26,7 +27,7 @@ static bool transfer_family(VkPhysicalDevice device, uint32_t *family) {
 
 JNIEXPORT jboolean JNICALL
 Java_io_github_pluseight8_tapshiftarm64_Arm64Probe_vulkanReadback(
-    JNIEnv *env, jclass type, jobject bundle) {
+    JNIEnv *env, jclass type, jobject bundle, jboolean prefill) {
     (void)type;
     jmethodID put = bundle_put_string(env, bundle);
     if (!put) {
@@ -107,7 +108,24 @@ Java_io_github_pluseight8_tapshiftarm64_Arm64Probe_vulkanReadback(
              VK_API_VERSION_MINOR(properties.apiVersion), VK_API_VERSION_PATCH(properties.apiVersion));
     result_string(env, bundle, put, "vulkan_version", detail);
 
-    status = tapshift_vk_readback(gpu, family, 0x1674ab3e, &failure, &pending);
+    const uint32_t patterns[] = {0x29b07a4d, 0x1674ab3e};
+    size_t i = 0;
+    for (; i < sizeof patterns / sizeof *patterns; ++i) {
+        uint32_t bad_index, actual;
+        status = tapshift_vk_readback(gpu, family, patterns[i], prefill == JNI_TRUE,
+                                      &failure, &pending, &bad_index, &actual);
+        if (status != VK_SUCCESS) {
+            if (bad_index != UINT32_MAX) {
+                snprintf(detail, sizeof detail, "%u: actual=0x%08x expected=0x%08x",
+                         bad_index, actual, patterns[i]);
+                result_string(env, bundle, put, "vulkan_first_mismatch", detail);
+            }
+            break;
+        }
+    }
+    snprintf(detail, sizeof detail, "%zu", i);
+    result_string(env, bundle, put, "vulkan_patterns_passed", detail);
+    result_string(env, bundle, put, "vulkan_cpu_prefill", prefill == JNI_TRUE ? "true" : "false");
     if (status == VK_SUCCESS) {
         result_string(env, bundle, put, "vulkan_readback", "4096");
     }

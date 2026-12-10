@@ -5,8 +5,9 @@ use std::{
     env,
     ffi::OsStr,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -16,8 +17,10 @@ use std::{
 const IMAGE: &str = "guesthouse-android-17-2026-11-23.qcow2";
 const IMAGE_HASH: &str = "d547bda57a11624e201bd6c4ea50f3e8da3f63997d5a2ffb575220050ec10917";
 const IMAGE_SIZE: u64 = 1_375_578_112;
+const LEGACY_IMAGE_HASH: &str = "d547bda57a11624e201bd6c4ea50f3e8da3f63997d5a2ffb575220050ec10917";
+const BOOT_TIMEOUT: Duration = Duration::from_secs(180);
 
-pub fn dispatch(action: &OsStr, archived: Option<&str>) -> Result<String, String> {
+pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> {
     if env::consts::ARCH != "x86_64" {
         return Err("Этот профиль Android 17 предназначен для Linux x86-64 с KVM.".into());
     }
@@ -27,20 +30,51 @@ pub fn dispatch(action: &OsStr, archived: Option<&str>) -> Result<String, String
         Instant::now() + Duration::from_secs(2),
     )?;
     let root = data_root()?;
-    let profile = read_profile(&root)?;
-    match (action.to_str(), profile) {
+    let action = action.to_str();
+    if action == Some("stop")
+        && let Some(name) = detail
+    {
+        let profile = saved_profile(&root, name)?;
+        return vm(&profile, &host_runtime, &["stop", &machine_id(&profile)]);
+    }
+    let profile = read_profile(&root);
+    if action == Some("profiles") {
+        return list_profiles(&root, profile.as_ref().ok().and_then(Option::as_deref));
+    }
+    let recovering = matches!(action, Some("restore" | "repair")) && profile.is_err();
+    let profile = if recovering { None } else { profile? };
+    match (action, profile) {
         (Some("prepare"), None) => prepare(&root, &host_runtime),
-        (Some("prepare"), Some(_)) => {
+        (Some("prepare"), Some(profile)) => {
+            inspect_disks(&profile)?;
             Ok("Профиль готов. Запуск через tapshift pc arm64 start.".into())
         }
+        (Some("update"), Some(profile)) => {
+            inspect_disks(&profile)?;
+            if image_hash(&profile)? == IMAGE_HASH {
+                return Ok("Уже установлен образ из этой версии TapShift.".into());
+            }
+            replace_profile(&root, &host_runtime, Some(&profile))
+        }
+        (Some("update"), None) => Err("Подготовьте профиль командой tapshift pc arm64 prepare.".into()),
+        (Some("repair"), profile) => replace_profile(&root, &host_runtime, profile.as_deref()),
         (Some("status"), None) => Ok("Профиль Android 17 не подготовлен.".into()),
         (Some("start"), Some(profile)) => {
-            lifecycle::require_wayland()?;
+            inspect_disks(&profile)?;
+            let headless = detail == Some("--headless");
+            if !headless {
+                lifecycle::require_wayland()?;
+            }
             vm(&profile, &host_runtime, &["start", &machine_id(&profile)])?;
+            if headless {
+                wait_for_boot(&profile, &host_runtime, BOOT_TIMEOUT)?;
+                return Ok("Android 17 загрузился в фоновом режиме.".into());
+            }
             open_screen(&profile, &host_runtime)?;
             Ok("Guesthouse запустил профиль Android 17. Запрос на открытие окна передан.".into())
         }
         (Some("status"), Some(profile)) => {
+            inspect_disks(&profile)?;
             vm(&profile, &host_runtime, &["status", &machine_id(&profile)])
         }
         (Some("stop"), Some(profile)) => {
@@ -56,15 +90,11 @@ pub fn dispatch(action: &OsStr, archived: Option<&str>) -> Result<String, String
         }
         (Some("stop" | "rollback"), None) => Ok("Активного профиля Android 17 нет.".into()),
         (Some("restore"), None) => {
-            let name = archived
-                .filter(|name| valid_profile_name(name))
-                .ok_or("Укажите имя сохранённого каталога profile-XXXXXX.")?;
-            let profile = root.join(name);
-            if !profile.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
-                return Err("Сохранённый профиль Android 17 не найден.".into());
-            }
+            let name = detail.ok_or("Укажите имя сохранённого каталога profile-XXXXXX.")?;
+            let profile = saved_profile(&root, name)?;
+            inspect_disks(&profile)?;
             vm(&profile, &host_runtime, &["status", &machine_id(&profile)])?;
-            activate(&root, &profile)?;
+            activate_when_stopped(&root, &host_runtime, &profile)?;
             Ok(format!("Профиль {name} восстановлен."))
         }
         (Some("restore"), Some(_)) => {
@@ -73,7 +103,7 @@ pub fn dispatch(action: &OsStr, archived: Option<&str>) -> Result<String, String
         (Some("start"), None) => {
             Err("Подготовьте профиль командой tapshift pc arm64 prepare.".into())
         }
-        _ => Err("Действия ARM64-среды: prepare, start, status, stop, rollback, restore.".into()),
+        _ => Err("Действия ARM64-среды: prepare, start, status, stop, update, repair, profiles, rollback, restore.".into()),
     }
 }
 
@@ -98,13 +128,27 @@ fn valid_profile_name(name: &str) -> bool {
         .is_some_and(|id| id.len() == 6 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
 }
 
+fn saved_profile(root: &Path, name: &str) -> Result<PathBuf, String> {
+    if !valid_profile_name(name) {
+        return Err("Укажите имя сохранённого каталога profile-XXXXXX.".into());
+    }
+    let profile = root.join(name);
+    if !profile
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        return Err("Сохранённый профиль Android 17 не найден.".into());
+    }
+    Ok(profile)
+}
+
 fn machine_id(profile: &Path) -> String {
     let name = profile.file_name().expect("profile directory name");
     format!("tapshift-{}", name.to_string_lossy().to_ascii_lowercase())
 }
 
 fn read_profile(root: &Path) -> Result<Option<PathBuf>, String> {
-    let name = match fs::read_to_string(root.join("active")) {
+    let name = match read_regular(&root.join("active"), 128) {
         Ok(name) => name,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(storage_error(error)),
@@ -114,8 +158,163 @@ fn read_profile(root: &Path) -> Result<Option<PathBuf>, String> {
     if valid_profile_name(name) && path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
         Ok(Some(path))
     } else {
-        Err("Указатель активного профиля Android 17 повреждён.".into())
+        Err("Указатель активного профиля Android 17 повреждён. Используйте tapshift pc arm64 profiles и restore PROFILE.".into())
     }
+}
+
+fn read_regular(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let metadata = path.symlink_metadata()?;
+    if !metadata.is_file() || metadata.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ожидался обычный файл допустимого размера",
+        ));
+    }
+    let mut content = String::new();
+    File::open(path)?
+        .take(max_bytes + 1)
+        .read_to_string(&mut content)?;
+    if content.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "файл увеличился во время чтения",
+        ));
+    }
+    Ok(content)
+}
+
+fn machine_folder(profile: &Path) -> PathBuf {
+    profile
+        .join("data/guesthouse/machines")
+        .join(machine_id(profile))
+}
+
+fn inspect_disks(profile: &Path) -> Result<(), String> {
+    let directory = machine_folder(profile);
+    let relative = directory
+        .strip_prefix(profile)
+        .expect("machine directory inside profile");
+    let resolved = directory.canonicalize().map_err(|error| {
+        format!(
+            "Каталог машины профиля недоступен. {}. {error}",
+            directory.display()
+        )
+    })?;
+    if resolved
+        != profile
+            .canonicalize()
+            .map_err(storage_error)?
+            .join(relative)
+    {
+        return Err("Каталог машины ссылается за пределы ожидаемого расположения профиля.".into());
+    }
+    let file = directory.join("machine.json");
+    let config = read_regular(&file, 128 * 1024).map_err(|error| {
+        format!(
+            "Не удалось прочитать конфигурацию Guesthouse. {}. {error}",
+            file.display()
+        )
+    })?;
+    let settings: serde_json::Value = serde_json::from_str(&config)
+        .map_err(|error| format!("Некорректная конфигурация Guesthouse. {error}"))?;
+    for (key, file) in [
+        ("disk", "disk.qcow2"),
+        ("android_data", "data.qcow2"),
+        ("vars", "OVMF_VARS.fd"),
+    ] {
+        let expected = directory.join(file);
+        let local = settings[key]
+            .as_str()
+            .is_some_and(|path| Path::new(path) == expected)
+            && expected
+                .symlink_metadata()
+                .is_ok_and(|info| info.is_file() && info.len() > 0);
+        if !local {
+            return Err(format!(
+                "Диск или файл прошивки профиля недоступен. {}",
+                expected.display()
+            ));
+        }
+        if file.ends_with(".qcow2") {
+            let mut magic = [0; 4];
+            if File::open(&expected)
+                .and_then(|mut file| file.read_exact(&mut magic))
+                .is_err()
+                || &magic != b"QFI\xfb"
+            {
+                return Err(format!("Ожидался диск QCOW2. {}", expected.display()));
+            }
+        }
+    }
+    if settings["network_mode"].as_str() != Some("none")
+        || !matches!(
+            settings.get("android_play"),
+            None | Some(serde_json::Value::Bool(false))
+        )
+    {
+        return Err(
+            "Параметры профиля изменились. TapShift ожидает профиль без сети и microG.".into(),
+        );
+    }
+    Ok(())
+}
+
+fn image_hash(profile: &Path) -> Result<String, String> {
+    let hash = match read_regular(&profile.join("image-sha256"), 128) {
+        Ok(hash) => hash.trim().to_owned(),
+        // The first TapShift release supporting Guesthouse used a single pinned image.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => LEGACY_IMAGE_HASH.into(),
+        Err(error) => return Err(storage_error(error)),
+    };
+    if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(
+            "Контрольная сумма образа профиля повреждена. Используйте tapshift pc arm64 repair."
+                .into(),
+        );
+    }
+    Ok(hash)
+}
+
+fn profile_dirs(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(storage_error(error)),
+    };
+    let mut profiles = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(storage_error)?;
+        if entry.file_name().to_str().is_some_and(valid_profile_name)
+            && entry.file_type().map_err(storage_error)?.is_dir()
+        {
+            profiles.push(entry.path());
+        }
+    }
+    profiles.sort();
+    Ok(profiles)
+}
+
+fn list_profiles(root: &Path, active: Option<&Path>) -> Result<String, String> {
+    let profiles = profile_dirs(root)?;
+    if profiles.is_empty() {
+        return Ok("Сохранённых профилей Android 17 нет.".into());
+    }
+    Ok(profiles
+        .into_iter()
+        .map(|profile| {
+            let name = profile
+                .file_name()
+                .expect("profile directory name")
+                .to_string_lossy();
+            let state = match (inspect_disks(&profile), active == Some(profile.as_path())) {
+                (Err(error), _) => error,
+                (Ok(()), true) => "активный профиль".into(),
+                (Ok(()), false) => "доступен для восстановления".into(),
+            };
+            format!("{name} · {state}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 fn verified_image(path: &Path) -> io::Result<bool> {
@@ -170,6 +369,13 @@ fn get_image(root: &Path) -> Result<PathBuf, String> {
 }
 
 fn prepare(root: &Path, host_runtime: &Path) -> Result<String, String> {
+    let profile = create_profile(root, host_runtime)?;
+    activate_when_stopped(root, host_runtime, profile.path())?;
+    let _ = profile.keep();
+    Ok("Профиль готов. Запуск через tapshift pc arm64 start.".into())
+}
+
+fn create_profile(root: &Path, host_runtime: &Path) -> Result<tempfile::TempDir, String> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -183,6 +389,12 @@ fn prepare(root: &Path, host_runtime: &Path) -> Result<String, String> {
     let machine = machine_id(path);
     // Fail on a missing VM client before downloading the 1.3 GiB system image.
     vm(path, host_runtime, &["list"])?;
+    super::command::run(
+        "qemu-img",
+        &["--version"],
+        Instant::now() + Duration::from_secs(3),
+    )
+    .map_err(|error| format!("Для подготовки дисков нужен qemu-img. {error}"))?;
     let image = get_image(root)?;
     let image = image
         .to_str()
@@ -196,9 +408,161 @@ fn prepare(root: &Path, host_runtime: &Path) -> Result<String, String> {
         ],
     )?;
     vm(path, host_runtime, &["set", &machine, "network", "none"])?;
-    activate(root, path)?;
-    let _ = profile.keep();
-    Ok("Профиль готов. Запуск через tapshift pc arm64 start.".into())
+    inspect_disks(path)?;
+    fs::write(path.join("image-sha256"), IMAGE_HASH).map_err(storage_error)?;
+    Ok(profile)
+}
+
+fn check_stopped_profiles(host_runtime: &Path) -> Result<(), String> {
+    for profile in profile_dirs(&host_runtime.join("ts-arm64"))? {
+        let name = profile.file_name().expect("profile directory name");
+        let runtime = profile.join("guesthouse");
+        let entries = match fs::read_dir(runtime) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(storage_error(error)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(storage_error)?;
+            if !entry.file_name().to_string_lossy().starts_with("run")
+                || !entry.file_type().map_err(storage_error)?.is_dir()
+            {
+                continue;
+            }
+            match UnixStream::connect(entry.path().join("qmp.sock")) {
+                Ok(_) => {
+                    return Err(format!(
+                        "Сначала остановите запущенный профиль {}.",
+                        name.to_string_lossy()
+                    ));
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) => {}
+                Err(error) => return Err(storage_error(error)),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn activate_when_stopped(root: &Path, host_runtime: &Path, path: &Path) -> Result<(), String> {
+    check_stopped_profiles(host_runtime)?;
+    activate(root, path)
+}
+
+fn replace_profile(
+    root: &Path,
+    host_runtime: &Path,
+    previous: Option<&Path>,
+) -> Result<String, String> {
+    check_stopped_profiles(host_runtime)?;
+    // Keep the staging directory even if Guesthouse starts and then fails to stop.
+    let replacement = create_profile(root, host_runtime)?.keep();
+    let machine = machine_id(&replacement);
+    let boot = vm(&replacement, host_runtime, &["start", &machine])
+        .and_then(|_| wait_for_boot(&replacement, host_runtime, BOOT_TIMEOUT));
+    if let Err(error) = vm(&replacement, host_runtime, &["stop", &machine]) {
+        let name = replacement
+            .file_name()
+            .expect("profile directory name")
+            .to_string_lossy();
+        return Err(format!(
+            "Не удалось остановить новый профиль {name}. {error}\nПовторите tapshift pc arm64 stop {name}."
+        ));
+    }
+    boot.map_err(|error| {
+        format!(
+            "Новый профиль не активирован. {}. {error}",
+            replacement.display()
+        )
+    })?;
+    activate_when_stopped(root, host_runtime, &replacement)?;
+    Ok(previous.map_or_else(
+        || "Новый профиль активирован. Сохранённые профили доступны через tapshift pc arm64 profiles.".into(),
+        |path| format!("Новый профиль активирован. Прежние диски сохранены в {}.", path.display()),
+    ))
+}
+
+fn boot_confirmed(log: &str) -> bool {
+    log.lines().any(|line| {
+        line.contains(
+            "init: processing action (sys.boot_completed=1) from (/system/etc/init/hw/init.rc:",
+        )
+    })
+}
+
+fn wait_for_boot(profile: &Path, host_runtime: &Path, timeout: Duration) -> Result<(), String> {
+    let name = profile.file_name().expect("profile directory name");
+    let machine = machine_id(profile);
+    let status = vm(profile, host_runtime, &["status", &machine])?;
+    let slot =
+        running_slot(&status).ok_or("Guesthouse не подтвердил запуск профиля Android 17.")?;
+    let run = if slot == 0 {
+        "run".into()
+    } else {
+        format!("run-{slot}")
+    };
+    let directory = host_runtime
+        .join("ts-arm64")
+        .join(name)
+        .join("guesthouse")
+        .join(run);
+    let log = directory.join("serial.log");
+    let qmp = directory.join("qmp.sock");
+    let deadline = Instant::now() + timeout;
+    let mut previous_file = None;
+    let mut offset = 0;
+    loop {
+        match File::open(&log) {
+            Ok(mut file) => {
+                let metadata = file.metadata().map_err(storage_error)?;
+                let identity = (metadata.dev(), metadata.ino());
+                if previous_file != Some(identity) || metadata.len() < offset {
+                    offset = 0;
+                    previous_file = Some(identity);
+                }
+                file.seek(SeekFrom::Start(offset)).map_err(storage_error)?;
+                let mut output = Vec::new();
+                file.take(2 * 1024 * 1024)
+                    .read_to_end(&mut output)
+                    .map_err(storage_error)?;
+                if boot_confirmed(&String::from_utf8_lossy(&output)) {
+                    if UnixStream::connect(&qmp).is_ok()
+                        && running_slot(&vm(profile, host_runtime, &["status", &machine])?)
+                            == Some(slot)
+                    {
+                        return Ok(());
+                    }
+                    return Err("Android 17 завершил загрузку, но Guesthouse больше не подтверждает работающую ВМ.".into());
+                }
+                // Preserve enough bytes to match a boot message split across two reads.
+                offset += output.len().saturating_sub(256) as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(storage_error(error)),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "Android 17 не подтвердил загрузку. Журнал {}.",
+                log.display()
+            ));
+        }
+        std::thread::sleep(remaining.min(Duration::from_secs(2)));
+    }
+}
+
+fn running_slot(status: &str) -> Option<u32> {
+    if !status.lines().any(|line| line.trim() == "State: Running") {
+        return None;
+    }
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Slot:"))
+        .and_then(|slot| slot.trim().parse::<u32>().ok())
 }
 
 fn activate(root: &Path, path: &Path) -> Result<(), String> {
@@ -329,6 +693,67 @@ mod tests {
         assert!(read_profile(root.path()).is_err());
         fs::remove_file(&profile).unwrap();
         fs::create_dir(&profile).unwrap();
-        assert_eq!(read_profile(root.path()).unwrap(), Some(profile));
+        assert_eq!(read_profile(root.path()).unwrap(), Some(profile.clone()));
+        let link = root.path().join("linked-active");
+        std::os::unix::fs::symlink(&active, &link).unwrap();
+        assert_eq!(
+            read_regular(&link, 128).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::write(&active, " ".repeat(129)).unwrap();
+        assert!(read_profile(root.path()).is_err());
+    }
+
+    #[test]
+    fn refuses_incomplete_or_externally_configured_profiles() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile-tSt123");
+        let directory = machine_folder(&profile);
+        fs::create_dir_all(&directory).unwrap();
+        let config_path = directory.join("machine.json");
+        let mut settings = serde_json::json!({
+            "disk": directory.join("disk.qcow2"),
+            "android_data": directory.join("data.qcow2"),
+            "vars": directory.join("OVMF_VARS.fd"),
+            "network_mode": "none",
+        });
+        fs::write(&config_path, settings.to_string()).unwrap();
+        assert!(inspect_disks(&profile).is_err());
+        for file in ["disk.qcow2", "data.qcow2", "OVMF_VARS.fd"] {
+            fs::write(directory.join(file), b"QFI\xfb").unwrap();
+        }
+        assert!(inspect_disks(&profile).is_ok());
+        settings["network_mode"] = "nat".into();
+        fs::write(&config_path, settings.to_string()).unwrap();
+        assert!(inspect_disks(&profile).is_err());
+        settings["network_mode"] = "none".into();
+        settings["android_play"] = true.into();
+        fs::write(&config_path, settings.to_string()).unwrap();
+        assert!(inspect_disks(&profile).is_err());
+    }
+
+    #[test]
+    fn android_boot_requires_init_readiness() {
+        assert!(!boot_confirmed(
+            "Guesthouse VM started\nWaiting for Android sys.boot_completed=1"
+        ));
+        assert!(boot_confirmed(
+            "[ 82.4][ T1] init: processing action (sys.boot_completed=1) from (/system/etc/init/hw/init.rc:1281)\r\n"
+        ));
+        assert_eq!(running_slot("State: Off\nSlot: 0"), None);
+        assert_eq!(running_slot("State: Running\nSlot: 2"), Some(2));
+    }
+
+    #[test]
+    fn profile_selection_does_not_ignore_a_running_guest_with_missing_data() {
+        let runtime = tempfile::tempdir().unwrap();
+        let directory = runtime
+            .path()
+            .join("ts-arm64/profile-Gone00/guesthouse/run");
+        fs::create_dir_all(&directory).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(directory.join("qmp.sock")).unwrap();
+        assert!(check_stopped_profiles(runtime.path()).is_err());
+        drop(listener);
+        assert!(check_stopped_profiles(runtime.path()).is_ok());
     }
 }
