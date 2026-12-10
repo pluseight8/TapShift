@@ -17,10 +17,22 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 mkdir -p "$work/classes" "$work/dex" "$work/lib/arm64-v8a"
-"${CLANG:-clang}" --target=aarch64-linux-android26 -O2 -Wall -Wextra -Werror \
-    -ffreestanding -fPIC -fno-stack-protector -c "$src/arm64.c" -o "$work/arm64.o"
-"${LLD:-ld.lld}" -m aarch64linux -shared -soname libtapshift_arm64_probe.so \
-    "$work/arm64.o" -o "$work/lib/arm64-v8a/libtapshift_arm64_probe.so"
+lib="$work/lib/arm64-v8a"
+if [[ -n ${ANDROID_NDK_HOME:-} ]]; then
+    cc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+    flags=(-O2 -Wall -Wextra -Werror -fPIC -fvisibility=hidden -shared -Wl,--no-undefined)
+    "$cc" "${flags[@]}" -ffreestanding -fno-stack-protector -nostdlib \
+        -Wl,-soname,libtapshift_arm64_probe.so "$src/arm64.c" -o "$lib/libtapshift_arm64_probe.so"
+    "$cc" "${flags[@]}" -Wl,-soname,libtapshift_arm64_gles.so \
+        "$src/gles.c" -lEGL -lGLESv2 -o "$lib/libtapshift_arm64_gles.so"
+    "$cc" "${flags[@]}" -Wl,-soname,libtapshift_arm64_vulkan.so -DTAPSHIFT_VK_LIBRARY \
+        "$src/vulkan.c" "$src/../android-probe/vk_probe.c" -lvulkan -o "$lib/libtapshift_arm64_vulkan.so"
+else
+    "${CLANG:-clang}" --target=aarch64-linux-android26 -O2 -Wall -Wextra -Werror \
+        -ffreestanding -fPIC -fno-stack-protector -c "$src/arm64.c" -o "$work/arm64.o"
+    "${LLD:-ld.lld}" -m aarch64linux -shared -soname libtapshift_arm64_probe.so \
+        "$work/arm64.o" -o "$lib/libtapshift_arm64_probe.so"
+fi
 javac --release 8 -cp "$jar" -d "$work/classes" "$src/Arm64Probe.java"
 "$tools/d8" --min-api 26 --lib "$jar" --output "$work/dex" \
     "$work/classes/io/github/pluseight8/tapshiftarm64/Arm64Probe.class"
@@ -29,7 +41,7 @@ javac --release 8 -cp "$jar" -d "$work/classes" "$src/Arm64Probe.java"
 (
     cd "$work"
     zip -q -j base.apk dex/classes.dex
-    zip -q base.apk lib/arm64-v8a/libtapshift_arm64_probe.so
+    zip -q base.apk lib/arm64-v8a/*.so
 )
 "$tools/zipalign" -f -p 4 "$work/base.apk" "$work/aligned.apk"
 keytool -genkeypair -keystore "$work/probe.p12" -storetype PKCS12 \

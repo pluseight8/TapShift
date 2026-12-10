@@ -25,7 +25,7 @@ pub(super) fn uid() -> Result<u32, String> {
         .map_err(|error| error.to_string())
 }
 
-fn runtime_dir() -> Result<PathBuf, String> {
+pub(super) fn runtime_dir() -> Result<PathBuf, String> {
     let uid = uid()?;
     let path = env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -45,7 +45,7 @@ pub(super) fn lock_launcher(deadline: Instant) -> Result<File, String> {
     lock_file(&runtime_dir()?.join("tapshift-waydroid.lock"), deadline)
 }
 
-fn lock_file(path: &Path, deadline: Instant) -> Result<File, String> {
+pub(super) fn lock_file(path: &Path, deadline: Instant) -> Result<File, String> {
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -53,16 +53,16 @@ fn lock_file(path: &Path, deadline: Instant) -> Result<File, String> {
         .truncate(false)
         .mode(0o600)
         .open(path)
-        .map_err(|error| format!("Не удалось открыть блокировку Waydroid: {error}"))?;
+        .map_err(|error| format!("Не удалось открыть блокировку Android-среды: {error}"))?;
     loop {
         match lock.try_lock() {
             Ok(()) => return Ok(lock),
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => pause(deadline),
             Err(TryLockError::WouldBlock) => {
-                return Err("Предыдущий запрос к Waydroid ещё выполняется.".into());
+                return Err("Предыдущий запрос к Android-среде ещё выполняется.".into());
             }
             Err(TryLockError::Error(error)) => {
-                return Err(format!("Не удалось заблокировать Waydroid: {error}"));
+                return Err(format!("Не удалось заблокировать Android-среду: {error}"));
             }
         }
     }

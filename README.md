@@ -26,6 +26,8 @@ TapShift — открытый проект на Rust для запуска мо�
 
 **Статус 1.0.** На Bazzite Google Play сообщил о несовместимости Brawl Stars с текущим Waydroid. Штатный образ сообщил только x86 ABI. В отдельной среде Android 13 открытый Teto выполнил ARM64-код на x86-64. Установка игры через Google Play и матч остаются непроверенными. [Диагностика совместимости](docs/pc-google-play.md#отказ-google-play-на-bazzite) · [Критерии выпуска 1.0](docs/release.md)
 
+**ARM64 на Linux x86-64.** `tapshift pc arm64 prepare` готовит отдельный профиль Android 17 с Digitalis, а `tapshift pc arm64 start` запускает его и открывает окно. Нужен Guesthouse. Профиль предназначен для проверки ARM64-приложений без Google Play. Для рабочего Google Play по-прежнему используется Waydroid. [Подготовка, откат и результаты испытаний](docs/arm64-runtime.md)
+
 ## Сборка и запуск
 
 Версия Rust 1.100.1 зафиксирована в `rust-toolchain.toml`, версии зависимостей — в `Cargo.lock`.

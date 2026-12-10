@@ -19,6 +19,8 @@ public final class Arm64Probe extends Instrumentation {
     }
 
     private static native long fold(long seed, int rounds);
+    private static native boolean glesReadback(Bundle result);
+    private static native boolean vulkanReadback(Bundle result);
 
     private static long reference(long seed, int rounds) {
         long state = seed;
@@ -31,6 +33,11 @@ public final class Arm64Probe extends Instrumentation {
     @Override
     public void onStart() {
         Bundle result = new Bundle();
+        String gpu = options.getString("gpu", "");
+        if (!gpu.isEmpty()) {
+            runGraphics(gpu, result);
+            return;
+        }
         try {
             long seed = Long.parseLong(options.getString("seed", "734126251"));
             int rounds = Integer.parseInt(options.getString("rounds", "200000"));
@@ -61,5 +68,26 @@ public final class Arm64Probe extends Instrumentation {
             result.putString("error", error.toString());
             finish(Activity.RESULT_CANCELED, result);
         }
+    }
+
+    private void runGraphics(String gpu, Bundle result) {
+        if (!gpu.equals("gles") && !gpu.equals("vulkan")) {
+            result.putString("error", "Expected gpu=gles or gpu=vulkan");
+            finish(Activity.RESULT_CANCELED, result);
+            return;
+        }
+        boolean passed = false;
+        result.putString("abis", String.join(",", Build.SUPPORTED_ABIS));
+        try {
+            if (!Process.is64Bit()) {
+                throw new IllegalStateException("Expected a 64-bit process");
+            }
+            System.loadLibrary("tapshift_arm64_" + gpu);
+            passed = gpu.equals("gles") ? glesReadback(result) : vulkanReadback(result);
+        } catch (RuntimeException | LinkageError error) {
+            result.putString(gpu + "_error", error.toString());
+        }
+        result.putString("tapshift_" + gpu, passed ? "pass" : "fail");
+        finish(passed ? Activity.RESULT_OK : Activity.RESULT_CANCELED, result);
     }
 }

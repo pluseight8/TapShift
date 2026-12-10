@@ -18,4 +18,21 @@ adb -s "$SERIAL" uninstall io.github.pluseight8.tapshiftarm64
 
 Каждая сборка подписывается своим временным ключом. Перед установкой пересобранной пробы удалите предыдущий экземпляр этого пакета. В стенде с разрешённым доступом к Android shell пробу также можно вызвать непосредственно, например `am instrument -w -e seed 734126251 -e rounds 200000 io.github.pluseight8.tapshiftarm64/.Arm64Probe`. Ожидаются `tapshift_arm64=pass`, одинаковые `actual` и `expected` и финальный `INSTRUMENTATION_CODE: -1`.
 
-Время в выводе относится к вызову JNI внутри теста. Замеры игры, проверка графических API и статус Google Play выполняются отдельно.
+Время в выводе относится к вызову JNI внутри теста.
+
+## Графика из ARM64
+
+Чтобы добавить графические пробы в APK, задайте `ANDROID_NDK_HOME` с путём к Android NDK r29 для Linux x86-64 перед сборкой. NDK компилирует все библиотеки, включая CPU-пробу. [Android NDK](https://developer.android.com/ndk/downloads)
+
+```sh
+ANDROID_NDK_HOME=/path/to/android-ndk-r29 bash tools/arm64-probe/build.sh /tmp/tapshift-arm64-probe.apk
+adb -s "$SERIAL" install /tmp/tapshift-arm64-probe.apk
+adb -s "$SERIAL" shell am instrument -w -e gpu gles io.github.pluseight8.tapshiftarm64/.Arm64Probe
+adb -s "$SERIAL" shell am instrument -w -e gpu vulkan io.github.pluseight8.tapshiftarm64/.Arm64Probe
+adb -s "$SERIAL" uninstall io.github.pluseight8.tapshiftarm64
+```
+
+- **GLES** создаёт EGL pbuffer, записывает цвет в четыре пикселя и сверяет 16 байт через `glReadPixels`. Вывод содержит названия поставщика и рендерера и версию GLES. Программа сообщает ошибку при обнаружении известного программного рендерера.
+- **Vulkan** выбирает встроенный или дискретный GPU, выполняет `vkCmdFillBuffer`, ждёт fence и сверяет 4096 байт. Вывод содержит имя устройства, его тип, идентификаторы и версию API. Ошибка выбора устройства включает имя обнаруженного программного рендерера, когда оно доступно.
+
+Каждая графическая проба выполняется отдельной Android-командой. Успех подтверждает выполнение конкретной операции через ARM64 в этой среде. Статус Google Play, игровой FPS и задержка измеряются отдельно.

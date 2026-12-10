@@ -26,6 +26,12 @@ tapshift doctor            Проверить состояние Android-сре�
 tapshift pc start          Загрузить Android в подготовленном Waydroid
 tapshift pc setup          Подготовить Android с Google Apps через Waydroid
 tapshift pc check-arm64    Выполнить ARM64-пробу в активной сессии Waydroid
+tapshift pc arm64 prepare  Подготовить отдельный профиль Android 17
+tapshift pc arm64 start    Запустить Android 17 и открыть его окно
+tapshift pc arm64 status   Состояние отдельного профиля Android 17
+tapshift pc arm64 stop     Остановить отдельный профиль Android 17
+tapshift pc arm64 rollback Остановить профиль и убрать его из TapShift, сохранив данные
+tapshift pc arm64 restore PROFILE  Вернуть сохранённый профиль Android 17
 tapshift probe             Запустить системное приложение в подготовленном Waydroid
 tapshift phone prepare     Подготовить инструменты Android по USB
 tapshift phone doctor      Проверить Android по USB
@@ -48,6 +54,14 @@ fn main() -> ExitCode {
         [pc, action] if pc == "pc" && action == "setup" => desktop::prepare_pc().map(str::to_owned),
         #[cfg(target_os = "linux")]
         [pc, action] if pc == "pc" && action == "check-arm64" => runtime::check_arm64(),
+        #[cfg(target_os = "linux")]
+        [pc, arm64, action] if pc == "pc" && arm64 == "arm64" => {
+            runtime::arm64::dispatch(action, None)
+        }
+        #[cfg(target_os = "linux")]
+        [pc, arm64, action, profile] if pc == "pc" && arm64 == "arm64" && action == "restore" => {
+            runtime::arm64::dispatch(action, profile.to_str())
+        }
         [arg] if arg == "probe" => runtime::run_probe(),
         [phone, action] if phone == "phone" && action == "prepare" => {
             phone::prepare().map(|()| "Инструменты Android по USB готовы.".into())

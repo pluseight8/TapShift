@@ -3,6 +3,9 @@
 mod abi;
 
 #[cfg(target_os = "linux")]
+pub mod arm64;
+
+#[cfg(target_os = "linux")]
 mod adb;
 
 #[cfg(target_os = "linux")]
