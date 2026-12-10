@@ -1,19 +1,65 @@
-use crate::{controls::Controls, desktop, game::BRAWL_STARS, theme::*};
-use eframe::egui::{self, Align, Button, Color32, Frame, Layout, Margin, RichText, Stroke, vec2};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use crate::{
+    controls::Controls,
+    desktop,
+    game::BRAWL_STARS,
+    theme::{self, Appearance, Palette, heading},
+};
+use eframe::egui::{self, Align, Button, Frame, Layout, Margin, RichText, Stroke, pos2, vec2};
+use std::{
+    panic::catch_unwind,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
+    time::{Duration, Instant},
+};
 
-#[derive(Clone, Copy, PartialEq)]
+const APP_ID: &str = "io.github.pluseight8.TapShift";
+const WAIT_NOTICE: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Play,
     Game,
 }
 
-#[derive(Clone, Copy)]
+impl Page {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Play => "Google Play",
+            Self::Game => BRAWL_STARS.title,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     OpenWeb,
+    #[cfg(windows)]
+    OpenWindowsStore,
     OpenStore,
     Inspect,
     LaunchGame,
+}
+
+impl Action {
+    fn run(self) -> Result<Outcome, String> {
+        match self {
+            Self::OpenWeb => desktop::open_web().map(|()| Outcome::WebOpened),
+            #[cfg(windows)]
+            Self::OpenWindowsStore => desktop::open_windows_store().map(|()| Outcome::WebOpened),
+            Self::OpenStore => desktop::local_store().map(|()| Outcome::StoreOpened),
+            Self::Inspect => desktop::inspect().map(Outcome::Inspected),
+            Self::LaunchGame => desktop::launch().map(|()| Outcome::LaunchRequested),
+        }
+    }
+
+    fn opens_store(self) -> bool {
+        match self {
+            Self::OpenWeb | Self::OpenStore => true,
+            #[cfg(windows)]
+            Self::OpenWindowsStore => true,
+            _ => false,
+        }
+    }
 }
 
 enum Outcome {
@@ -23,187 +69,357 @@ enum Outcome {
     LaunchRequested,
 }
 
+struct Pending {
+    action: Action,
+    receiver: Receiver<Result<Outcome, String>>,
+    started: Instant,
+}
+
+enum Notice {
+    Info(&'static str),
+    Error(String),
+}
+
+impl Notice {
+    fn show(&self, ui: &mut egui::Ui, colors: &Palette) {
+        let (text, color) = match self {
+            Self::Info(message) => (*message, colors.muted),
+            Self::Error(error) => (error.as_str(), colors.error),
+        };
+        ui.label(RichText::new(text).color(color));
+    }
+}
+
 struct App {
     page: Page,
+    appearance: Appearance,
+    appearance_error: Option<String>,
     controls: Option<Controls>,
     controls_open: bool,
     status: Option<desktop::Status>,
-    status_error: String,
-    pending: Option<(Action, Receiver<Result<Outcome, String>>)>,
-    store_notice: String,
-    game_notice: String,
-    renderer: String,
+    status_error: Option<String>,
+    pending: Option<Pending>,
+    inspect_when_idle: bool,
+    store_notice: Option<Notice>,
+    game_notice: Option<Notice>,
+    focused: bool,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        apply(&cc.egui_ctx);
-        let renderer = cc
-            .wgpu_render_state
-            .as_ref()
-            .map(|state| {
-                let info = state.adapter.get_info();
-                format!("{:?} · {}", info.backend, info.name)
-            })
-            .unwrap_or_default();
-        eprintln!("TapShift · {renderer}");
+        let (appearance, appearance_error) = Appearance::load();
+        theme::apply(&cc.egui_ctx);
+        appearance.apply(&cc.egui_ctx);
+        if let Some(state) = &cc.wgpu_render_state {
+            let info = state.adapter.get_info();
+            eprintln!("TapShift · {:?} · {}", info.backend, info.name);
+        }
         let mut app = Self {
             page: Page::Play,
+            appearance,
+            appearance_error,
             controls: None,
             controls_open: false,
             status: None,
-            status_error: String::new(),
+            status_error: None,
             pending: None,
-            store_notice: String::new(),
-            game_notice: String::new(),
-            renderer,
+            inspect_when_idle: false,
+            store_notice: None,
+            game_notice: None,
+            focused: true,
         };
         app.request(Action::Inspect, &cc.egui_ctx);
         app
     }
 
     fn request(&mut self, action: Action, ctx: &egui::Context) {
-        if self.pending.is_some() {
+        if let Some(pending) = &self.pending {
+            self.inspect_when_idle |=
+                action == Action::Inspect && pending.action != Action::Inspect;
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        self.pending = Some((action, rx));
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let result = match action {
-                Action::OpenWeb => desktop::open_web().map(|()| Outcome::WebOpened),
-                Action::OpenStore => desktop::local_store().map(|()| Outcome::StoreOpened),
-                Action::Inspect => desktop::inspect().map(Outcome::Inspected),
-                Action::LaunchGame => desktop::launch().map(|()| Outcome::LaunchRequested),
-            };
-            let _ = tx.send(result);
-            ctx.request_repaint();
-        });
+        match action {
+            Action::LaunchGame => self.game_notice = None,
+            Action::Inspect => self.status_error = None,
+            _ => self.store_notice = None,
+        }
+        let (sender, receiver) = mpsc::channel();
+        let wake = ctx.clone();
+        let task = thread::Builder::new()
+            .name("tapshift-desktop-action".into())
+            .spawn(move || {
+                let result = catch_unwind(|| action.run())
+                    .unwrap_or_else(|_| Err("Действие прервано. Попробуйте ещё раз.".into()));
+                let _ = sender.send(result);
+                wake.request_repaint();
+            });
+        match task {
+            Ok(_) => {
+                self.pending = Some(Pending {
+                    action,
+                    receiver,
+                    started: Instant::now(),
+                });
+                ctx.request_repaint();
+            }
+            Err(error) => {
+                self.complete(action, Err(format!("Не удалось начать действие. {error}")))
+            }
+        }
     }
 
-    fn receive(&mut self) {
-        let Some((action, rx)) = &self.pending else {
+    fn receive(&mut self, ctx: &egui::Context) {
+        let Some(pending) = &self.pending else {
             return;
         };
-        let result = match rx.try_recv() {
+        let result = match pending.receiver.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err("Действие прервано. Попробуйте ещё раз.".into()),
         };
+        let action = pending.action;
+        // A game or store may have disappeared while the app was in the background.
+        // Refresh the inventory, leaving a second launch up to the user.
+        let failed_start =
+            matches!(action, Action::LaunchGame | Action::OpenStore) && result.is_err();
+        let refresh = std::mem::take(&mut self.inspect_when_idle) || failed_start;
+        self.pending = None;
+        self.complete(action, result);
+        if refresh {
+            self.request(Action::Inspect, ctx);
+        }
+    }
+
+    fn complete(&mut self, action: Action, result: Result<Outcome, String>) {
         match result {
             Ok(Outcome::WebOpened) => {
-                self.store_notice = "Ссылка передана системному браузеру.".into()
+                self.store_notice = Some(Notice::Info("Запрос передан системному браузеру."));
             }
             Ok(Outcome::StoreOpened) => {
-                self.store_notice = "Запрос открытия магазина передан Android.".into()
+                self.store_notice = Some(Notice::Info("Запрос передан Google Play."));
             }
             Ok(Outcome::Inspected(status)) => {
                 self.status = Some(status);
-                self.status_error.clear();
+                self.status_error = None;
             }
             Ok(Outcome::LaunchRequested) => {
-                self.game_notice = "Запрос запуска передан игровой среде.".into()
+                self.game_notice = Some(Notice::Info("Запрос запуска передан игровой среде."));
             }
             Err(error) => match action {
-                Action::OpenStore | Action::OpenWeb => self.store_notice = error,
-                Action::LaunchGame => self.game_notice = error,
+                Action::LaunchGame => self.game_notice = Some(Notice::Error(error)),
                 Action::Inspect => {
                     self.status = None;
-                    self.status_error = error;
+                    self.status_error = Some(error);
                 }
+                _ => self.store_notice = Some(Notice::Error(error)),
             },
         }
-        self.pending = None;
     }
 
-    fn header(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            wordmark(ui);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                let label = if full {
-                    "Выйти из полного экрана"
-                } else {
-                    "Полный экран"
-                };
-                let button = ui.button(label).on_hover_text("F11");
-                if button.clicked() || ui.input(|i| i.key_pressed(egui::Key::F11)) {
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
-                }
-            });
+    fn pending_text(&self, page: Page) -> Option<&'static str> {
+        let pending = self.pending.as_ref()?;
+        let slow = pending.started.elapsed() >= WAIT_NOTICE;
+        match (page, pending.action) {
+            (Page::Play, action) if action.opens_store() => Some(if slow {
+                "Ждём ответа магазина…"
+            } else {
+                "Открываем Google Play…"
+            }),
+            (Page::Game, Action::LaunchGame) => Some(if slow {
+                "Ждём ответа игровой среды…"
+            } else {
+                "Отправляем запрос запуска…"
+            }),
+            (_, Action::Inspect) => Some(if slow {
+                "Ждём ответа системы…"
+            } else {
+                "Проверяем доступность…"
+            }),
+            _ => Some("Дождитесь завершения текущего действия…"),
+        }
+    }
+
+    fn switch_page(&mut self, page: Page, ctx: &egui::Context) {
+        if self.page != page {
+            self.page = page;
+            self.hide_controls();
+            if page == Page::Game || self.status.is_none() {
+                self.request(Action::Inspect, ctx);
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn appearance_menu(&mut self, ui: &mut egui::Ui, fullscreen: bool, colors: &Palette) {
+        let previous = self.appearance;
+        ui.menu_button("Оформление", |ui| {
+            let viewport = ui.ctx().content_rect();
+            ui.set_max_width((viewport.width() - 24.0).clamp(120.0, 263.0));
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, true])
+                .max_height((viewport.height() - 72.0).max(56.0))
+                .show(ui, |ui| {
+                    ui.label(heading("Цветовая тема", 16.0, colors.ink));
+                    for (value, label) in Appearance::THEMES {
+                        ui.radio_value(&mut self.appearance.theme, value, label);
+                    }
+                    ui.separator();
+                    ui.label(heading("Масштаб интерфейса", 16.0, colors.ink));
+                    ui.horizontal_wrapped(|ui| {
+                        for scale in Appearance::SCALES {
+                            ui.selectable_value(
+                                &mut self.appearance.scale,
+                                scale,
+                                format!("{scale}%"),
+                            );
+                        }
+                    });
+                    ui.checkbox(&mut self.appearance.animate, "Анимация вкладок");
+                    ui.separator();
+                    if ui
+                        .button(if fullscreen {
+                            "Выйти из полного экрана"
+                        } else {
+                            "Полный экран"
+                        })
+                        .on_hover_text("F11")
+                        .clicked()
+                    {
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+                        ui.close();
+                    }
+                    if let Some(error) = &self.appearance_error {
+                        ui.label(RichText::new(error).color(colors.error));
+                    }
+                });
         });
+        if self.appearance != previous {
+            self.appearance.apply(ui.ctx());
+            self.appearance_error = self
+                .appearance
+                .save()
+                .err()
+                .map(|error| format!("Оформление действует до закрытия окна. {error}"));
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui, colors: &Palette) {
+        let fullscreen = ui.input(|input| input.viewport().fullscreen.unwrap_or(false));
+        if ui.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::F11,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+        }) {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+        }
+        if ui.available_width() >= 271.0 {
+            ui.horizontal(|ui| {
+                theme::wordmark(ui, colors);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.appearance_menu(ui, fullscreen, colors);
+                });
+            });
+        } else {
+            ui.horizontal(|ui| theme::wordmark(ui, colors));
+            self.appearance_menu(ui, fullscreen, colors);
+        }
         ui.label(
             RichText::new("Same game. New platform.")
-                .size(15.0)
-                .color(MUTED),
+                .size(14.0)
+                .color(colors.muted),
         );
-        ui.add_space(16.0);
-        ui.horizontal(|ui| {
-            for (page, label) in [(Page::Play, "Google Play"), (Page::Game, BRAWL_STARS.title)] {
-                let selected = self.page == page;
-                let color = if selected { MINT } else { MUTED };
+        ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
+            let current = self.page;
+            for page in [Page::Play, Page::Game] {
+                let selected = current == page;
+                let ink = if selected { colors.accent } else { colors.ink };
                 let response = ui.add(
-                    Button::new(heading(label, 18.0).color(color))
+                    Button::new(heading(page.title(), 17.0, ink))
+                        .selected(selected)
                         .frame_when_inactive(false)
-                        .min_size(vec2(112.0, 38.0)),
+                        .corner_radius(6)
+                        .min_size(vec2(0.0, 40.0)),
                 );
-                if selected {
-                    let r = response.rect;
-                    ui.painter().line_segment(
-                        [r.left_bottom(), r.right_bottom()],
-                        Stroke::new(2.0_f32, MINT),
-                    );
+                if response.clicked() {
+                    self.switch_page(page, ui.ctx());
                 }
-                if response.clicked() && !selected {
-                    self.page = page;
-                    self.hide_controls();
-                    self.game_notice.clear();
-                    self.store_notice.clear();
-                    self.request(Action::Inspect, ui.ctx());
+                let intensity = if self.appearance.animate {
+                    ui.ctx().animate_bool_with_time(
+                        response.id.with("tab-selection"),
+                        selected,
+                        0.12,
+                    )
+                } else {
+                    f32::from(selected)
+                };
+                if intensity > 0.0 {
+                    let r = response.rect.shrink(5.0);
+                    ui.painter().line_segment(
+                        [pos2(r.left(), r.bottom()), pos2(r.right(), r.bottom())],
+                        Stroke::new(2.0_f32, colors.accent.gamma_multiply(intensity)),
+                    );
                 }
             }
         });
         ui.separator();
     }
 
-    fn store(&mut self, ui: &mut egui::Ui) {
-        ui.label(heading("Установка и обновления", 34.0));
-        ui.add_space(4.0);
-        ui.label("Войдите в Google Play, чтобы увидеть доступные для вашего устройства варианты установки.");
-        ui.add_space(16.0);
-        panel().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(heading(BRAWL_STARS.title, 26.0));
-            ui.label(RichText::new("Supercell").color(MUTED));
-            ui.add_space(12.0);
+    fn store(&mut self, ui: &mut egui::Ui, colors: &Palette) {
+        ui.label(heading("Установка и обновления", 31.0, colors.ink));
+        panel(ui, colors, |ui| {
+            ui.label(heading(BRAWL_STARS.title, 24.0, colors.ink));
+            ui.label(RichText::new("Supercell").color(colors.muted));
             let local = self.status.as_ref().is_some_and(|s| s.local_store);
             let busy = self.pending.is_some();
+            ui.add_space(5.0);
             if local {
-                if primary(ui, !busy, "Открыть магазин в Android") {
-                    self.request(Action::OpenStore, ui.ctx());
-                }
-                if ui
-                    .add_enabled(!busy, Button::new("Карточка игры в браузере"))
-                    .clicked()
-                {
+                ui.label("Войдите в Google Play, чтобы установить или обновить игру.");
+                ui.horizontal_wrapped(|ui| {
+                    if primary(ui, !busy, "Открыть Google Play", colors) {
+                        self.request(Action::OpenStore, ui.ctx());
+                    }
+                    if secondary(ui, !busy, "Карточка в браузере") {
+                        self.request(Action::OpenWeb, ui.ctx());
+                    }
+                });
+            } else {
+                let checking = self.status.is_none()
+                    && self
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.action == Action::Inspect);
+                let label = if checking {
+                    "Открыть Google Play"
+                } else {
+                    ui.label("Войдите в Google Play в браузере и выберите совместимое устройство.");
+                    "Открыть Google Play в браузере"
+                };
+                if primary(ui, !busy, label, colors) {
                     self.request(Action::OpenWeb, ui.ctx());
                 }
-            } else if primary(ui, !busy, "Открыть в Google Play") {
-                self.request(Action::OpenWeb, ui.ctx());
+                #[cfg(windows)]
+                if secondary(ui, !busy, "Google Play Игры для ПК") {
+                    self.request(Action::OpenWindowsStore, ui.ctx());
+                }
             }
-            if matches!(self.pending, Some((Action::OpenWeb | Action::OpenStore, _))) {
-                ui.label("Открываем магазин…");
-            } else if !self.store_notice.is_empty() {
-                ui.label(&self.store_notice);
+            if let Some(message) = self.pending_text(Page::Play) {
+                Notice::Info(message).show(ui, colors);
+            } else if let Some(notice) = &self.store_notice {
+                notice.show(ui, colors);
             }
         });
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new("Аккаунтом и установкой управляет Google Play.")
-                .size(16.0)
-                .color(MUTED),
-        );
     }
 
     fn hide_controls(&mut self) {
@@ -213,123 +429,170 @@ impl App {
         }
     }
 
-    fn game(&mut self, ui: &mut egui::Ui) {
-        ui.label(heading("Запуск игры", 34.0));
-        ui.add_space(10.0);
-        panel().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(heading(BRAWL_STARS.title, 23.0));
+    fn game(&mut self, ui: &mut egui::Ui, colors: &Palette) {
+        ui.label(heading(BRAWL_STARS.title, 31.0, colors.ink));
+        panel(ui, colors, |ui| {
             let busy = self.pending.is_some();
-            if matches!(self.pending, Some((Action::Inspect, _))) {
-                ui.label("Проверяем доступность игры…");
-            } else if let Some(status) = &self.status {
+            let has_status = self.status.is_some() || self.status_error.is_some();
+            let launch = self.status.as_ref().and_then(|status| status.launch_label);
+            if let Some(status) = &self.status {
                 ui.label(&status.game);
-                if let Some(label) = status.launch_label
-                    && primary(ui, !busy, label)
-                {
-                    self.request(Action::LaunchGame, ui.ctx());
+            } else if let Some(error) = &self.status_error {
+                ui.label(RichText::new(error).color(colors.error));
+            } else if let Some(message) = self.pending_text(Page::Game) {
+                Notice::Info(message).show(ui, colors);
+            }
+            ui.horizontal_wrapped(|ui| {
+                if let Some(label) = launch {
+                    if primary(ui, !busy, label, colors) {
+                        self.request(Action::LaunchGame, ui.ctx());
+                    }
+                } else if !busy && primary(ui, true, "Перейти в Google Play", colors) {
+                    self.switch_page(Page::Play, ui.ctx());
                 }
-            } else if !self.status_error.is_empty() {
-                ui.label(&self.status_error);
-            }
-            if matches!(self.pending, Some((Action::LaunchGame, _))) {
-                ui.label("Открываем игру…");
-            } else if !self.game_notice.is_empty() {
-                ui.label(&self.game_notice);
-            }
-            if ui
-                .add_enabled(!busy, Button::new("Проверить ещё раз"))
-                .clicked()
-            {
-                self.game_notice.clear();
-                self.request(Action::Inspect, ui.ctx());
+                let retry = self.status_error.is_some()
+                    || matches!(self.game_notice, Some(Notice::Error(_)));
+                if secondary(
+                    ui,
+                    !busy,
+                    if retry {
+                        "Проверить ещё раз"
+                    } else {
+                        "Обновить статус"
+                    },
+                ) {
+                    self.request(Action::Inspect, ui.ctx());
+                }
+            });
+            if has_status && let Some(message) = self.pending_text(Page::Game) {
+                Notice::Info(message).show(ui, colors);
+            } else if let Some(notice) = &self.game_notice {
+                notice.show(ui, colors);
             }
         });
-        ui.add_space(12.0);
-        let open = self.controls_open;
-        let label = if open {
+        ui.add_space(8.0);
+        let label = if self.controls_open {
             "Закрыть проверку управления"
         } else {
             "Проверить управление"
         };
-        if ui.button(label).clicked() {
-            if open {
+        if secondary(ui, true, label) {
+            if self.controls_open {
                 self.hide_controls();
             } else {
                 self.controls_open = true;
             }
         }
         if self.controls_open {
-            let controls = self.controls.get_or_insert_with(Controls::default);
-            ui.label(
-                RichText::new(
-                    "Локальная проверка ввода. Раскладка применяется только в этом окне.",
-                )
-                .size(16.0)
-                .color(MUTED),
-            );
-            controls.ui(ui);
+            panel(ui, colors, |ui| {
+                ui.label(
+                    RichText::new("Раскладка применяется в этом поле проверки.")
+                        .color(colors.muted),
+                );
+                self.controls.get_or_insert_with(Controls::default).ui(ui);
+            });
         }
     }
 }
 
-fn panel() -> Frame {
+fn panel(ui: &mut egui::Ui, colors: &Palette, show: impl FnOnce(&mut egui::Ui)) {
     Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0_f32, LINE))
-        .corner_radius(10)
-        .inner_margin(Margin::same(18))
+        .fill(colors.surface)
+        .stroke(Stroke::new(1.0_f32, colors.border))
+        .corner_radius(14)
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            show(ui);
+        });
 }
 
-fn primary(ui: &mut egui::Ui, enabled: bool, label: &str) -> bool {
+fn secondary(ui: &mut egui::Ui, enabled: bool, label: &str) -> bool {
+    ui.add_enabled(enabled, Button::new(label).wrap().min_size(vec2(0.0, 40.0)))
+        .clicked()
+}
+
+fn primary(ui: &mut egui::Ui, enabled: bool, label: &str, colors: &Palette) -> bool {
     ui.add_enabled(
         enabled,
-        Button::new(heading(label, 17.0).color(Color32::from_rgb(25, 45, 28)))
-            .fill(MINT)
+        Button::new(heading(label, 16.0, colors.action_ink))
+            .fill(colors.action)
             .corner_radius(6)
-            .min_size(vec2(0.0, 38.0)),
+            .wrap()
+            .min_size(vec2(0.0, 40.0)),
     )
     .clicked()
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.receive();
-        egui::TopBottomPanel::bottom("renderer")
-            .frame(Frame::new().inner_margin(Margin::symmetric(26, 7)))
-            .show(ctx, |ui| {
-                ui.label(RichText::new(&self.renderer).size(13.0).color(MUTED));
-            });
+        self.receive(ctx);
+        let focused = ctx.input(|input| input.focused);
+        if focused && !self.focused && self.page == Page::Game {
+            self.request(Action::Inspect, ctx);
+        }
+        self.focused = focused;
+        if let Some(pending) = &self.pending
+            && let Some(remaining) = WAIT_NOTICE.checked_sub(pending.started.elapsed())
+        {
+            ctx.request_repaint_after(remaining);
+        }
+
+        let colors = Palette::for_theme(ctx.theme());
         egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(BG)
-                    .inner_margin(Margin::symmetric(26, 18)),
-            )
+            .frame(Frame::new().fill(colors.background))
             .show(ctx, |ui| {
-                self.header(ui);
-                ui.add_space(12.0);
-                egui::ScrollArea::vertical()
-                    .id_salt(match self.page {
-                        Page::Play => "play",
-                        Page::Game => "game",
-                    })
-                    .show(ui, |ui| match self.page {
-                        Page::Play => self.store(ui),
-                        Page::Game => self.game(ui),
-                    });
+                let width = ui.available_width();
+                let height = ui.available_height();
+                let side_margin = if width < 500.0 { 14.0 } else { 28.0 };
+                let gutter = (0.5 * (width - 748.0)).max(side_margin);
+                let content = (width - 2.0 * gutter - ui.spacing().item_spacing.x).max(0.0);
+                ui.horizontal_top(|ui| {
+                    ui.add_space(gutter);
+                    ui.allocate_ui_with_layout(
+                        vec2(content, height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(content);
+                            let keep_header_visible = height >= 320.0;
+                            if keep_header_visible {
+                                ui.add_space(17.0);
+                                self.header(ui, &colors);
+                                ui.add_space(13.0);
+                            }
+                            egui::ScrollArea::vertical()
+                                .id_salt(self.page.title())
+                                .show(ui, |ui| {
+                                    if !keep_header_visible {
+                                        ui.add_space(17.0);
+                                        self.header(ui, &colors);
+                                        ui.add_space(13.0);
+                                    }
+                                    match self.page {
+                                        Page::Play => self.store(ui, &colors),
+                                        Page::Game => self.game(ui, &colors),
+                                    }
+                                    ui.add_space(16.0);
+                                });
+                        },
+                    );
+                });
             });
     }
 }
 
 pub fn run() -> Result<String, String> {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!(
+        "../packaging/linux/io.github.pluseight8.TapShift.png"
+    ))
+    .map_err(|error| format!("Не удалось загрузить значок TapShift. {error}"))?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_app_id("TapShift")
+            .with_app_id(APP_ID)
             .with_title("TapShift")
             .with_inner_size([740.0, 565.0])
-            .with_min_inner_size([470.0, 380.0])
-            .with_icon(egui::IconData::default()),
+            .with_min_inner_size([360.0, 330.0])
+            .with_icon(icon),
         centered: true,
         ..Default::default()
     };
@@ -339,5 +602,5 @@ pub fn run() -> Result<String, String> {
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
     .map(|()| String::new())
-    .map_err(|e| format!("Не удалось открыть окно: {e}"))
+    .map_err(|error| format!("Не удалось открыть окно. {error}"))
 }

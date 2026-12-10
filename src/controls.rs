@@ -1,6 +1,8 @@
-use std::{env, fs, io, io::Write, path::PathBuf, time::Duration};
+use std::{io, time::Duration};
 
-use eframe::egui::{Color32, Event, Key, Sense, Ui, Vec2, vec2};
+use crate::settings;
+
+use eframe::egui::{Event, Key, Sense, Ui, Vec2, vec2};
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs, GilrsBuilder};
 
 const WASD: [Key; 4] = [Key::W, Key::A, Key::S, Key::D];
@@ -11,26 +13,34 @@ const ARROWS: [Key; 4] = [
     Key::ArrowRight,
 ];
 const DIRECTIONS: [&str; 4] = ["Вверх", "Влево", "Вниз", "Вправо"];
-const DEAD_ZONE: f32 = 0.15;
-
-fn profile_path() -> io::Result<PathBuf> {
-    #[cfg(target_os = "windows")]
-    let base = env::var_os("APPDATA").map(PathBuf::from);
-    #[cfg(not(target_os = "windows"))]
-    let base = env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
-    base.map(|path| path.join("TapShift").join("controls"))
-        .ok_or_else(|| io::Error::other("не найден каталог настроек пользователя"))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stick {
+    dead_zone: u8,
+    sensitivity: u8,
 }
+
+const DEFAULT_STICK: Stick = Stick {
+    dead_zone: 15,
+    sensitivity: 100,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Profile {
+    bindings: [Key; 4],
+    stick: Stick,
+}
+
+const DEFAULT_PROFILE: Profile = Profile {
+    bindings: WASD,
+    stick: DEFAULT_STICK,
+};
 
 fn bindable(key: Key) -> bool {
     ARROWS.contains(&key)
         || (key.name().len() == 1 && key.name().as_bytes()[0].is_ascii_uppercase())
 }
 
-fn parse_profile(text: &str) -> Option<[Key; 4]> {
+fn parse_profile(text: &str) -> Option<Profile> {
     let mut keys = text.split_whitespace();
     let mut bindings = WASD;
     for i in 0..bindings.len() {
@@ -40,18 +50,34 @@ fn parse_profile(text: &str) -> Option<[Key; 4]> {
         }
         bindings[i] = key;
     }
-    keys.next().is_none().then_some(bindings)
+    let stick = match (keys.next(), keys.next(), keys.next()) {
+        (None, None, None) => DEFAULT_STICK,
+        (Some(dead_zone), Some(sensitivity), None) => {
+            let dead_zone = dead_zone.parse().ok()?;
+            let sensitivity = sensitivity.parse().ok()?;
+            if !(0..=45).contains(&dead_zone) || !(50..=200).contains(&sensitivity) {
+                return None;
+            }
+            Stick {
+                dead_zone,
+                sensitivity,
+            }
+        }
+        _ => return None,
+    };
+    Some(Profile { bindings, stick })
 }
 
-fn save_profile(bindings: [Key; 4]) -> io::Result<()> {
-    let path = profile_path()?;
-    let dir = path.parent().expect("profile path includes a file name");
-    fs::create_dir_all(dir)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    writeln!(tmp, "{}", bindings.map(Key::name).join(" "))?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path)?;
-    Ok(())
+fn save_profile(profile: Profile) -> io::Result<()> {
+    settings::write(
+        "controls",
+        &format!(
+            "{}\n{} {}\n",
+            profile.bindings.map(Key::name).join(" "),
+            profile.stick.dead_zone,
+            profile.stick.sensitivity,
+        ),
+    )
 }
 
 /// Android screen coordinates and the preview both grow downwards on the Y axis.
@@ -60,16 +86,20 @@ fn keyboard_vector(held: [bool; 4]) -> Vec2 {
     vec2(right - left, down - up).normalized()
 }
 
-fn stick_vector(raw: Vec2) -> Vec2 {
+fn stick_vector(raw: Vec2, settings: Stick) -> Vec2 {
+    let dead_zone = f32::from(settings.dead_zone) / 100.0;
     let length = raw.length();
-    if !length.is_finite() || length <= DEAD_ZONE {
+    if !length.is_finite() || length <= dead_zone {
         return Vec2::ZERO;
     }
-    raw / length * ((length.min(1.0) - DEAD_ZONE) / (1.0 - DEAD_ZONE))
+    let sensitivity = f32::from(settings.sensitivity) / 100.0;
+    let magnitude = ((length.min(1.0) - dead_zone) / (1.0 - dead_zone) * sensitivity).min(1.0);
+    raw / length * magnitude
 }
 
 pub struct Controls {
-    bindings: [Key; 4],
+    profile: Profile,
+    stick_preview: Stick,
     held: [bool; 4],
     capture: Option<usize>,
     notice: String,
@@ -80,20 +110,23 @@ pub struct Controls {
 
 impl Default for Controls {
     fn default() -> Self {
-        let read = profile_path().and_then(fs::read_to_string);
-        let (bindings, notice) = match read {
+        let (profile, notice) = match settings::read("controls") {
             Ok(text) => match parse_profile(&text) {
-                Some(keys) => (keys, String::new()),
+                Some(profile) => (profile, String::new()),
                 None => (
-                    WASD,
-                    "В профиле недопустимые клавиши. Выбрана раскладка WASD.".into(),
+                    DEFAULT_PROFILE,
+                    "Профиль управления не прочитан. Используются исходные настройки.".into(),
                 ),
             },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (WASD, String::new()),
-            Err(e) => (WASD, format!("Не удалось прочитать профиль клавиш: {e}")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (DEFAULT_PROFILE, String::new()),
+            Err(e) => (
+                DEFAULT_PROFILE,
+                format!("Не удалось прочитать профиль управления: {e}"),
+            ),
         };
         Self {
-            bindings,
+            profile,
+            stick_preview: profile.stick,
             notice,
             held: [false; 4],
             capture: None,
@@ -110,17 +143,67 @@ impl Controls {
         self.held = [false; 4];
         self.capture = None;
         self.pad_armed = false;
+        self.stick_preview = self.profile.stick;
     }
 
     fn set_keys(&mut self, keys: [Key; 4]) {
         self.capture = None;
         self.held = [false; 4];
-        match save_profile(keys) {
+        let profile = Profile {
+            bindings: keys,
+            ..self.profile
+        };
+        self.apply(profile);
+    }
+
+    fn apply(&mut self, profile: Profile) {
+        if profile == self.profile {
+            self.notice.clear();
+            return;
+        }
+        match save_profile(profile) {
             Ok(()) => {
-                self.bindings = keys;
+                self.profile = profile;
                 self.notice.clear();
             }
-            Err(e) => self.notice = format!("Не удалось сохранить раскладку: {e}"),
+            Err(error) => {
+                self.stick_preview = self.profile.stick;
+                self.notice = format!("Не удалось сохранить профиль управления: {error}");
+            }
+        }
+    }
+
+    fn edit_stick(&mut self, ui: &mut Ui) {
+        let changed = ui
+            .scope(|ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - 70.0).clamp(36.0, 164.0);
+                let mut changed = false;
+                for (value, range, label) in [
+                    (&mut self.stick_preview.dead_zone, 0..=45, "Мёртвая зона"),
+                    (
+                        &mut self.stick_preview.sensitivity,
+                        50..=200,
+                        "Чувствительность стика",
+                    ),
+                ] {
+                    let label = ui.label(label);
+                    let slider = ui
+                        .add(
+                            eframe::egui::Slider::new(value, range)
+                                .suffix("%")
+                                .trailing_fill(true),
+                        )
+                        .labelled_by(label.id);
+                    changed |= slider.drag_stopped() || (slider.changed() && !slider.dragged());
+                }
+                changed
+            })
+            .inner;
+        if changed {
+            self.apply(Profile {
+                stick: self.stick_preview,
+                ..self.profile
+            });
         }
     }
 
@@ -134,6 +217,7 @@ impl Controls {
                 self.notice.clear();
             } else if bindable(key) {
                 if self
+                    .profile
                     .bindings
                     .iter()
                     .enumerate()
@@ -141,12 +225,12 @@ impl Controls {
                 {
                     self.notice = "Клавиша уже назначена другому направлению.".into();
                 } else {
-                    let mut keys = self.bindings;
+                    let mut keys = self.profile.bindings;
                     keys[i] = key;
                     self.set_keys(keys);
                 }
             }
-        } else if let Some(index) = self.bindings.iter().position(|&b| b == key) {
+        } else if let Some(index) = self.profile.bindings.iter().position(|&b| b == key) {
             self.held[index] = pressed;
         }
     }
@@ -157,7 +241,7 @@ impl Controls {
                 let binding = if self.capture == Some(i) {
                     "…"
                 } else {
-                    self.bindings[i].symbol_or_name()
+                    self.profile.bindings[i].symbol_or_name()
                 };
                 if ui.button(format!("{label} {binding}")).clicked() {
                     self.capture = Some(i);
@@ -168,11 +252,14 @@ impl Controls {
         });
         ui.horizontal_wrapped(|ui| {
             ui.label("Раскладка");
-            if ui.selectable_label(self.bindings == WASD, "WASD").clicked() {
+            if ui
+                .selectable_label(self.profile.bindings == WASD, "WASD")
+                .clicked()
+            {
                 self.set_keys(WASD);
             }
             if ui
-                .selectable_label(self.bindings == ARROWS, "Стрелки")
+                .selectable_label(self.profile.bindings == ARROWS, "Стрелки")
                 .clicked()
             {
                 self.set_keys(ARROWS);
@@ -190,6 +277,7 @@ impl Controls {
         let pads = self.pads.get_or_insert_with(|| {
             GilrsBuilder::new()
                 .with_force_feedback(false)
+                .with_default_filters(false)
                 .build()
                 .map_err(|e| e.to_string())
         });
@@ -225,10 +313,10 @@ impl Controls {
             return (Vec2::ZERO, false);
         }
         ui.ctx().request_repaint_after(Duration::from_millis(8));
-        let stick = stick_vector(vec2(
-            pad.value(Axis::LeftStickX),
-            -pad.value(Axis::LeftStickY),
-        ));
+        let stick = stick_vector(
+            vec2(pad.value(Axis::LeftStickX), -pad.value(Axis::LeftStickY)),
+            self.stick_preview,
+        );
         let pressed = pad.is_pressed(Button::South);
         // Reconnecting or returning to the window requires a neutral sample first.
         self.pad_armed |= stick == Vec2::ZERO && !pressed;
@@ -264,6 +352,7 @@ impl Controls {
             self.deactivate();
         }
         self.key_editor(ui);
+        ui.collapsing("Настройки стика", |ui| self.edit_stick(ui));
         let (stick, pad_button) = self.gamepad(ui, focused);
         let keys = keyboard_vector(self.held);
         let movement = if keys != Vec2::ZERO { keys } else { stick };
@@ -283,7 +372,7 @@ impl Controls {
             .hover_pos()
             .filter(|pos| focused && rect.contains(*pos));
         if let Some(pos) = pointer {
-            painter.circle_stroke(pos, 6.0, (1.5, Color32::LIGHT_GRAY));
+            painter.circle_stroke(pos, 6.0, (1.5, visuals.text_color()));
             let rel = (pos - rect.min) / rect.size();
             let pressed = ui.input(|i| i.pointer.primary_down());
             ui.label(format!(
@@ -315,12 +404,28 @@ mod tests {
 
     #[test]
     fn profiles_accept_four_distinct_physical_keys() {
-        assert_eq!(parse_profile("Up Left Down Right\n"), Some(ARROWS));
+        assert_eq!(
+            parse_profile("Up Left Down Right\n"),
+            Some(Profile {
+                bindings: ARROWS,
+                ..DEFAULT_PROFILE
+            })
+        );
         assert_eq!(
             parse_profile("I J K L"),
-            Some([Key::I, Key::J, Key::K, Key::L])
+            Some(Profile {
+                bindings: [Key::I, Key::J, Key::K, Key::L],
+                ..DEFAULT_PROFILE
+            })
         );
-        for invalid in ["W A S A", "W A S", "W A S D X", "F11 A S D"] {
+        for invalid in [
+            "W A S A",
+            "W A S",
+            "W A S D X",
+            "F11 A S D",
+            "W A S D 46 100",
+            "W A S D 15 49",
+        ] {
             assert_eq!(parse_profile(invalid), None);
         }
     }
@@ -328,14 +433,14 @@ mod tests {
     #[test]
     fn focus_loss_releases_keys_and_cancels_pending_rebind() {
         let mut controls = Controls {
-            bindings: WASD,
+            profile: DEFAULT_PROFILE,
             ..Controls::default()
         };
         controls.on_key(Key::W, true);
         assert_eq!(keyboard_vector(controls.held), vec2(0.0, -1.0));
         controls.capture = Some(0);
         controls.on_key(Key::A, true);
-        assert_eq!(controls.bindings, WASD);
+        assert_eq!(controls.profile.bindings, WASD);
         assert!(!controls.notice.is_empty());
         controls.deactivate();
         assert_eq!(keyboard_vector(controls.held), Vec2::ZERO);
@@ -343,13 +448,28 @@ mod tests {
     }
 
     #[test]
+    fn old_profiles_load_and_custom_sticks_apply_their_scale() {
+        assert_eq!(parse_profile("W A S D"), Some(DEFAULT_PROFILE));
+        let profile = parse_profile("W A S D\n25 150\n").unwrap();
+        assert_eq!(
+            profile.stick,
+            Stick {
+                dead_zone: 25,
+                sensitivity: 150
+            }
+        );
+        assert_eq!(stick_vector(vec2(0.25, 0.0), profile.stick), Vec2::ZERO);
+        assert_eq!(stick_vector(vec2(0.75, 0.0), profile.stick), vec2(1.0, 0.0));
+    }
+
+    #[test]
     fn motion_is_bounded_and_opposite_keys_cancel() {
         assert_eq!(keyboard_vector([true; 4]), Vec2::ZERO);
         let diagonal = keyboard_vector([true, true, false, false]);
         assert!(diagonal.x < 0.0 && diagonal.y < 0.0 && (diagonal.length() - 1.0).abs() < 1e-6);
-        assert_eq!(stick_vector(vec2(DEAD_ZONE, 0.0)), Vec2::ZERO);
-        assert_eq!(stick_vector(vec2(f32::NAN, 1.0)), Vec2::ZERO);
-        assert!((stick_vector(vec2(0.575, 0.0)).x - 0.5).abs() < 1e-6);
-        assert!((stick_vector(vec2(1.0, -1.0)).length() - 1.0).abs() < 1e-6);
+        assert_eq!(stick_vector(vec2(0.15, 0.0), DEFAULT_STICK), Vec2::ZERO);
+        assert_eq!(stick_vector(vec2(f32::NAN, 1.0), DEFAULT_STICK), Vec2::ZERO);
+        assert!((stick_vector(vec2(0.575, 0.0), DEFAULT_STICK).x - 0.5).abs() < 1e-6);
+        assert!((stick_vector(vec2(1.0, -1.0), DEFAULT_STICK).length() - 1.0).abs() < 1e-6);
     }
 }

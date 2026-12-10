@@ -1,0 +1,233 @@
+//! Process ownership and coordination of Waydroid actions on the Linux host.
+use super::command::{clean_command, run, waydroid_error};
+use std::{
+    env,
+    fs::{self, File, OpenOptions, TryLockError},
+    io::{BufRead, BufReader},
+    os::fd::OwnedFd,
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+        net::UnixStream,
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Child, Stdio},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+const RECHECK: Duration = Duration::from_millis(450);
+
+pub(super) fn uid() -> Result<u32, String> {
+    fs::metadata("/proc/self")
+        .map(|meta| meta.uid())
+        .map_err(|error| error.to_string())
+}
+
+fn runtime_dir() -> Result<PathBuf, String> {
+    let uid = uid()?;
+    let path = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
+    let meta =
+        fs::metadata(&path).map_err(|_| "Системный каталог пользовательской сессии недоступен.")?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err("Не удалось подтвердить системный каталог пользовательской сессии.".into());
+    }
+    Ok(path)
+}
+
+// CLI and GUI requests share a per-user file lock. Read-only inspection
+// remains independent so it can observe a session whilst it starts.
+pub(super) fn lock_launcher(deadline: Instant) -> Result<File, String> {
+    lock_file(&runtime_dir()?.join("tapshift-waydroid.lock"), deadline)
+}
+
+fn lock_file(path: &Path, deadline: Instant) -> Result<File, String> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .map_err(|error| format!("Не удалось открыть блокировку Waydroid: {error}"))?;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => pause(deadline),
+            Err(TryLockError::WouldBlock) => {
+                return Err("Предыдущий запрос к Waydroid ещё выполняется.".into());
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(format!("Не удалось заблокировать Waydroid: {error}"));
+            }
+        }
+    }
+}
+
+pub(super) fn pause(deadline: Instant) {
+    thread::sleep(RECHECK.min(deadline.saturating_duration_since(Instant::now())));
+}
+
+fn require_wayland() -> Result<(), String> {
+    let display = env::var_os("WAYLAND_DISPLAY")
+        .filter(|name| !name.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "wayland-0".into());
+    let socket = if display.is_absolute() {
+        display
+    } else {
+        runtime_dir()?.join(display)
+    };
+    if !fs::metadata(socket).is_ok_and(|meta| meta.file_type().is_socket()) {
+        return Err("Для запуска Android нужна активная графическая сессия Wayland.".into());
+    }
+    Ok(())
+}
+
+// Waydroid keeps its foreground session manager for the session's lifetime.
+// Once the request ends, retain the manager and reap it when it stops.
+#[derive(Default)]
+struct StartupLog {
+    failure: Option<String>,
+    concurrent: bool,
+    stream_closed: bool,
+}
+
+pub(super) struct Startup {
+    child: Option<Child>,
+    log: Arc<Mutex<StartupLog>>,
+}
+
+impl Startup {
+    pub(super) fn spawn() -> Result<Self, String> {
+        require_wayland()?;
+        let (reader, writer) = UnixStream::pair()
+            .map_err(|error| format!("Не удалось открыть журнал запуска Waydroid: {error}"))?;
+        let output = writer
+            .try_clone()
+            .map_err(|error| format!("Не удалось открыть журнал запуска Waydroid: {error}"))?;
+        let child = clean_command("waydroid")
+            .args(["session", "start"])
+            .process_group(0)
+            .stdout(Stdio::from(OwnedFd::from(output)))
+            .stderr(Stdio::from(OwnedFd::from(writer)))
+            .spawn()
+            .map_err(|error| format!("Не удалось запустить Waydroid: {error}"))?;
+        let log = Arc::default();
+        Self::read_log(reader, Arc::clone(&log));
+        Ok(Self {
+            child: Some(child),
+            log,
+        })
+    }
+
+    fn read_log(input: UnixStream, log: Arc<Mutex<StartupLog>>) {
+        thread::spawn(move || {
+            for line in BufReader::new(input).lines().map_while(Result::ok) {
+                if let Ok(mut log) = log.lock() {
+                    log.concurrent |= line
+                        .to_ascii_lowercase()
+                        .contains("session is already running");
+                    if let Some(error) = waydroid_error(&line, "") {
+                        log.failure = Some(error.chars().take(350).collect());
+                    }
+                }
+            }
+            if let Ok(mut log) = log.lock() {
+                log.stream_closed = true;
+            }
+        });
+    }
+
+    pub(super) fn result(&mut self, deadline: Instant) -> Result<(), String> {
+        let exited = self
+            .child
+            .as_mut()
+            .expect("session process")
+            .try_wait()
+            .map_err(|error| format!("Не удалось проверить запуск Waydroid: {error}"))?
+            .is_some();
+        let log = self.log.lock().map_err(|error| error.to_string())?;
+        if let Some(error) = &log.failure {
+            return Err(error.clone());
+        }
+        if !exited || !log.stream_closed || log.concurrent {
+            return Ok(());
+        }
+        drop(log);
+        // A competing ordinary Waydroid launcher can hold the session
+        // bus name before its Start method makes it visible in status.
+        if session_manager_present(deadline)? {
+            Ok(())
+        } else {
+            Err("Waydroid завершился до запуска Android.".into())
+        }
+    }
+}
+
+impl Drop for Startup {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+}
+
+pub(super) fn session_manager_present(deadline: Instant) -> Result<bool, String> {
+    let state = run(
+        "gdbus",
+        &[
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.DBus",
+            "--object-path",
+            "/org/freedesktop/DBus",
+            "--method",
+            "org.freedesktop.DBus.NameHasOwner",
+            "id.waydro.Session",
+        ],
+        deadline,
+    )?;
+    Ok(state.trim() == "(true,)")
+}
+
+pub(super) fn thaw(deadline: Instant) -> Result<(), String> {
+    run(
+        "gdbus",
+        &[
+            "call",
+            "--system",
+            "--dest",
+            "id.waydro.Container",
+            "--object-path",
+            "/ContainerManager",
+            "--method",
+            "id.waydro.ContainerManager.Unfreeze",
+        ],
+        deadline,
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launcher_lock_serializes_actions_and_allows_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("waydroid.lock");
+        let first = lock_file(&path, Instant::now() + Duration::from_secs(1)).unwrap();
+        let second = lock_file(&path, Instant::now() + Duration::from_millis(10)).unwrap_err();
+        assert!(second.contains("ещё выполняется"));
+        drop(first);
+        assert!(lock_file(&path, Instant::now() + Duration::from_secs(1)).is_ok());
+    }
+}

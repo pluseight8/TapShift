@@ -1,0 +1,5 @@
+[advisories]
+# eframe 0.33 uses ab_glyph → owned_ttf_parser → ttf-parser. TapShift parses
+# its own bundled fonts. RustSec currently publishes a maintenance warning
+# with no fixed version. Remove this exception when the font stack migrates.
+ignore = ["RUSTSEC-2026-0192"]

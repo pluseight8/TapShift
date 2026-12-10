@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.pluseight8.TapShift</id>
+  <name>TapShift</name>
+  <summary>Open Google Play and launch an installed mobile game</summary>
+  <summary xml:lang="ru">Открытие Google Play и запуск установленной мобильной игры</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.pluseight8">
+    <name>TapShift contributors</name>
+  </developer>
+  <description>
+    <p>TapShift gives Google Play and the game their own desktop entry points.
+    Local Android app launch on Linux requires a working Waydroid environment.</p>
+    <p xml:lang="ru">TapShift открывает Google Play и игру из двух разделов
+    настольного приложения. Для локального запуска на Linux требуется рабочая
+    среда Waydroid.</p>
+  </description>
+  <launchable type="desktop-id">io.github.pluseight8.TapShift.desktop</launchable>
+  <url type="homepage">https://github.com/pluseight8/TapShift</url>
+  <url type="bugtracker">https://github.com/pluseight8/TapShift/issues</url>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@VERSION@" date="@DATE@"/>
+  </releases>
+</component>

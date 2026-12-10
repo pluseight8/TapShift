@@ -36,7 +36,7 @@ pub fn open_play() -> Result<(), String> {
 }
 
 #[cfg(windows)]
-pub use win::{game_shortcut_available, launch_game, open_play};
+pub use win::{game_shortcut_available, launch_game, open_play, open_windows_store};
 
 #[cfg(any(windows, test))]
 fn game_uri(text: &str) -> Option<&str> {
@@ -170,6 +170,10 @@ mod win {
 
     pub fn open_play() -> Result<(), String> {
         open(&BRAWL_STARS.play_url())
+    }
+
+    pub fn open_windows_store() -> Result<(), String> {
+        open("https://play.google.com/googleplaygames")
     }
 
     fn read_link(path: &Path) -> Option<String> {

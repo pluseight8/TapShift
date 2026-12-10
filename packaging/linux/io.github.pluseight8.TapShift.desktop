@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=TapShift
+Comment=Open Google Play and launch an installed game
+Comment[ru]=Открытие Google Play и запуск установленной игры
+Exec=tapshift
+Icon=io.github.pluseight8.TapShift
+StartupWMClass=io.github.pluseight8.TapShift
+Terminal=false
+Categories=Game;

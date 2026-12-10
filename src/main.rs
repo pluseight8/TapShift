@@ -1,9 +1,15 @@
+#![cfg_attr(
+    all(windows, feature = "windows-gui", not(test)),
+    windows_subsystem = "windows"
+)]
+
 mod app;
 mod controls;
 mod desktop;
 mod game;
 mod official;
 mod runtime;
+mod settings;
 mod theme;
 
 use std::process::ExitCode;

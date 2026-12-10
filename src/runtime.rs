@@ -3,23 +3,30 @@
 mod adb;
 
 #[cfg(target_os = "linux")]
+mod command;
+
+#[cfg(target_os = "linux")]
+mod lifecycle;
+
+#[cfg(target_os = "linux")]
 mod linux {
-    use super::adb;
+    use super::{
+        adb,
+        command::run,
+        lifecycle::{Startup, lock_launcher, pause, session_manager_present, thaw, uid},
+    };
     use crate::game::BRAWL_STARS;
     use std::{
-        env, fs,
-        io::{BufRead, BufReader},
+        env,
+        fs::File,
         net::Ipv4Addr,
-        os::unix::{fs::MetadataExt, process::CommandExt},
-        process::{Command, Stdio},
-        sync::{Arc, Mutex},
-        thread,
         time::{Duration, Instant},
     };
 
     const CLOCK: &str = "com.android.deskclock";
     const STORE: &str = "com.android.vending";
-    const RECHECK: Duration = Duration::from_millis(450);
+    const READY_TIMEOUT: Duration = Duration::from_secs(60);
+    const INSPECT_TIMEOUT: Duration = Duration::from_secs(12);
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum GameState {
@@ -41,59 +48,6 @@ mod linux {
         Transitioning,
         Frozen,
         Running { serial: Option<String> },
-    }
-
-    fn cli_error(line: &str) -> bool {
-        let line = line.to_ascii_lowercase();
-        [
-            "failed",
-            "error:",
-            "not initialized",
-            "session is stopped",
-            "container is not listening",
-            "traceback",
-            "exception",
-        ]
-        .iter()
-        .any(|needle| line.contains(needle))
-    }
-
-    fn run(program: &str, args: &[&str]) -> Result<String, String> {
-        let result = Command::new("timeout")
-            .args(["--kill-after=1s", "6s", program])
-            .args(args)
-            .stdin(Stdio::null())
-            .env("LC_ALL", "C")
-            .env_remove("ADB_SERVER_SOCKET")
-            .env_remove("ANDROID_ADB_SERVER_ADDRESS")
-            .env_remove("ANDROID_ADB_SERVER_PORT")
-            .output()
-            .map_err(|error| format!("Не удалось вызвать GNU timeout: {error}"))?;
-        let stdout = String::from_utf8_lossy(&result.stdout);
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        if program == "waydroid" {
-            if stdout.lines().chain(stderr.lines()).any(|line| {
-                line.to_ascii_lowercase()
-                    .contains("waydroid is not initialized")
-            }) {
-                return Err("Среда Waydroid не инициализирована.".into());
-            }
-            if let Some(error) = stderr.lines().find(|line| cli_error(line)) {
-                return Err(format!("Waydroid: {error}"));
-            }
-        }
-        match result.status.code() {
-            Some(0) => Ok(stdout.trim().to_owned()),
-            Some(124 | 137) | None => Err(format!(
-                "{program}: время ожидания истекло или процесс прерван"
-            )),
-            Some(127) => Err(format!("{program} отсутствует в PATH")),
-            _ => Err(format!(
-                "{program}: {} ({})",
-                stderr.lines().next().unwrap_or("ошибка выполнения"),
-                result.status
-            )),
-        }
     }
 
     fn field<'a>(output: &'a str, name: &str) -> Option<&'a str> {
@@ -134,17 +88,12 @@ mod linux {
         }
     }
 
-    fn session() -> Result<Session, String> {
-        let uid = fs::metadata("/proc/self").map_err(|e| e.to_string())?.uid();
-        parse_session(&run("waydroid", &["status"])?, uid)
+    fn session(deadline: Instant) -> Result<Session, String> {
+        snapshot(&run("waydroid", &["status"], deadline)?)
     }
 
-    fn apps() -> Result<String, String> {
-        let apps = run("waydroid", &["app", "list"])?;
-        if !apps.lines().any(|line| line.starts_with("packageName:")) {
-            return Err("Waydroid не вернул список запускаемых приложений".into());
-        }
-        Ok(apps)
+    fn snapshot(status: &str) -> Result<Session, String> {
+        parse_session(status, uid()?)
     }
 
     fn listed(apps: &str, package: &str) -> bool {
@@ -162,10 +111,10 @@ mod linux {
         }
     }
 
-    fn inventory(apps: &str, serial: Option<&str>) -> Availability {
+    fn inventory(apps: &str, serial: Option<&str>, deadline: Instant) -> Availability {
         let game = listed(apps, BRAWL_STARS.package);
         let installer = if game {
-            serial.and_then(|s| adb::installer(s, BRAWL_STARS.package))
+            serial.and_then(|s| adb::installer(s, BRAWL_STARS.package, deadline))
         } else {
             None
         };
@@ -176,17 +125,22 @@ mod linux {
     }
 
     pub fn availability() -> Result<Availability, String> {
-        match session()? {
+        let deadline = Instant::now() + INSPECT_TIMEOUT;
+        match session(deadline)? {
             Session::Stopped => Ok(Availability::Stopped),
             Session::Transitioning => Err("Среда Waydroid меняет состояние.".into()),
             Session::Frozen => Ok(Availability::Frozen),
-            Session::Running { serial } => Ok(inventory(&ready_packages()?, serial.as_deref())),
+            Session::Running { serial } => Ok(inventory(
+                &ready_packages(deadline)?,
+                serial.as_deref(),
+                deadline,
+            )),
         }
     }
 
     pub fn report() -> String {
         let host = format!("Linux {}", env::consts::ARCH);
-        let version = match run("waydroid", &["--version"]) {
+        let version = match run("waydroid", &["--version"], Instant::now() + INSPECT_TIMEOUT) {
             Ok(v) => v,
             Err(e) => return format!("{host}\n{e}"),
         };
@@ -212,119 +166,99 @@ mod linux {
         format!("{host} · Waydroid {version}\n{state}")
     }
 
-    // The session manager is a foreground service and must outlive TapShift. Reap
-    // its process on exit. Keep one line of diagnostics even for a zero exit code.
-    fn start_session() -> Result<(), String> {
-        let mut child = Command::new("waydroid")
-            .args(["session", "start"])
-            .env("LC_ALL", "C")
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        let last = Arc::new(Mutex::new(String::new()));
-        let log = Arc::clone(&last);
-        let stderr = child.stderr.take().expect("piped session stderr");
-        let (exit, result) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if let Ok(mut log) = log.lock() {
-                    *log = line.chars().take(350).collect();
+    fn ready_apps(deadline: Instant) -> Result<(String, Option<String>), String> {
+        let mut startup: Option<Startup> = None;
+        let mut starting = false;
+        let mut thawed = false;
+        let mut last_error = "Waydroid не подтвердил готовность Android.".to_owned();
+        while Instant::now() < deadline {
+            let status = match run("waydroid", &["status"], deadline) {
+                Ok(status) => snapshot(&status)?,
+                Err(error) if starting => {
+                    if let Some(startup) = &mut startup {
+                        startup.result(deadline)?;
+                    }
+                    last_error = error;
+                    pause(deadline);
+                    continue;
                 }
-            }
-            let _ = exit.send(child.wait());
-        });
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            match session() {
-                Ok(Session::Running { .. } | Session::Frozen) => return Ok(()),
-                Ok(Session::Stopped | Session::Transitioning) => {}
                 Err(error) => return Err(error),
-            }
-            let expired = Instant::now() >= deadline;
-            if result.try_recv().is_ok() || expired {
-                let detail = last.lock().map(|line| line.clone()).unwrap_or_default();
-                // A concurrent instance may own the session name before the container
-                // service publishes its UID and running state. Let that start finish.
-                if expired || !detail.to_ascii_lowercase().contains("already running") {
-                    return Err(format!("Waydroid не подтвердил запуск сессии. {detail}"));
+            };
+            match status {
+                Session::Stopped => {
+                    if let Some(startup) = &mut startup {
+                        startup.result(deadline)?;
+                    } else if !session_manager_present(deadline)? {
+                        startup = Some(Startup::spawn()?);
+                    }
+                    starting = true;
                 }
-            }
-            thread::sleep(RECHECK);
-        }
-    }
-
-    fn ready_apps() -> Result<(String, Option<String>), String> {
-        let initial = session()?;
-        let cold = matches!(initial, Session::Stopped | Session::Transitioning);
-        if matches!(initial, Session::Stopped) {
-            start_session()?;
-        }
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            match session()? {
-                Session::Stopped if !cold => return Err("Сессия Waydroid остановлена".into()),
-                Session::Stopped | Session::Transitioning => {}
-                Session::Frozen => {
-                    // The same documented container service method used by `waydroid app launch`.
-                    run(
-                        "gdbus",
-                        &[
-                            "call",
-                            "--system",
-                            "--dest",
-                            "id.waydro.Container",
-                            "--object-path",
-                            "/ContainerManager",
-                            "--method",
-                            "id.waydro.ContainerManager.Unfreeze",
-                        ],
-                    )?;
+                Session::Transitioning => starting = true,
+                Session::Frozen if !thawed => {
+                    thaw(deadline)?;
+                    thawed = true;
                 }
-                Session::Running { serial } => match ready_packages() {
+                Session::Frozen => {}
+                Session::Running { serial } => match ready_packages(deadline) {
                     Ok(list) => return Ok((list, serial)),
-                    Err(error) if Instant::now() >= deadline => return Err(error),
-                    Err(_) => {}
+                    Err(error) => {
+                        starting = true;
+                        last_error = error;
+                    }
                 },
             }
-            if Instant::now() >= deadline {
-                return Err("Waydroid не подтвердил готовность Android".into());
-            }
-            thread::sleep(RECHECK);
+            pause(deadline);
         }
+        Err(last_error)
     }
 
-    fn ready_packages() -> Result<String, String> {
-        if run("waydroid", &["prop", "get", "sys.boot_completed"])? != "1" {
+    fn ready_packages(deadline: Instant) -> Result<String, String> {
+        if run("waydroid", &["prop", "get", "sys.boot_completed"], deadline)? != "1" {
             return Err("Android ещё загружается.".into());
         }
-        apps()
+        // Boot readiness is separate from inventory. An image without any
+        // enabled launcher activities may legitimately return an empty list.
+        run("waydroid", &["app", "list"], deadline)
     }
 
-    fn launch_package(package: &str) -> Result<(), String> {
-        if !matches!(session()?, Session::Running { .. } | Session::Frozen) {
-            return Err("Сессия Waydroid остановлена".into());
+    fn launch_package(package: &str, deadline: Instant) -> Result<(), String> {
+        if !matches!(
+            session(deadline)?,
+            Session::Running { .. } | Session::Frozen
+        ) {
+            return Err("Сессия Waydroid остановлена.".into());
         }
-        run("waydroid", &["app", "launch", package])?;
-        if run("waydroid", &["prop", "get", "waydroid.active_apps"])? != package {
-            return Err(format!("Waydroid не подтвердил выбор окна {package}"));
+        run("waydroid", &["app", "launch", package], deadline)?;
+        if run(
+            "waydroid",
+            &["prop", "get", "waydroid.active_apps"],
+            deadline,
+        )? != package
+        {
+            return Err(format!("Waydroid не подтвердил выбор окна {package}."));
         }
         Ok(())
     }
 
+    fn action() -> Result<(Instant, File), String> {
+        let deadline = Instant::now() + READY_TIMEOUT;
+        let lock = lock_launcher(deadline)?;
+        Ok((deadline, lock))
+    }
+
     pub fn open_store() -> Result<(), String> {
-        let (list, _) = ready_apps()?;
+        let (deadline, _lock) = action()?;
+        let (list, _) = ready_apps(deadline)?;
         if !listed(&list, STORE) {
             return Err("В этой среде Waydroid нет запускаемого Google Play.".into());
         }
-        launch_package(STORE)
+        launch_package(STORE, deadline)
     }
 
     pub fn launch_game() -> Result<(), String> {
-        let (list, serial) = ready_apps()?;
-        match inventory(&list, serial.as_deref()) {
+        let (deadline, _lock) = action()?;
+        let (list, serial) = ready_apps(deadline)?;
+        match inventory(&list, serial.as_deref(), deadline) {
             Availability::Running { store: false, .. } => {
                 Err("В этой среде Waydroid нет запускаемого Google Play.".into())
             }
@@ -341,7 +275,7 @@ mod linux {
             Availability::Running {
                 game: GameState::Play | GameState::Unverified,
                 ..
-            } => launch_package(BRAWL_STARS.package),
+            } => launch_package(BRAWL_STARS.package, deadline),
             _ => Err("Android ещё не готов.".into()),
         }
     }
@@ -353,8 +287,13 @@ mod linux {
     }
 
     pub fn run_probe() -> Result<String, String> {
-        let (list, serial) = ready_apps()?;
-        if !vanilla_channel(&run("waydroid", &["prop", "get", "waydroid.system_ota"])?) {
+        let (deadline, _lock) = action()?;
+        let (list, serial) = ready_apps(deadline)?;
+        if !vanilla_channel(&run(
+            "waydroid",
+            &["prop", "get", "waydroid.system_ota"],
+            deadline,
+        )?) {
             return Err("Проба рассчитана на официальный стенд Waydroid VANILLA".into());
         }
         if listed(&list, STORE) || !listed(&list, CLOCK) {
@@ -363,25 +302,22 @@ mod linux {
         if run(
             "waydroid",
             &["prop", "get", "persist.waydroid.multi_windows"],
+            deadline,
         )? != "true"
         {
             return Err("Для пробы требуется режим отдельных окон Waydroid".into());
         }
-        launch_package(CLOCK)?;
-        if let Some(transport) = serial.as_deref().and_then(adb::connected_transport) {
-            let deadline = Instant::now() + Duration::from_secs(4);
+        launch_package(CLOCK, deadline)?;
+        if let Some(transport) = serial
+            .as_deref()
+            .and_then(|serial| adb::connected_transport(serial, deadline))
+        {
+            let deadline = deadline.min(Instant::now() + Duration::from_secs(4));
             loop {
-                let dump = run(
-                    "adb",
-                    &[
-                        "-t",
-                        &transport,
-                        "shell",
-                        "dumpsys",
-                        "activity",
-                        "activities",
-                    ],
-                )?;
+                let dump = adb::shell(&transport, "dumpsys activity activities", deadline)
+                    .map_err(|error| {
+                        format!("Не удалось прочитать состояние часов через ADB: {error}")
+                    })?;
                 if dump.lines().any(|line| {
                     (line.contains("mResumedActivity") || line.contains("topResumedActivity"))
                         && line.contains(" com.android.deskclock/")
@@ -394,7 +330,7 @@ mod linux {
                 if Instant::now() >= deadline {
                     return Err("Android не подтвердил активность системных часов.".into());
                 }
-                thread::sleep(RECHECK);
+                pause(deadline);
             }
         }
         Ok("Waydroid принял запрос и выбрал окно часов. Активность Android через ADB не проверялась.".into())
@@ -435,13 +371,6 @@ mod linux {
                 GameState::OtherInstaller
             );
             assert_eq!(game_state(false, Some(STORE)), GameState::Missing);
-        }
-
-        #[test]
-        fn detects_waydroid_failure_reported_with_success_exit_code() {
-            assert!(cli_error("[17:12:34] Failed to access IPlatform service"));
-            assert!(cli_error("[17:12:34] WayDroid session is stopped"));
-            assert!(!cli_error("[gbinder] Service manager appeared"));
         }
     }
 }

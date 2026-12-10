@@ -2,24 +2,48 @@
 use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-fn socket() -> io::Result<TcpStream> {
-    let stream = TcpStream::connect_timeout(
-        &SocketAddr::from((Ipv4Addr::LOCALHOST, 5037)),
-        Duration::from_millis(300),
-    )?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    Ok(stream)
+struct Socket {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        Err(io::Error::from(io::ErrorKind::TimedOut))
+    } else {
+        Ok(remaining)
+    }
+}
+
+impl Read for Socket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream
+            .set_read_timeout(Some(remaining(self.deadline)?))?;
+        self.stream.read(buf)
+    }
+}
+
+fn socket(deadline: Instant) -> io::Result<Socket> {
+    let timeout = remaining(deadline)?.min(Duration::from_millis(300));
+    let stream =
+        TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, 5037)), timeout)?;
+    Ok(Socket { stream, deadline })
 }
 
 // ADB smart-socket requests carry a four-digit hexadecimal length and receive OKAY/FAIL.
-fn request(stream: &mut TcpStream, service: &str) -> io::Result<()> {
-    stream.write_all(format!("{:04x}{service}", service.len()).as_bytes())?;
+fn request(socket: &mut Socket, service: &str) -> io::Result<()> {
+    socket
+        .stream
+        .set_write_timeout(Some(remaining(socket.deadline)?))?;
+    socket
+        .stream
+        .write_all(format!("{:04x}{service}", service.len()).as_bytes())?;
     let mut status = [0; 4];
-    stream.read_exact(&mut status)?;
+    socket.read_exact(&mut status)?;
     if &status == b"OKAY" {
         Ok(())
     } else {
@@ -27,8 +51,8 @@ fn request(stream: &mut TcpStream, service: &str) -> io::Result<()> {
     }
 }
 
-fn devices() -> io::Result<String> {
-    let mut stream = socket()?;
+fn devices(deadline: Instant) -> io::Result<String> {
+    let mut stream = socket(deadline)?;
     request(&mut stream, "host:devices-l")?;
     let mut header = [0; 4];
     stream.read_exact(&mut header)?;
@@ -52,24 +76,37 @@ pub(super) fn transport_id<'a>(devices: &'a str, serial: &str) -> Option<&'a str
     })
 }
 
-pub(super) fn connected_transport(serial: &str) -> Option<String> {
-    transport_id(&devices().ok()?, serial).map(str::to_owned)
+pub(super) fn connected_transport(serial: &str, deadline: Instant) -> Option<String> {
+    let deadline = deadline.min(Instant::now() + Duration::from_millis(400));
+    transport_id(&devices(deadline).ok()?, serial).map(str::to_owned)
 }
 
-pub(super) fn installer(serial: &str, package: &str) -> Option<String> {
+pub(super) fn installer(serial: &str, package: &str, deadline: Instant) -> Option<String> {
     // Both names originate in the project catalog, never from user input. Select
     // by transport ID so reconnecting a different device cannot redirect the query.
-    let id = connected_transport(serial)?;
-    let mut stream = socket().ok()?;
-    request(&mut stream, &format!("host:transport-id:{id}")).ok()?;
-    request(
-        &mut stream,
-        &format!("shell:pm list packages -i --user 0 {package}"),
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(2));
+    let id = connected_transport(serial, deadline)?;
+    let text = shell(
+        &id,
+        &format!("pm list packages -i --user 0 {package}"),
+        deadline,
     )
     .ok()?;
-    let mut text = String::new();
-    stream.take(16_384).read_to_string(&mut text).ok()?;
     parse_installer(&text, package).map(str::to_owned)
+}
+
+pub(super) fn shell(transport: &str, command: &str, deadline: Instant) -> io::Result<String> {
+    let mut stream = socket(deadline)?;
+    request(&mut stream, &format!("host:transport-id:{transport}"))?;
+    request(&mut stream, &format!("shell:{command}"))?;
+    let mut text = String::new();
+    // dumpsys output can include multiple tasks, but this is a local query.
+    // Bound the successful read as well as the deadline and reject truncation.
+    stream.take(262_145).read_to_string(&mut text)?;
+    if text.len() > 262_144 {
+        return Err(io::Error::other("Ответ ADB превышает допустимый размер"));
+    }
+    Ok(text)
 }
 
 fn parse_installer<'a>(text: &'a str, package: &str) -> Option<&'a str> {

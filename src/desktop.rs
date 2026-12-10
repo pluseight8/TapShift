@@ -76,3 +76,6 @@ pub fn local_store() -> Result<(), String> {
 pub fn open_web() -> Result<(), String> {
     official::open_play()
 }
+
+#[cfg(windows)]
+pub use official::open_windows_store;

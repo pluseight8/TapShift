@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -ne 2 ]]; then
+    printf 'Usage: %s <release binary> <output directory>\n' "$0" >&2
+    exit 2
+fi
+
+if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
+    printf 'The AppImage build needs an x86_64 Linux host.\n' >&2
+    exit 1
+fi
+
+for command in curl sha256sum file; do
+    if ! command -v "$command" >/dev/null; then
+        printf 'The AppImage build needs %s.\n' "$command" >&2
+        exit 1
+    fi
+done
+
+assets=$(cd -- "$(dirname -- "$0")" && pwd)
+project=$(cd -- "$assets/../.." && pwd)
+binary=$(realpath -- "$1")
+version_line=$("$binary" --version)
+if [[ ! $version_line =~ ^TapShift\ ([0-9]+\.[0-9]+\.[0-9]+([+.-][[:alnum:].+-]+)?)$ ]]; then
+    printf 'Expected TapShift version output, got %s\n' "$version_line" >&2
+    exit 1
+fi
+version=${BASH_REMATCH[1]}
+
+SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git -C "$project" log -1 --format=%ct)}
+if [[ ! $SOURCE_DATE_EPOCH =~ ^[0-9]+$ ]]; then
+    printf 'SOURCE_DATE_EPOCH must be a Unix timestamp.\n' >&2
+    exit 1
+fi
+export SOURCE_DATE_EPOCH
+release_date=$(date -u -d "@$SOURCE_DATE_EPOCH" +%F)
+
+mkdir -p -- "$2"
+destination=$(realpath -- "$2")
+work=$(mktemp -d -- "$destination/.appimage-build.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+
+download() {
+    local url=$1 checksum=$2 file=$3
+    curl --fail --location --silent --show-error --retry 3 --connect-timeout 10 \
+        --max-time 120 --proto '=https' --proto-redir '=https' --output "$file" "$url"
+    printf '%s  %s\n' "$checksum" "$file" | sha256sum --check
+}
+
+# Verify both executables before invoking appimagetool or embedding the runtime.
+download https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage \
+    ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 "$work/appimagetool"
+download https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64 \
+    2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d "$work/runtime-x86_64"
+chmod 0755 "$work/appimagetool"
+
+id=io.github.pluseight8.TapShift
+app="$work/TapShift.AppDir"
+desktop="$id.desktop"
+icon="usr/share/icons/hicolor/256x256/apps/$id.png"
+image=TapShift-x86_64.AppImage
+
+install -Dm755 "$binary" "$app/usr/bin/tapshift"
+install -Dm755 "$assets/AppRun" "$app/AppRun"
+install -Dm644 "$project/LICENSE" "$app/usr/share/licenses/tapshift/LICENSE"
+install -Dm644 "$project/assets/fonts/LICENSE.md" "$app/usr/share/licenses/tapshift/Source-Sans-3-OFL.md"
+install -Dm644 "$project/packaging/THIRD-PARTY.txt" "$app/usr/share/licenses/tapshift/THIRD-PARTY.txt"
+install -Dm644 "$assets/AppImage-runtime-LICENSE.txt" "$app/usr/share/licenses/tapshift/AppImage-runtime-LICENSE.txt"
+install -Dm644 "$assets/libfuse-LGPL-2.1.txt" "$app/usr/share/licenses/tapshift/libfuse-LGPL-2.1.txt"
+install -Dm644 "$assets/$id.png" "$app/$icon"
+install -d "$app/usr/share/applications" "$app/usr/share/metainfo"
+sed "/^Icon=/a X-AppImage-Version=$version" "$assets/$desktop" > "$app/usr/share/applications/$desktop"
+sed -e "s/@VERSION@/$version/g" -e "s/@DATE@/$release_date/g" \
+    "$assets/$id.metainfo.xml.in" > "$app/usr/share/metainfo/$id.appdata.xml"
+ln -s "usr/share/applications/$desktop" "$app/$desktop"
+ln -s "$icon" "$app/$id.png"
+ln -s "$id.png" "$app/.DirIcon"
+
+find "$app" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+
+(
+    cd -- "$work"
+    ./appimagetool --appimage-extract >/dev/null
+    ./squashfs-root/usr/bin/desktop-file-validate "$app/$desktop"
+    ARCH=x86_64 ./squashfs-root/AppRun \
+        --runtime-file "$work/runtime-x86_64" --mksquashfs-opt=-no-xattrs \
+        --mksquashfs-opt=-processors --mksquashfs-opt=2 \
+        --updateinformation 'gh-releases-zsync|pluseight8|TapShift|latest|TapShift-x86_64.AppImage.zsync' \
+        "$app" "$image"
+
+    # zsync records the AppImage's mtime. Normalize it and regenerate the sidecar.
+    touch -d "@$SOURCE_DATE_EPOCH" "$image"
+    LC_ALL=C TZ=UTC ./squashfs-root/usr/bin/zsyncmake -u "$image" -o "$image.zsync" "$image"
+)
+
+test -s "$work/$image"
+test -s "$work/$image.zsync"
+mv -f -- "$work/$image" "$work/$image.zsync" "$destination/"
