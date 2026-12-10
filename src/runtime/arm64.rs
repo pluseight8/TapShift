@@ -772,13 +772,22 @@ mod tests {
     #[test]
     fn profile_selection_does_not_ignore_a_running_guest_with_missing_data() {
         let runtime = tempfile::tempdir().unwrap();
-        let directory = runtime
-            .path()
-            .join("ts-arm64/profile-Gone00/guesthouse/run");
+        let profile_runtime = runtime.path().join("ts-arm64/profile-Gone00");
+        let directory = profile_runtime.join("guesthouse/run");
         fs::create_dir_all(&directory).unwrap();
         let listener = std::os::unix::net::UnixListener::bind(directory.join("qmp.sock")).unwrap();
         assert!(check_stopped_profiles(runtime.path()).is_err());
         drop(listener);
+        // A parallel test can have forked while the listener was open. Its
+        // close-on-exec descriptor disappears once that child has executed.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while running_qmp(&profile_runtime).unwrap() {
+            assert!(
+                Instant::now() < deadline,
+                "closed listener still accepts connections"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(check_stopped_profiles(runtime.path()).is_ok());
     }
 }

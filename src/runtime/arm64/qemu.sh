@@ -1,11 +1,11 @@
-#!/bin/sh
+#!/bin/bash
 set -eu
 
 qemu="${0%/*}/qemu-system-x86_64"
 
 # Guesthouse identifies its VM by the configured executable's argv[0].
 launch() {
-    exec /usr/bin/env --argv0="$0" -- "$qemu" "$@"
+    exec -a "$0" "$qemu" "$@"
 }
 
 for argument do
