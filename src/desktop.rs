@@ -102,8 +102,8 @@ pub fn inspect() -> Result<Status, String> {
                     ),
                     GameState::Play => ("Игра установлена через Google Play.", true),
                     GameState::Unverified => (
-                        "Игра установлена. Среда не сообщает источник установки.",
-                        true,
+                        "Источник установки игры неизвестен. Откройте страницу Brawl Stars в Google Play.",
+                        false,
                     ),
                     GameState::OtherInstaller => (
                         "Среда указала другой источник установки. Нужна версия из Google Play.",
@@ -139,6 +139,13 @@ pub fn launch() -> Result<(), String> {
     return runtime::launch_game();
     #[cfg(windows)]
     return official::launch_game();
+}
+
+pub fn launch_message() -> &'static str {
+    #[cfg(target_os = "linux")]
+    return "Android подтвердил активность Brawl Stars.";
+    #[cfg(windows)]
+    return "Запрос запуска передан Google Play Игры для ПК.";
 }
 
 pub fn local_store() -> Result<(), String> {

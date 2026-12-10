@@ -190,12 +190,11 @@ impl App {
             Err(TryRecvError::Disconnected) => Err("Действие прервано. Попробуйте ещё раз.".into()),
         };
         let action = pending.action;
-        // A game or store may have disappeared while the app was in the background.
-        // Refresh the inventory, leaving a second launch up to the user.
-        let failed_start =
-            matches!(action, Action::LaunchGame | Action::OpenStore) && result.is_err();
+        // A store request can start the Android session and reveal its inventory.
+        // After a failed launch, refresh the inventory without retrying the launch.
         let refresh = std::mem::take(&mut self.inspect_when_idle)
-            || failed_start
+            || (matches!(action, Action::OpenStore) && self.target == Target::Desktop)
+            || (matches!(action, Action::LaunchGame | Action::OpenStore) && result.is_err())
             || matches!(&result, Ok(Outcome::PhonePrepared));
         self.pending = None;
         self.complete(action, result);
@@ -230,7 +229,7 @@ impl App {
                         self.mirror_running = true;
                         "Процесс трансляции запущен. Управление остаётся на телефоне."
                     }
-                    Target::Desktop => "Запрос запуска передан игровой среде.",
+                    Target::Desktop => desktop::launch_message(),
                 }));
             }
             Err(error) => match action {

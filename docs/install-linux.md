@@ -16,6 +16,20 @@
 
 Канал обновлений использует опубликованные обычные релизы GitHub, включая версии 0.x. Черновики и релизы с отметкой *Pre-release* доступны только соответствующим пользователям или при ручной загрузке. Сборку, выложенную как предварительный релиз, можно скачать из GitHub и заменить через Gear Lever вручную. [Параметры GitHub Releases](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)
 
+## Инженерная проверка нативного Waydroid на Bazzite
+
+Для нового тестового профиля Bazzite с Waydroid и активной сессией Wayland. Следующие команды инициализируют Android на хосте и требуют системных прав. Используйте их только при отсутствии существующей установки Waydroid.
+
+```sh
+sudo waydroid init -s VANILLA -c https://ota.waydro.id/system -v https://ota.waydro.id/vendor
+sudo restorecon -R /var/lib/waydroid
+sudo systemctl start waydroid-container.service
+./TapShift-x86_64.AppImage pc start
+./TapShift-x86_64.AppImage doctor
+```
+
+Для Arc B390 ожидается сопоставление хостового драйвера `xe` с Vulkan HAL `intel`. Проверьте выполнение Vulkan-команды внутри Android по инструкции стенда. Этот профиль предназначен для проверки Android и GPU и не содержит Google Play. Для теста без изменений хостовой системы используйте изолированный стенд. [Настройка Waydroid в Bazzite](https://docs.bazzite.gg/Installing_and_Managing_Software/Waydroid_Setup_Guide/) · [Выбор Android-среды](runtime-architecture.md) · [Лабораторный стенд](pc-runtime-lab.md)
+
 ## Сборка пакета
 
 Соберите исполняемый файл на x86-64 Linux. Для публикуемой сборки используйте Ubuntu 24.04 или среду со столь же старой glibc. Пакет сохраняет требования ELF к ABI системы сборки. Скрипту нужны `curl`, `file`, Git и утилиты GNU. Он загружает `appimagetool` 1.9.1 и runtime 20251108 из официальных релизов AppImage, проверяет их SHA-256 и использует валидатор и упаковщик из проверенного инструмента. Запись идёт в переданный каталог вывода. [appimagetool 1.9.1](https://github.com/AppImage/appimagetool/releases/tag/1.9.1) · [Runtime 20251108](https://github.com/AppImage/type2-runtime/releases/tag/20251108)

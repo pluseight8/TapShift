@@ -81,14 +81,26 @@ pub(super) fn connected_transport(serial: &str, deadline: Instant) -> Option<Str
     transport_id(&devices(deadline).ok()?, serial).map(str::to_owned)
 }
 
-pub(super) fn installer(serial: &str, package: &str, deadline: Instant) -> Option<String> {
-    // Both names originate in the project catalog, never from user input. Select
-    // by transport ID so reconnecting a different device cannot redirect the query.
+pub(super) fn active_user(transport: &str, deadline: Instant) -> Option<u32> {
+    shell(transport, "am get-current-user", deadline)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+pub(super) fn installer(
+    transport: &str,
+    user: u32,
+    package: &str,
+    deadline: Instant,
+) -> Option<String> {
+    // The package name comes from the project catalog. Both reads use the
+    // same transport ID so a reconnect cannot redirect the second query.
     let deadline = deadline.min(Instant::now() + Duration::from_secs(2));
-    let id = connected_transport(serial, deadline)?;
     let text = shell(
-        &id,
-        &format!("pm list packages -i --user 0 {package}"),
+        transport,
+        &format!("pm list packages -i --user {user} {package}"),
         deadline,
     )
     .ok()?;
@@ -107,6 +119,27 @@ pub(super) fn shell(transport: &str, command: &str, deadline: Instant) -> io::Re
         return Err(io::Error::other("Ответ ADB превышает допустимый размер"));
     }
     Ok(text)
+}
+
+pub(super) fn resumed(text: &str, user: u32, package: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        if !line.starts_with("topResumedActivity=")
+            && !line.starts_with("mResumedActivity:")
+            && !line.starts_with("mResumedActivity=")
+        {
+            return false;
+        }
+        let Some((_, record)) = line.split_once("ActivityRecord{") else {
+            return false;
+        };
+        let mut fields = record.split_whitespace();
+        let activity_user = fields.nth(1).and_then(|field| field.strip_prefix('u'));
+        let activity_package = fields.next().and_then(|field| field.split_once('/'));
+        activity_user.and_then(|value| value.parse::<u32>().ok()) == Some(user)
+            && activity_package
+                .is_some_and(|(name, activity)| name == package && !activity.is_empty())
+    })
 }
 
 fn parse_installer<'a>(text: &'a str, package: &str) -> Option<&'a str> {
@@ -147,5 +180,20 @@ mod tests {
             parse_installer("package:com.game installer=com.android.shell", "com.game"),
             Some("com.android.shell")
         );
+    }
+
+    #[test]
+    fn resumed_activity_must_match_the_active_profile_and_exact_package() {
+        let dump = "    topResumedActivity=ActivityRecord{ab7 u10 com.game/.Main t34}\n\
+                    Hist #0: ActivityRecord{ced u10 com.game.extra/.Main t35}";
+        assert!(resumed(dump, 10, "com.game"));
+        assert!(!resumed(dump, 0, "com.game"));
+        assert!(!resumed(dump, 10, "com.game.extra"));
+        assert!(!resumed("topResumedActivity=null", 10, "com.game"));
+        assert!(resumed(
+            "mResumedActivity: ActivityRecord{a17 u0 com.game/.Main t3}",
+            0,
+            "com.game"
+        ));
     }
 }

@@ -1,0 +1,16 @@
+Android boot completed in 18.8 s in startup phase; 93.5 s since QEMU start
+device=Virtio-GPU Venus (Intel(R) Arc(tm) B390 (PTL))
+vendor_id=32902
+device_id=45184
+vulkan=1.4.334
+readback=4096 bytes match vkCmdFillBuffer pattern
+Linux x86_64 · Waydroid 1.6.3
+Android загрузился
+Google Play: пакет отсутствует
+Brawl Stars: пакет отсутствует
+ABI Android: x86_64,x86
+Android Native Bridge: 0
+Gralloc HAL: minigbm_gbm_mesa
+Vulkan HAL: virtio
+TapShift: В этой среде Waydroid нет запускаемого Google Play.
+Fedora guest powered off

@@ -1,0 +1,213 @@
+{
+  "date": "2026-12-10",
+  "host": "Bazzite 45, Intel Arc B390",
+  "virtual_machine": "QEMU 11.1.3, KVM, Fedora Cloud 45, Virtio Keyboard and Tablet",
+  "guest_display": "Weston 15.0.1, DRM, GL, kiosk",
+  "android": "Waydroid 1.6.3, official Android 13 VANILLA x86_64",
+  "package": "io.github.pluseight8.tapshiftprobe",
+  "input_source": "a scripted stimulus sent to QEMU's local QMP input-send-event",
+  "sample_fields": [
+    "kind",
+    "android_dispatch_ms",
+    "android_gles_commands_ms"
+  ],
+  "runs": [
+    {
+      "token": "abcdef0123456793",
+      "qemu_display": "egl-headless",
+      "pointer_to_touch": false,
+      "samples": [
+        [
+          "mouse",
+          6,
+          32
+        ],
+        [
+          "key",
+          7,
+          20
+        ],
+        [
+          "mouse",
+          0,
+          13
+        ],
+        [
+          "mouse",
+          1,
+          25
+        ],
+        [
+          "key",
+          14,
+          29
+        ],
+        [
+          "mouse",
+          0,
+          21
+        ],
+        [
+          "key",
+          11,
+          27
+        ],
+        [
+          "mouse",
+          1,
+          18
+        ],
+        [
+          "key",
+          6,
+          22
+        ]
+      ],
+      "display": "1280x800@74.0",
+      "renderer": "virgl (Mesa Intel(R) Arc(tm) B390 (PTL))"
+    },
+    {
+      "token": "abcdef0123456794",
+      "qemu_display": "egl-headless",
+      "pointer_to_touch": true,
+      "samples": [
+        [
+          "touch",
+          8,
+          33
+        ],
+        [
+          "key",
+          10,
+          29
+        ],
+        [
+          "touch",
+          1,
+          15
+        ],
+        [
+          "key",
+          18,
+          43
+        ],
+        [
+          "touch",
+          3,
+          40
+        ],
+        [
+          "key",
+          16,
+          35
+        ],
+        [
+          "touch",
+          1,
+          18
+        ],
+        [
+          "key",
+          8,
+          25
+        ]
+      ],
+      "display": "1280x800@74.0",
+      "renderer": "virgl (Mesa Intel(R) Arc(tm) B390 (PTL))"
+    },
+    {
+      "token": "abcdef0123456795",
+      "qemu_display": "gtk-wayland",
+      "pointer_to_touch": false,
+      "samples": [
+        [
+          "key",
+          26,
+          36
+        ],
+        [
+          "mouse",
+          1,
+          6
+        ],
+        [
+          "key",
+          9,
+          16
+        ],
+        [
+          "mouse",
+          1,
+          9
+        ],
+        [
+          "key",
+          8,
+          15
+        ],
+        [
+          "mouse",
+          1,
+          7
+        ],
+        [
+          "key",
+          5,
+          12
+        ]
+      ],
+      "display": "640x480@179.0",
+      "renderer": "virgl (Mesa Intel(R) Arc(tm) B390 (PTL))"
+    },
+    {
+      "token": "abcdef0123456797",
+      "qemu_display": "sdl-xwayland",
+      "input_source": "XTEST events sent to the QEMU SDL window in a dedicated Xwayland display",
+      "pointer_to_touch": false,
+      "samples": [
+        [
+          "mouse",
+          2,
+          21
+        ],
+        [
+          "key",
+          2,
+          21
+        ],
+        [
+          "mouse",
+          0,
+          23
+        ],
+        [
+          "key",
+          1,
+          16
+        ],
+        [
+          "mouse",
+          1,
+          20
+        ],
+        [
+          "key",
+          1,
+          25
+        ],
+        [
+          "mouse",
+          0,
+          26
+        ],
+        [
+          "key",
+          1,
+          24
+        ]
+      ],
+      "display": "1280x800@74.0",
+      "renderer": "virgl (Mesa Intel(R) Arc(tm) B390 (PTL))"
+    }
+  ]
+}
