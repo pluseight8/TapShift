@@ -1,0 +1,65 @@
+package io.github.pluseight8.tapshiftarm64;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Process;
+
+public final class Arm64Probe extends Instrumentation {
+    private static final long STEP = 0x9e3779b97f4a7c15L;
+    private static final long MULTIPLIER = 0xd6e8feb86659fd93L;
+    private Bundle options;
+
+    @Override
+    public void onCreate(Bundle arguments) {
+        super.onCreate(arguments);
+        options = arguments;
+        start();
+    }
+
+    private static native long fold(long seed, int rounds);
+
+    private static long reference(long seed, int rounds) {
+        long state = seed;
+        for (int i = 0; i < rounds; ++i) {
+            state = Long.rotateRight(state + STEP + i, 17) * MULTIPLIER;
+        }
+        return state;
+    }
+
+    @Override
+    public void onStart() {
+        Bundle result = new Bundle();
+        try {
+            long seed = Long.parseLong(options.getString("seed", "734126251"));
+            int rounds = Integer.parseInt(options.getString("rounds", "200000"));
+            if (rounds < 1 || rounds > 1000000) {
+                throw new IllegalArgumentException("rounds must be between 1 and 1000000");
+            }
+            if (!Process.is64Bit()) {
+                throw new IllegalStateException("Expected a 64-bit process");
+            }
+            System.loadLibrary("tapshift_arm64_probe");
+            long start = System.nanoTime();
+            long actual = fold(seed, rounds);
+            long elapsed = System.nanoTime() - start;
+            long expected = reference(seed, rounds);
+            result.putString("abis", String.join(",", Build.SUPPORTED_ABIS));
+            result.putString("seed", Long.toString(seed));
+            result.putString("rounds", Integer.toString(rounds));
+            result.putString("actual", Long.toHexString(actual));
+            result.putString("expected", Long.toHexString(expected));
+            result.putString("native_elapsed_ns", Long.toString(elapsed));
+            if (actual != expected) {
+                throw new IllegalStateException("ARM64 computation did not match the reference");
+            }
+            result.putString("tapshift_arm64", "pass");
+            finish(Activity.RESULT_OK, result);
+        } catch (RuntimeException | LinkageError error) {
+            result.putString("tapshift_arm64", "fail");
+            result.putString("error", error.toString());
+            finish(Activity.RESULT_CANCELED, result);
+        }
+    }
+}

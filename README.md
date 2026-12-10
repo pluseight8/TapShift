@@ -24,7 +24,7 @@ TapShift — открытый проект на Rust для запуска мо�
 
 Работают полноэкранный режим окна по F11, системная, светлая и тёмная темы, настройки масштаба и локальная проверка клавиш, мыши и геймпада. В проверочном поле можно переназначить клавиши и настроить чувствительность и мёртвую зону стика.
 
-**Статус 1.0.** В нативном Waydroid на Bazzite Google Play нашёл Brawl Stars, но сообщил «This app won't work for your device». Установка через магазин и матч в этой среде остаются непроверенными. Для Windows требуется проверить доступность игры в официальном клиенте. [Сквозная проверка](docs/play-validation.md) · [Критерии выпуска 1.0](docs/release.md)
+**Статус 1.0.** На Bazzite Google Play сообщил о несовместимости Brawl Stars с текущим Waydroid. Штатный образ сообщил только x86 ABI. В отдельной среде Android 13 открытый Teto выполнил ARM64-код на x86-64. Установка игры через Google Play и матч остаются непроверенными. [Диагностика совместимости](docs/pc-google-play.md#отказ-google-play-на-bazzite) · [Критерии выпуска 1.0](docs/release.md)
 
 ## Сборка и запуск
 
@@ -37,7 +37,7 @@ cargo build --release --locked
 ./target/release/tapshift
 ```
 
-Для Linux-адаптера нужны Wayland, Waydroid, GNU `timeout` и `gdbus` (в Debian/Ubuntu входит в `libglib2.0-bin`). Команда `tapshift pc setup` запускает установку штатного Android-образа с Google Apps через службу Waydroid. Команда `tapshift store` открывает локальный Google Play. Команда `tapshift doctor` показывает состояние среды, заявленные Android ABI и графические свойства. ABI установленной игры доступен при авторизованном локальном подключении ADB. [Подготовка Bazzite](docs/install-linux.md#google-play-в-нативном-waydroid-на-bazzite)
+Для Linux-адаптера нужны Wayland, Waydroid, GNU `timeout` и `gdbus` (в Debian/Ubuntu входит в `libglib2.0-bin`). Команда `tapshift pc setup` запускает установку штатного Android-образа с Google Apps через службу Waydroid. `tapshift store` открывает локальный Google Play. `tapshift doctor` показывает версию Android, заявленные ABI и графические свойства. На подготовленной тестовой среде с авторизованным локальным ADB `tapshift pc check-arm64` проверяет выполнение ARM64-кода. [Подготовка Bazzite](docs/install-linux.md#google-play-в-нативном-waydroid-на-bazzite) · [Проверка ARM64](tools/arm64-probe/README.md)
 
 **Windows.** Для обычной сборки используйте Rust для Windows и инструменты C++ из Visual Studio Build Tools. В PowerShell выполните
 

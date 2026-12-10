@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.pluseight8.tapshiftarm64">
+    <application android:label="TapShift ARM64 probe" android:extractNativeLibs="true" />
+    <instrumentation
+        android:name=".Arm64Probe"
+        android:targetPackage="io.github.pluseight8.tapshiftarm64" />
+</manifest>

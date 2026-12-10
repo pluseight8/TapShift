@@ -38,6 +38,7 @@ mod linux {
 
     const CLOCK: &str = "com.android.deskclock";
     const STORE: &str = "com.android.vending";
+    const ARM64_PROBE: &str = "io.github.pluseight8.tapshiftarm64/.Arm64Probe";
     const READY_TIMEOUT: Duration = Duration::from_secs(90);
     const INSPECT_TIMEOUT: Duration = Duration::from_secs(12);
     const SOURCE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -297,11 +298,17 @@ mod linux {
         }
         let abilist = property("ro.product.cpu.abilist", deadline);
         let bridge = property("ro.dalvik.vm.native.bridge", deadline);
+        let release = property("ro.build.version.release", deadline);
+        let sdk = property("ro.build.version.sdk", deadline);
         let gralloc = property("ro.hardware.gralloc", deadline);
         let vulkan = property("ro.hardware.vulkan", deadline);
+        let egl = property("ro.hardware.egl", deadline);
         for (label, value) in [
+            ("Версия Android", &release),
+            ("Android API", &sdk),
             ("ABI Android", &abilist),
             ("Android Native Bridge", &bridge),
+            ("EGL HAL", &egl),
             ("Gralloc HAL", &gralloc),
             ("Vulkan HAL", &vulkan),
         ] {
@@ -311,6 +318,13 @@ mod linux {
                 Err(_) => "недоступно",
             };
             let _ = write!(report, "\n{label}: {value}");
+        }
+        if let Some((major, minor)) = property("ro.opengles.version", deadline)
+            .as_deref()
+            .ok()
+            .and_then(abi::gles_version)
+        {
+            let _ = write!(report, "\nЗаявленная версия OpenGL ES: {major}.{minor}");
         }
         if let Some(support) = abilist
             .as_deref()
@@ -337,9 +351,34 @@ mod linux {
                 installed_abi.as_deref().unwrap_or("не подтверждён"),
             );
         }
-        let renderer = transport.and_then(|transport| {
+        if let Some(features) = transport
+            .as_deref()
+            .and_then(|transport| {
+                let deadline = deadline.min(Instant::now() + SOURCE_TIMEOUT);
+                adb::shell(transport, "pm list features", deadline).ok()
+            })
+            .filter(|features| features.lines().any(|line| line.starts_with("feature:")))
+        {
+            for feature in features
+                .lines()
+                .filter_map(|line| line.strip_prefix("feature:"))
+            {
+                if feature.starts_with("android.hardware.vulkan.")
+                    || feature == "android.hardware.touchscreen"
+                    || feature.starts_with("android.hardware.touchscreen.multitouch")
+                {
+                    let _ = write!(report, "\nAndroid feature: {feature}");
+                }
+            }
+        } else {
+            let _ = write!(
+                report,
+                "\nСистемные функции Android: не удалось прочитать через локальный ADB"
+            );
+        }
+        let renderer = transport.as_deref().and_then(|transport| {
             let deadline = deadline.min(Instant::now() + SOURCE_TIMEOUT);
-            adb::shell(&transport, "dumpsys SurfaceFlinger", deadline).ok()
+            adb::shell(transport, "dumpsys SurfaceFlinger", deadline).ok()
         });
         if let Some(renderer) = renderer
             .as_deref()
@@ -347,8 +386,67 @@ mod linux {
             .filter(|value| !value.is_empty())
         {
             let _ = write!(report, "\nGLES SurfaceFlinger: {renderer}");
+        } else {
+            let _ = write!(
+                report,
+                "\nGLES SurfaceFlinger: не удалось прочитать через локальный ADB"
+            );
         }
         report
+    }
+
+    pub fn check_arm64() -> Result<String, String> {
+        use std::fmt::Write as _;
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let Session::Running { serial } = session(deadline)? else {
+            return Err("Для проверки ARM64 нужна активная сессия Waydroid.".into());
+        };
+        let abilist = property("ro.product.cpu.abilist", deadline)?;
+        if abilist.is_empty() {
+            return Err("Android не сообщил список ABI. Дождитесь загрузки Waydroid.".into());
+        }
+        if !abi::declares_arm64(&abilist) {
+            return Err(format!(
+                "Текущий Android не поддерживает arm64-v8a. ABI: {abilist}."
+            ));
+        }
+        if env::consts::ARCH == "x86_64"
+            && !abi::bridge_configured(&property("ro.dalvik.vm.native.bridge", deadline)?)
+        {
+            return Err("Android заявляет arm64-v8a, но Native Bridge на x86-64 отключён.".into());
+        }
+        let user = AndroidUser::from_existing_transport(serial.as_deref(), deadline).ok_or(
+            "Для проверки выполнения ARM64 нужен уже авторизованный локальный ADB этой сессии.",
+        )?;
+        let rounds = 200_000;
+        let mut report = String::new();
+        for seed in [734_126_251, 82_716_291] {
+            let command = format!(
+                "am instrument -w --user {} -e seed {seed} -e rounds {rounds} {ARM64_PROBE}",
+                user.id,
+            );
+            let output = adb::shell(&user.transport, &command, deadline)
+                .map_err(|error| format!("Проверка ARM64 прервана: {error}"))?;
+            let elapsed = abi::arm64_probe_result(&output, seed, rounds).ok_or_else(|| {
+                let details = output.lines().find_map(|line| {
+                    line.strip_prefix("INSTRUMENTATION_RESULT: error=")
+                        .or_else(|| line.strip_prefix("INSTRUMENTATION_FAILED: "))
+                });
+                match details {
+                    Some(details) => format!(
+                        "Android не подтвердил выполнение ARM64. {}",
+                        details.chars().filter(|ch| !ch.is_control()).take(300).collect::<String>()
+                    ),
+                    None => "Android не подтвердил выполнение ARM64. Проверьте вывод am instrument собственного диагностического пакета.".into(),
+                }
+            })?;
+            let _ = writeln!(
+                report,
+                "ARM64 JNI · seed {seed} · {rounds} итераций · {elapsed} нс · результат совпал"
+            );
+        }
+        Ok(report.trim_end().into())
     }
 
     fn ready_apps(deadline: Instant) -> Result<ReadyApps, String> {
@@ -654,8 +752,8 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    Availability, GameState, PlayOpen, availability, launch_game, open_setup, open_store, report,
-    run_probe, start_pc,
+    Availability, GameState, PlayOpen, availability, check_arm64, launch_game, open_setup,
+    open_store, report, run_probe, start_pc,
 };
 
 #[cfg(not(target_os = "linux"))]

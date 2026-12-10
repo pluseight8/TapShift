@@ -25,6 +25,7 @@ tapshift store --enable-windows  Применить настройки окна 
 tapshift doctor            Проверить состояние Android-среды
 tapshift pc start          Загрузить Android в подготовленном Waydroid
 tapshift pc setup          Подготовить Android с Google Apps через Waydroid
+tapshift pc check-arm64    Выполнить ARM64-пробу в активной сессии Waydroid
 tapshift probe             Запустить системное приложение в подготовленном Waydroid
 tapshift phone prepare     Подготовить инструменты Android по USB
 tapshift phone doctor      Проверить Android по USB
@@ -45,6 +46,8 @@ fn main() -> ExitCode {
         [pc, action] if pc == "pc" && action == "start" => runtime::start_pc(),
         #[cfg(target_os = "linux")]
         [pc, action] if pc == "pc" && action == "setup" => desktop::prepare_pc().map(str::to_owned),
+        #[cfg(target_os = "linux")]
+        [pc, action] if pc == "pc" && action == "check-arm64" => runtime::check_arm64(),
         [arg] if arg == "probe" => runtime::run_probe(),
         [phone, action] if phone == "phone" && action == "prepare" => {
             phone::prepare().map(|()| "Инструменты Android по USB готовы.".into())
