@@ -1,4 +1,6 @@
 //! An isolated Android 17 profile using the upstream Guesthouse VM tools.
+mod qemu;
+
 use super::{command::clean_command, lifecycle};
 use sha2::{Digest, Sha256};
 use std::{
@@ -47,6 +49,7 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
         (Some("prepare"), None) => prepare(&root, &host_runtime),
         (Some("prepare"), Some(profile)) => {
             inspect_disks(&profile)?;
+            qemu::launcher(&root)?;
             Ok("Профиль готов. Запуск через tapshift pc arm64 start.".into())
         }
         (Some("update"), Some(profile)) => {
@@ -395,6 +398,7 @@ fn create_profile(root: &Path, host_runtime: &Path) -> Result<tempfile::TempDir,
         Instant::now() + Duration::from_secs(3),
     )
     .map_err(|error| format!("Для подготовки дисков нужен qemu-img. {error}"))?;
+    qemu::launcher(root)?;
     let image = get_image(root)?;
     let image = image
         .to_str()
@@ -416,36 +420,40 @@ fn create_profile(root: &Path, host_runtime: &Path) -> Result<tempfile::TempDir,
 fn check_stopped_profiles(host_runtime: &Path) -> Result<(), String> {
     for profile in profile_dirs(&host_runtime.join("ts-arm64"))? {
         let name = profile.file_name().expect("profile directory name");
-        let runtime = profile.join("guesthouse");
-        let entries = match fs::read_dir(runtime) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(storage_error(error)),
-        };
-        for entry in entries {
-            let entry = entry.map_err(storage_error)?;
-            if !entry.file_name().to_string_lossy().starts_with("run")
-                || !entry.file_type().map_err(storage_error)?.is_dir()
-            {
-                continue;
-            }
-            match UnixStream::connect(entry.path().join("qmp.sock")) {
-                Ok(_) => {
-                    return Err(format!(
-                        "Сначала остановите запущенный профиль {}.",
-                        name.to_string_lossy()
-                    ));
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                    ) => {}
-                Err(error) => return Err(storage_error(error)),
-            }
+        if running_qmp(&profile)? {
+            return Err(format!(
+                "Сначала остановите запущенный профиль {}.",
+                name.to_string_lossy()
+            ));
         }
     }
     Ok(())
+}
+
+fn running_qmp(runtime: &Path) -> Result<bool, String> {
+    let entries = match fs::read_dir(runtime.join("guesthouse")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(storage_error(error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(storage_error)?;
+        if !entry.file_name().to_string_lossy().starts_with("run")
+            || !entry.file_type().map_err(storage_error)?.is_dir()
+        {
+            continue;
+        }
+        match UnixStream::connect(entry.path().join("qmp.sock")) {
+            Ok(_) => return Ok(true),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) => {}
+            Err(error) => return Err(storage_error(error)),
+        }
+    }
+    Ok(false)
 }
 
 fn activate_when_stopped(root: &Path, host_runtime: &Path, path: &Path) -> Result<(), String> {
@@ -581,11 +589,15 @@ fn activate(root: &Path, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn profile_runtime(profile: &Path, host_runtime: &Path) -> PathBuf {
+    host_runtime
+        .join("ts-arm64")
+        .join(profile.file_name().expect("profile directory name"))
+}
+
 fn environment(command: &mut Command, profile: &Path, host_runtime: &Path) -> Result<(), String> {
     // Separate Guesthouse runtime sockets even from the user's own Guesthouse machines.
-    let runtime = host_runtime
-        .join("ts-arm64")
-        .join(profile.file_name().expect("profile directory name"));
+    let runtime = profile_runtime(profile, host_runtime);
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -623,6 +635,16 @@ fn vm(profile: &Path, host_runtime: &Path, args: &[&str]) -> Result<String, Stri
     let mut command = clean_command("timeout");
     command.args(["180s", "guesthouse-vm"]).args(args);
     environment(&mut command, profile, host_runtime)?;
+    let qemu = if args.first() == Some(&"start")
+        && !running_qmp(&profile_runtime(profile, host_runtime))?
+    {
+        Some(qemu::select_for_start(profile)?)
+    } else {
+        qemu::selected(profile)?
+    };
+    if let Some(qemu) = qemu {
+        command.env("QEMU", qemu);
+    }
     let output = command
         .output()
         .map_err(|error| format!("Не удалось вызвать Guesthouse: {error}"))?;
@@ -653,6 +675,9 @@ fn open_screen(profile: &Path, host_runtime: &Path) -> Result<(), String> {
     let mut command = clean_command(program.to_str().expect("fixed program path"));
     command.arg(machine_id(profile)).stdout(Stdio::null());
     environment(&mut command, profile, host_runtime)?;
+    if let Some(qemu) = qemu::selected(profile)? {
+        command.env("QEMU", qemu);
+    }
     match command.spawn() {
         Ok(mut child) => {
             std::thread::sleep(Duration::from_millis(150));
