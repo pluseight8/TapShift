@@ -1,6 +1,6 @@
 use crate::{
     controls::Controls,
-    desktop::{self, Target},
+    desktop::{self, Store, Target},
     game::BRAWL_STARS,
     phone, settings,
     theme::{self, Appearance, Palette, heading},
@@ -37,6 +37,10 @@ enum Action {
     #[cfg(windows)]
     OpenWindowsStore,
     OpenStore,
+    #[cfg(target_os = "linux")]
+    PreparePc,
+    #[cfg(target_os = "linux")]
+    EnablePlayWindows,
     PreparePhone,
     Inspect,
     LaunchGame,
@@ -48,7 +52,11 @@ impl Action {
             Self::OpenWeb => desktop::open_web().map(|()| Outcome::WebOpened),
             #[cfg(windows)]
             Self::OpenWindowsStore => desktop::open_windows_store().map(|()| Outcome::WebOpened),
-            Self::OpenStore => target.open_store().map(|()| Outcome::StoreOpened),
+            Self::OpenStore => target.open_store().map(Outcome::StoreRequested),
+            #[cfg(target_os = "linux")]
+            Self::PreparePc => desktop::prepare_pc().map(Outcome::StoreRequested),
+            #[cfg(target_os = "linux")]
+            Self::EnablePlayWindows => desktop::setup_play_windows().map(Outcome::StoreRequested),
             Self::PreparePhone => phone::prepare().map(|()| Outcome::PhonePrepared),
             Self::Inspect => target.inspect().map(Outcome::Inspected),
             Self::LaunchGame => target.launch().map(|()| Outcome::LaunchRequested),
@@ -67,7 +75,7 @@ impl Action {
 
 enum Outcome {
     WebOpened,
-    StoreOpened,
+    StoreRequested(&'static str),
     PhonePrepared,
     Inspected(desktop::Status),
     LaunchRequested,
@@ -190,10 +198,15 @@ impl App {
             Err(TryRecvError::Disconnected) => Err("Действие прервано. Попробуйте ещё раз.".into()),
         };
         let action = pending.action;
-        // A store request can start the Android session and reveal its inventory.
-        // After a failed launch, refresh the inventory without retrying the launch.
+        // Starting or reconfiguring Waydroid can change the inventory.
+        let refresh_pc = match action {
+            Action::OpenStore => self.target == Target::Desktop,
+            #[cfg(target_os = "linux")]
+            Action::PreparePc | Action::EnablePlayWindows => true,
+            _ => false,
+        };
         let refresh = std::mem::take(&mut self.inspect_when_idle)
-            || (matches!(action, Action::OpenStore) && self.target == Target::Desktop)
+            || refresh_pc
             || (matches!(action, Action::LaunchGame | Action::OpenStore) && result.is_err())
             || matches!(&result, Ok(Outcome::PhonePrepared));
         self.pending = None;
@@ -208,12 +221,8 @@ impl App {
             Ok(Outcome::WebOpened) => {
                 self.store_notice = Some(Notice::Info("Запрос передан системному браузеру."));
             }
-            Ok(Outcome::StoreOpened) => {
-                self.store_notice = Some(Notice::Info(if self.target == Target::Phone {
-                    "Google Play открыт на телефоне. Продолжите установку там."
-                } else {
-                    "Запрос передан Google Play."
-                }));
+            Ok(Outcome::StoreRequested(message)) => {
+                self.store_notice = Some(Notice::Info(message));
             }
             Ok(Outcome::PhonePrepared) => {
                 self.status = None;
@@ -248,6 +257,16 @@ impl App {
         let slow = pending.started.elapsed() >= WAIT_NOTICE;
         match (page, pending.action) {
             (_, Action::PreparePhone) => Some("Загружаем и проверяем инструменты USB…"),
+            #[cfg(target_os = "linux")]
+            (Page::Play, Action::PreparePc) => Some(if slow {
+                "Ждём завершения установки Android или системного подтверждения…"
+            } else {
+                "Waydroid готовит загрузку Android…"
+            }),
+            #[cfg(target_os = "linux")]
+            (Page::Play, Action::EnablePlayWindows) => {
+                Some("Перезапускаем Android и открываем Google Play…")
+            }
             (Page::Play, action) if action.opens_store() => Some(if slow {
                 "Ждём ответа магазина…"
             } else {
@@ -446,40 +465,11 @@ impl App {
         panel(ui, colors, |ui| {
             ui.label(heading(BRAWL_STARS.title, 24.0, colors.ink));
             ui.label(RichText::new("Supercell").color(colors.muted));
-            let local = self.status.as_ref().is_some_and(|s| s.local_store);
-            let busy = self.pending.is_some();
             ui.add_space(5.0);
             if self.target == Target::Phone {
                 self.phone_store_actions(ui, colors);
-            } else if local {
-                ui.label("Войдите в Google Play, чтобы установить или обновить игру.");
-                ui.horizontal_wrapped(|ui| {
-                    if primary(ui, !busy, "Открыть Google Play", colors) {
-                        self.request(Action::OpenStore, ui.ctx());
-                    }
-                    if secondary(ui, !busy, "Карточка в браузере") {
-                        self.request(Action::OpenWeb, ui.ctx());
-                    }
-                });
             } else {
-                let checking = self.status.is_none()
-                    && self
-                        .pending
-                        .as_ref()
-                        .is_some_and(|pending| pending.action == Action::Inspect);
-                let label = if checking {
-                    "Открыть Google Play"
-                } else {
-                    ui.label("Войдите в Google Play в браузере и выберите совместимое устройство.");
-                    "Открыть Google Play в браузере"
-                };
-                if primary(ui, !busy, label, colors) {
-                    self.request(Action::OpenWeb, ui.ctx());
-                }
-                #[cfg(windows)]
-                if secondary(ui, !busy, "Google Play Игры для ПК") {
-                    self.request(Action::OpenWindowsStore, ui.ctx());
-                }
+                self.desktop_store_actions(ui, colors);
             }
             if let Some(message) = self.pending_text(Page::Play) {
                 Notice::Info(message).show(ui, colors);
@@ -489,18 +479,91 @@ impl App {
         });
     }
 
+    #[cfg(target_os = "linux")]
+    fn desktop_store_actions(&mut self, ui: &mut egui::Ui, colors: &Palette) {
+        let busy = self.pending.is_some();
+        let store = self.status.as_ref().map(|status| status.store);
+        if let Some(error) = &self.status_error {
+            ui.label(RichText::new(error).color(colors.error));
+        }
+        let primary_action = match store {
+            Some(Store::PreparePc) => {
+                ui.label("Waydroid скачает около 1,4 ГБ с официального канала. Система может запросить подтверждение администратора.");
+                Some(("Установить Android с Google Apps", Action::PreparePc))
+            }
+            Some(Store::EnableWindows) => {
+                ui.label("Текущая сессия Android будет перезапущена.");
+                Some((
+                    "Включить отдельные окна и открыть Play",
+                    Action::EnablePlayWindows,
+                ))
+            }
+            Some(Store::Open) => {
+                ui.label("Войдите в Google Play, чтобы установить или обновить игру.");
+                Some(("Открыть Google Play", Action::OpenStore))
+            }
+            Some(Store::Unavailable) => {
+                if let Some(status) = &self.status {
+                    ui.label(&status.game);
+                }
+                None
+            }
+            _ => None,
+        };
+        let retry = self.status_error.is_some()
+            || matches!(store, Some(Store::PreparePc | Store::Unavailable))
+            || matches!(&self.store_notice, Some(Notice::Error(_)));
+        ui.horizontal_wrapped(|ui| {
+            if let Some((label, action)) = primary_action
+                && primary(ui, !busy, label, colors)
+            {
+                self.request(action, ui.ctx());
+            }
+            if retry && secondary(ui, !busy, "Проверить ещё раз") {
+                self.request(Action::Inspect, ui.ctx());
+            }
+            if (store.is_some() || self.status_error.is_some())
+                && secondary(ui, !busy, "Карточка в браузере")
+            {
+                self.request(Action::OpenWeb, ui.ctx());
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    fn desktop_store_actions(&mut self, ui: &mut egui::Ui, colors: &Palette) {
+        let busy = self.pending.is_some();
+        let checking = self.status.is_none()
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.action == Action::Inspect);
+        let label = if checking {
+            "Открыть Google Play"
+        } else {
+            ui.label("Войдите в Google Play в браузере и выберите совместимое устройство.");
+            "Открыть Google Play в браузере"
+        };
+        if primary(ui, !busy, label, colors) {
+            self.request(Action::OpenWeb, ui.ctx());
+        }
+        if secondary(ui, !busy, "Google Play Игры для ПК") {
+            self.request(Action::OpenWindowsStore, ui.ctx());
+        }
+    }
+
     fn phone_store_actions(&mut self, ui: &mut egui::Ui, colors: &Palette) {
         let busy = self.pending.is_some();
         if let Some(error) = &self.status_error {
             ui.label(error);
         }
         if let Some(status) = &self.status {
-            if status.phone_setup {
+            if status.store == Store::PreparePhone {
                 ui.label("Для трансляции TapShift загрузит официальный пакет scrcpy.");
                 if primary(ui, !busy, "Подготовить USB-трансляцию", colors) {
                     self.request(Action::PreparePhone, ui.ctx());
                 }
-            } else if status.local_store {
+            } else if status.store == Store::Open {
                 ui.label(
                     "Войдите в Google Play на телефоне. TapShift выводит экран после запуска игры.",
                 );
@@ -541,8 +604,24 @@ impl App {
                     if primary(ui, !busy, label, colors) {
                         self.request(Action::LaunchGame, ui.ctx());
                     }
-                } else if !busy && primary(ui, true, "Перейти в Google Play", colors) {
-                    self.switch_page(Page::Play, ui.ctx());
+                } else if !busy {
+                    let open_local = cfg!(target_os = "linux")
+                        && self.target == Target::Desktop
+                        && self
+                            .status
+                            .as_ref()
+                            .is_some_and(|status| status.store == Store::Open);
+                    let label = if open_local {
+                        "Открыть Google Play"
+                    } else {
+                        "Перейти в Google Play"
+                    };
+                    if primary(ui, true, label, colors) {
+                        self.switch_page(Page::Play, ui.ctx());
+                        if open_local {
+                            self.request(Action::OpenStore, ui.ctx());
+                        }
+                    }
                 }
                 let retry = self.status_error.is_some()
                     || matches!(self.game_notice, Some(Notice::Error(_)));
@@ -636,7 +715,9 @@ impl eframe::App for App {
             }
         }
         let focused = ctx.input(|input| input.focused);
-        if focused && !self.focused && self.page == Page::Game {
+        let refresh_on_focus = self.page == Page::Game
+            || (cfg!(target_os = "linux") && self.target == Target::Desktop);
+        if focused && !self.focused && refresh_on_focus {
             self.request(Action::Inspect, ctx);
         }
         self.focused = focused;

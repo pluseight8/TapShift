@@ -4,6 +4,7 @@ use std::{
 };
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(6);
+pub(super) const UNINITIALIZED_STATUS: &str = "Waydroid is not initialized, run \"waydroid init\"";
 
 pub(super) fn clean_command(program: &str) -> Command {
     let mut command = Command::new(program);
@@ -46,6 +47,9 @@ pub(super) fn run(program: &str, args: &[&str], deadline: Instant) -> Result<Str
             "Не найден {program}. Проверьте, что он установлен."
         )),
         Some(0) if program != "waydroid" => Ok(stdout.trim().to_owned()),
+        Some(0) if args == ["status"] && stdout.trim() == UNINITIALIZED_STATUS => {
+            Ok(UNINITIALIZED_STATUS.into())
+        }
         status => {
             // Waydroid sends its own Python logging messages to stdout. Some
             // commands still return 0 when a Binder or D-Bus operation fails.

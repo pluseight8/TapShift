@@ -72,7 +72,7 @@ pub(super) fn pause(deadline: Instant) {
     thread::sleep(RECHECK.min(deadline.saturating_duration_since(Instant::now())));
 }
 
-fn require_wayland() -> Result<(), String> {
+pub(super) fn require_wayland() -> Result<(), String> {
     let display = env::var_os("WAYLAND_DISPLAY")
         .filter(|name| !name.is_empty())
         .map(PathBuf::from)
@@ -166,6 +166,28 @@ impl Startup {
         } else {
             Err("Waydroid завершился до запуска Android.".into())
         }
+    }
+
+    pub(super) fn owns_session(&self, deadline: Instant) -> bool {
+        let Some(child) = &self.child else {
+            return false;
+        };
+        let value = run(
+            "gdbus",
+            &[
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.DBus",
+                "--object-path",
+                "/org/freedesktop/DBus",
+                "--method",
+                "org.freedesktop.DBus.GetConnectionUnixProcessID",
+                "id.waydro.Session",
+            ],
+            deadline,
+        );
+        value.is_ok_and(|value| value == format!("(uint32 {},)", child.id()))
     }
 }
 

@@ -6,7 +6,7 @@
 2. Откройте скачанный файл в **Gear Lever** и нажмите **Move to the app menu** («Добавить в меню приложений»). На Bazzite Gear Lever доступен в Bazaar. На Fedora и Arch его можно установить из Flathub через графический менеджер приложений с подключённым Flathub. [Gear Lever на Flathub](https://flathub.org/apps/it.mijorus.gearlever) · [Инструкция Bazzite](https://docs.bazzite.gg/Installing_and_Managing_Software/AppImage/)
 3. Запустите TapShift из меню приложений. Для запуска переносимой копии достаточно разрешить исполнение файла в его свойствах и открыть его в файловом менеджере. [Инструкция AppImage](https://docs.appimage.org/user-guide/run-appimages.html)
 
-Пакет рассчитан на обычный рабочий стол Linux x86-64 с драйвером Vulkan, библиотеками udev и системным обработчиком веб-ссылок. Для локального запуска Android-приложений используется Waydroid хоста. Установка TapShift даёт доступ к веб-карточке Google Play и проверке состояния Waydroid. Локальная установка и обновление Brawl Stars зависят от Google Play в предоставленной среде Android.
+Пакет рассчитан на обычный рабочий стол Linux x86-64 с драйвером Vulkan, библиотеками udev и системным обработчиком веб-ссылок. Для локального запуска Android-приложений TapShift использует Waydroid хоста в сессии Wayland.
 
 Для обычного запуска нужен системный FUSE и помощник монтирования. В минимальной системе Arch его предоставляет пакет `fuse3`. Если FUSE недоступен, откройте настройки установленного TapShift в Gear Lever и добавьте аргумент запуска `--appimage-extract-and-run`. В этом режиме AppImage распаковывается во временную папку при каждом запуске. [Документация AppImage о FUSE](https://docs.appimage.org/user-guide/troubleshooting/fuse.html)
 
@@ -16,19 +16,24 @@
 
 Канал обновлений использует опубликованные обычные релизы GitHub, включая версии 0.x. Черновики и релизы с отметкой *Pre-release* доступны только соответствующим пользователям или при ручной загрузке. Сборку, выложенную как предварительный релиз, можно скачать из GitHub и заменить через Gear Lever вручную. [Параметры GitHub Releases](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)
 
-## Инженерная проверка нативного Waydroid на Bazzite
+## Google Play в нативном Waydroid на Bazzite
 
-Для нового тестового профиля Bazzite с Waydroid и активной сессией Wayland. Следующие команды инициализируют Android на хосте и требуют системных прав. Используйте их только при отсутствии существующей установки Waydroid.
+Запустите TapShift в обычной графической сессии Bazzite. Для этого сценария нужен системный пакет Waydroid.
 
-```sh
-sudo waydroid init -s VANILLA -c https://ota.waydro.id/system -v https://ota.waydro.id/vendor
-sudo restorecon -R /var/lib/waydroid
-sudo systemctl start waydroid-container.service
-./TapShift-x86_64.AppImage pc start
-./TapShift-x86_64.AppImage doctor
-```
+1. Если Waydroid ещё не подготовлен, выберите **Google Play → Установить Android с Google Apps**. Системная служба Waydroid загрузит штатный образ для личного использования. Если система запросит права администратора, подтвердите запрос в системном диалоге, затем дождитесь завершения загрузки и установки. Если у вас уже есть подготовленный контейнер с Google Play, переходите к следующему шагу. [Bazzite](https://docs.bazzite.gg/Installing_and_Managing_Software/Waydroid_Setup_Guide/) · [Лицензирование Waydroid](https://waydro.id/licensing.html)
+2. Выберите **Открыть Google Play**. TapShift запустит остановленную Android-сессию и настроит отдельные окна. Если Waydroid уже работает и для окон нужно перезапустить сессию, сохраните данные открытых Android-приложений и нажмите **Включить отдельные окна и открыть Play**.
+3. Войдите в Google в окне магазина. При поиске вручную выберите **Brawl Stars** от **Supercell**. Если доступна кнопка **Установить**, нажмите её и после установки нажмите **Играть**. [Сквозная проверка](play-validation.md#linux-без-телефона)
 
-Для Arc B390 ожидается сопоставление хостового драйвера `xe` с Vulkan HAL `intel`. Проверьте выполнение Vulkan-команды внутри Android по инструкции стенда. Этот профиль предназначен для проверки Android и GPU и не содержит Google Play. Для теста без изменений хостовой системы используйте изолированный стенд. [Настройка Waydroid в Bazzite](https://docs.bazzite.gg/Installing_and_Managing_Software/Waydroid_Setup_Guide/) · [Выбор Android-среды](runtime-architecture.md) · [Лабораторный стенд](pc-runtime-lab.md)
+Если настройку начали вне TapShift, завершите её штатными средствами Waydroid. Во внешнем мастере Waydroid используйте `https://ota.waydro.id/system` в поле **System OTA** и `https://ota.waydro.id/vendor` в поле **Vendor OTA**. Для установки с магазином тип образа называется **Android with Google Apps**. [Руководство Waydroid](https://docs.waydro.id/)
+
+При системной ошибке Waydroid сверяйтесь с инструкцией Bazzite. Сертификацию устройства показывает сам магазин. При отказе Google Play зафиксируйте сообщение и остановите проверку установки. [Настройка Waydroid в Bazzite](https://docs.bazzite.gg/Installing_and_Managing_Software/Waydroid_Setup_Guide/) · [Сертификация Play Protect](https://support.google.com/android/answer/7165974?hl=en)
+
+Те же действия доступны из терминала.
+
+- `./TapShift-x86_64.AppImage pc setup` запускает штатную установку Android с Google Apps через службу Waydroid.
+- `./TapShift-x86_64.AppImage store` открывает Play в готовой среде.
+- `./TapShift-x86_64.AppImage store --enable-windows` разрешает перезапуск Waydroid, если в работающей сессии нужно включить отдельные окна. Сначала сохраните данные открытых Android-приложений.
+- `./TapShift-x86_64.AppImage doctor` показывает состояние Android, ABI и графические свойства.
 
 ## Сборка пакета
 

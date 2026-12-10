@@ -1,5 +1,8 @@
 //! Waydroid host adapter. Inventory does not start Android.
 #[cfg(target_os = "linux")]
+mod abi;
+
+#[cfg(target_os = "linux")]
 mod adb;
 
 #[cfg(target_os = "linux")]
@@ -9,11 +12,17 @@ mod command;
 mod lifecycle;
 
 #[cfg(target_os = "linux")]
+mod setup;
+
+#[cfg(target_os = "linux")]
 mod linux {
     use super::{
-        adb,
-        command::run,
-        lifecycle::{Startup, lock_launcher, pause, session_manager_present, thaw, uid},
+        abi, adb,
+        command::{UNINITIALIZED_STATUS, run},
+        lifecycle::{
+            Startup, lock_launcher, pause, require_wayland, session_manager_present, thaw, uid,
+        },
+        setup,
     };
     use crate::game::BRAWL_STARS;
     use std::{
@@ -25,7 +34,8 @@ mod linux {
 
     const CLOCK: &str = "com.android.deskclock";
     const STORE: &str = "com.android.vending";
-    const READY_TIMEOUT: Duration = Duration::from_secs(60);
+    const WINDOWS_PROP: &str = "persist.waydroid.multi_windows";
+    const READY_TIMEOUT: Duration = Duration::from_secs(90);
     const INSPECT_TIMEOUT: Duration = Duration::from_secs(12);
     const SOURCE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -39,16 +49,34 @@ mod linux {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Availability {
+        Uninitialized,
         Stopped,
         Frozen,
-        Running { store: bool, game: GameState },
+        Running {
+            store: bool,
+            game: GameState,
+            windows: bool,
+        },
+    }
+
+    pub enum PlayOpen {
+        Store,
+        Listing,
+        NeedsWindows,
     }
 
     enum Session {
+        Uninitialized,
         Stopped,
         Transitioning,
         Frozen,
         Running { serial: Option<String> },
+    }
+
+    struct ReadyApps {
+        list: String,
+        serial: Option<String>,
+        startup: Option<Startup>,
     }
 
     struct AndroidUser {
@@ -66,6 +94,16 @@ mod linux {
 
         fn game_installer(&self, deadline: Instant) -> Option<String> {
             adb::installer(&self.transport, self.id, BRAWL_STARS.package, deadline)
+        }
+
+        fn open_play_listing(&self, deadline: Instant) -> bool {
+            let deadline = deadline.min(Instant::now() + Duration::from_secs(3));
+            let command = format!(
+                "am start -W --user {} -a android.intent.action.VIEW -d 'market://details?id={}' -p {STORE}",
+                self.id, BRAWL_STARS.package,
+            );
+            adb::shell(&self.transport, &command, deadline)
+                .is_ok_and(|output| activity_started(&output, STORE))
         }
 
         fn wait_for_activity(&self, package: &str, deadline: Instant) -> Result<(), String> {
@@ -90,7 +128,17 @@ mod linux {
             .find_map(|(key, value)| (key.trim() == name).then(|| value.trim()))
     }
 
+    fn activity_started(output: &str, package: &str) -> bool {
+        field(output, "Status") == Some("ok")
+            && field(output, "Activity")
+                .and_then(|component| component.split_once('/'))
+                .is_some_and(|(name, activity)| name == package && !activity.is_empty())
+    }
+
     fn parse_session(status: &str, uid: u32) -> Result<Session, String> {
+        if status == UNINITIALIZED_STATUS {
+            return Ok(Session::Uninitialized);
+        }
         match field(status, "Session") {
             Some("STOPPED") => return Ok(Session::Stopped),
             Some("RUNNING") => {}
@@ -144,7 +192,13 @@ mod linux {
         }
     }
 
-    fn inventory(apps: &str, serial: Option<&str>, deadline: Instant) -> Availability {
+    fn inventory(
+        apps: &str,
+        serial: Option<&str>,
+        deadline: Instant,
+    ) -> Result<Availability, String> {
+        let store = listed(apps, STORE);
+        let windows = store && separate_windows(deadline)?;
         let game = listed(apps, BRAWL_STARS.package);
         let installer = if game {
             AndroidUser::from_existing_transport(serial, deadline)
@@ -152,19 +206,21 @@ mod linux {
         } else {
             None
         };
-        Availability::Running {
-            store: listed(apps, STORE),
+        Ok(Availability::Running {
+            store,
             game: game_state(game, installer.as_deref()),
-        }
+            windows,
+        })
     }
 
     fn inspect(deadline: Instant) -> Result<(Availability, Option<String>), String> {
         match session(deadline)? {
+            Session::Uninitialized => Ok((Availability::Uninitialized, None)),
             Session::Stopped => Ok((Availability::Stopped, None)),
             Session::Transitioning => Err("Среда Waydroid меняет состояние.".into()),
             Session::Frozen => Ok((Availability::Frozen, None)),
             Session::Running { serial } => Ok((
-                inventory(&ready_packages(deadline)?, serial.as_deref(), deadline),
+                inventory(&ready_packages(deadline)?, serial.as_deref(), deadline)?,
                 serial,
             )),
         }
@@ -184,7 +240,12 @@ mod linux {
         };
         let mut report = format!("{host} · Waydroid {version}");
         let deadline = Instant::now() + INSPECT_TIMEOUT;
-        let (store, game, serial) = match inspect(deadline) {
+        let (store, game, windows, serial) = match inspect(deadline) {
+            Ok((Availability::Uninitialized, _)) => {
+                return format!(
+                    "{report}\nСреда Waydroid не инициализирована. Подготовка: tapshift pc setup."
+                );
+            }
             Ok((Availability::Stopped, _)) => {
                 return format!(
                     "{report}\nСессия остановлена. Запуск подготовленного Android: tapshift pc start."
@@ -195,7 +256,14 @@ mod linux {
                     "{report}\nКонтейнер приостановлен. Возобновление: tapshift pc start."
                 );
             }
-            Ok((Availability::Running { store, game }, serial)) => (store, game, serial),
+            Ok((
+                Availability::Running {
+                    store,
+                    game,
+                    windows,
+                },
+                serial,
+            )) => (store, game, windows, serial),
             Err(error) => return format!("{report}\n{error}"),
         };
         let _ = write!(
@@ -213,26 +281,63 @@ mod linux {
                 GameState::Unverified => "установщик неизвестен",
             },
         );
-        for (label, property) in [
-            ("ABI Android", "ro.product.cpu.abilist"),
-            ("Android Native Bridge", "ro.dalvik.vm.native.bridge"),
-            ("Gralloc HAL", "ro.hardware.gralloc"),
-            ("Vulkan HAL", "ro.hardware.vulkan"),
+        if store {
+            let _ = write!(
+                report,
+                "\nОтдельные окна: {}",
+                if windows {
+                    "включены"
+                } else {
+                    "выключены"
+                }
+            );
+        }
+        let abilist = property("ro.product.cpu.abilist", deadline);
+        let bridge = property("ro.dalvik.vm.native.bridge", deadline);
+        let gralloc = property("ro.hardware.gralloc", deadline);
+        let vulkan = property("ro.hardware.vulkan", deadline);
+        for (label, value) in [
+            ("ABI Android", &abilist),
+            ("Android Native Bridge", &bridge),
+            ("Gralloc HAL", &gralloc),
+            ("Vulkan HAL", &vulkan),
         ] {
-            let value = run("waydroid", &["prop", "get", property], deadline);
-            let value = match &value {
-                Ok(value) if !value.is_empty() => value.as_str(),
-                Ok(_) => "свойство не задано",
+            let value = match value.as_deref() {
+                Ok("") => "свойство не задано",
+                Ok(value) => value,
                 Err(_) => "недоступно",
             };
             let _ = write!(report, "\n{label}: {value}");
         }
-        let renderer = serial
-            .and_then(|serial| adb::connected_transport(&serial, deadline))
-            .and_then(|transport| {
-                let deadline = deadline.min(Instant::now() + SOURCE_TIMEOUT);
-                adb::shell(&transport, "dumpsys SurfaceFlinger", deadline).ok()
+        if let Some(support) = abilist
+            .as_deref()
+            .ok()
+            .and_then(|abis| abi::android_support(abis, bridge.as_deref().ok(), env::consts::ARCH))
+        {
+            let _ = write!(report, "\nЗаявленная совместимость: {support}");
+        }
+        let transport = serial
+            .as_deref()
+            .and_then(|serial| adb::connected_transport(serial, deadline));
+        if game != GameState::Missing
+            && let Some(transport) = &transport
+        {
+            let abi_deadline = deadline.min(Instant::now() + SOURCE_TIMEOUT);
+            let installed_abi = adb::active_user(transport, abi_deadline).and_then(|user| {
+                let command = format!("dumpsys package {}", BRAWL_STARS.package);
+                let dump = adb::shell(transport, &command, abi_deadline).ok()?;
+                abi::installed_package_abi(&dump, BRAWL_STARS.package, user).map(str::to_owned)
             });
+            let _ = write!(
+                report,
+                "\nABI установленной Brawl Stars: {}",
+                installed_abi.as_deref().unwrap_or("не подтверждён"),
+            );
+        }
+        let renderer = transport.and_then(|transport| {
+            let deadline = deadline.min(Instant::now() + SOURCE_TIMEOUT);
+            adb::shell(&transport, "dumpsys SurfaceFlinger", deadline).ok()
+        });
         if let Some(renderer) = renderer
             .as_deref()
             .and_then(|dump| field(dump, "GLES"))
@@ -243,7 +348,7 @@ mod linux {
         report
     }
 
-    fn ready_apps(deadline: Instant) -> Result<(String, Option<String>), String> {
+    fn ready_apps(deadline: Instant) -> Result<ReadyApps, String> {
         let mut startup: Option<Startup> = None;
         let mut starting = false;
         let mut thawed = false;
@@ -262,6 +367,12 @@ mod linux {
                 Err(error) => return Err(error),
             };
             match status {
+                Session::Uninitialized => {
+                    return Err(
+                        "Среда Waydroid не инициализирована. Установите Android с Google Apps в TapShift."
+                            .into(),
+                    );
+                }
                 Session::Stopped => {
                     if let Some(startup) = &mut startup {
                         startup.result(deadline)?;
@@ -277,7 +388,13 @@ mod linux {
                 }
                 Session::Frozen => {}
                 Session::Running { serial } => match ready_packages(deadline) {
-                    Ok(list) => return Ok((list, serial)),
+                    Ok(list) => {
+                        return Ok(ReadyApps {
+                            list,
+                            serial,
+                            startup,
+                        });
+                    }
                     Err(error) => {
                         starting = true;
                         last_error = error;
@@ -287,6 +404,14 @@ mod linux {
             pause(deadline);
         }
         Err(last_error)
+    }
+
+    fn property(name: &str, deadline: Instant) -> Result<String, String> {
+        run("waydroid", &["prop", "get", name], deadline)
+    }
+
+    fn separate_windows(deadline: Instant) -> Result<bool, String> {
+        property(WINDOWS_PROP, deadline).map(|value| value == "true")
     }
 
     fn ready_packages(deadline: Instant) -> Result<String, String> {
@@ -315,12 +440,7 @@ mod linux {
             return Err("Сессия Waydroid изменилась. Повторите запуск.".into());
         }
         run("waydroid", &["app", "launch", package], deadline)?;
-        if run(
-            "waydroid",
-            &["prop", "get", "waydroid.active_apps"],
-            deadline,
-        )? != package
-        {
+        if property("waydroid.active_apps", deadline)? != package {
             return Err(format!("Waydroid не подтвердил выбор окна {package}."));
         }
         Ok(())
@@ -334,8 +454,8 @@ mod linux {
 
     pub fn start_pc() -> Result<String, String> {
         let (deadline, _lock) = action()?;
-        let (list, _) = ready_apps(deadline)?;
-        Ok(if listed(&list, STORE) {
+        let apps = ready_apps(deadline)?;
+        Ok(if listed(&apps.list, STORE) {
             "Android загрузился. В системе найден пакет Google Play."
         } else {
             "Android загрузился. В этой среде отсутствует Google Play."
@@ -343,27 +463,88 @@ mod linux {
         .into())
     }
 
-    pub fn open_store() -> Result<(), String> {
+    pub fn open_setup() -> Result<(), String> {
+        require_wayland()?;
+        let deadline = Instant::now() + INSPECT_TIMEOUT;
+        let _lock = lock_launcher(deadline)?;
+        if !matches!(session(deadline)?, Session::Uninitialized) {
+            return Err("Waydroid уже подготовлен. Откройте Google Play.".into());
+        }
+        setup::initialize_or_attach()?;
+        if matches!(
+            session(Instant::now() + INSPECT_TIMEOUT)?,
+            Session::Uninitialized
+        ) {
+            return Err("Waydroid не подтвердил готовность образа Android.".into());
+        }
+        Ok(())
+    }
+
+    fn restart_for_windows(deadline: Instant) -> Result<ReadyApps, String> {
+        run("waydroid", &["prop", "set", WINDOWS_PROP, "true"], deadline)?;
+        if !separate_windows(deadline)? {
+            return Err("Waydroid не сохранил режим отдельных окон.".into());
+        }
+        run("waydroid", &["session", "stop"], deadline)?;
+        while Instant::now() < deadline {
+            if matches!(session(deadline)?, Session::Stopped) && !session_manager_present(deadline)?
+            {
+                let apps = ready_apps(deadline)?;
+                if separate_windows(deadline)? {
+                    return Ok(apps);
+                }
+                return Err(
+                    "Режим отдельных окон Waydroid не сохранился после перезапуска.".into(),
+                );
+            }
+            pause(deadline);
+        }
+        Err("Waydroid не завершил предыдущую сессию.".into())
+    }
+
+    pub fn open_store(enable_windows: bool) -> Result<PlayOpen, String> {
         let (deadline, _lock) = action()?;
-        let (list, serial) = ready_apps(deadline)?;
-        if !listed(&list, STORE) {
+        let mut apps = ready_apps(deadline)?;
+        if !listed(&apps.list, STORE) {
             return Err("В этой среде Waydroid нет запускаемого Google Play.".into());
         }
-        launch_package(STORE, serial.as_deref(), deadline)
+        if !separate_windows(deadline)? {
+            let started_here = apps
+                .startup
+                .as_ref()
+                .is_some_and(|startup| startup.owns_session(deadline));
+            if !enable_windows && !started_here {
+                return Ok(PlayOpen::NeedsWindows);
+            }
+            apps = restart_for_windows(deadline)?;
+            if !listed(&apps.list, STORE) {
+                return Err("После перезапуска Waydroid не нашёл Google Play.".into());
+            }
+        }
+        launch_package(STORE, apps.serial.as_deref(), deadline)?;
+        if AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline)
+            .is_some_and(|user| user.open_play_listing(deadline))
+        {
+            return Ok(PlayOpen::Listing);
+        }
+        Ok(PlayOpen::Store)
     }
 
     pub fn launch_game() -> Result<(), String> {
         let (deadline, _lock) = action()?;
-        let (list, serial) = ready_apps(deadline)?;
-        if !listed(&list, STORE) {
+        let apps = ready_apps(deadline)?;
+        if !listed(&apps.list, STORE) {
             return Err("В этой среде Waydroid нет запускаемого Google Play.".into());
         }
-        if !listed(&list, BRAWL_STARS.package) {
+        if !listed(&apps.list, BRAWL_STARS.package) {
             return Err("Brawl Stars отсутствует. Установите игру через Google Play.".into());
+        }
+        if !separate_windows(deadline)? {
+            return Err("Включите отдельные окна Waydroid в разделе Google Play.".into());
         }
         let unverified =
             "TapShift не смог подтвердить источник установки. Откройте Brawl Stars в Google Play.";
-        let user = AndroidUser::from_existing_transport(serial.as_deref(), deadline).ok_or(
+        let user = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline).ok_or(
             "Активный профиль Waydroid недоступен через локальный ADB. Откройте Brawl Stars в Google Play.",
         )?;
         let installer = user.game_installer(deadline).ok_or(unverified)?;
@@ -381,7 +562,7 @@ mod linux {
                 "Активный профиль Android изменился или стал недоступен. Повторите запуск.".into(),
             );
         }
-        launch_package(BRAWL_STARS.package, serial.as_deref(), deadline)?;
+        launch_package(BRAWL_STARS.package, apps.serial.as_deref(), deadline)?;
         user.wait_for_activity(
             BRAWL_STARS.package,
             deadline.min(Instant::now() + Duration::from_secs(15)),
@@ -396,7 +577,7 @@ mod linux {
 
     pub fn run_probe() -> Result<String, String> {
         let (deadline, _lock) = action()?;
-        let (list, serial) = ready_apps(deadline)?;
+        let apps = ready_apps(deadline)?;
         if !vanilla_channel(&run(
             "waydroid",
             &["prop", "get", "waydroid.system_ota"],
@@ -404,19 +585,14 @@ mod linux {
         )?) {
             return Err("Проба рассчитана на официальный стенд Waydroid VANILLA".into());
         }
-        if listed(&list, STORE) || !listed(&list, CLOCK) {
+        if listed(&apps.list, STORE) || !listed(&apps.list, CLOCK) {
             return Err("Для пробы нужен образ VANILLA с системными часами".into());
         }
-        if run(
-            "waydroid",
-            &["prop", "get", "persist.waydroid.multi_windows"],
-            deadline,
-        )? != "true"
-        {
+        if !separate_windows(deadline)? {
             return Err("Для пробы требуется режим отдельных окон Waydroid".into());
         }
-        launch_package(CLOCK, serial.as_deref(), deadline)?;
-        if let Some(user) = AndroidUser::from_existing_transport(serial.as_deref(), deadline) {
+        launch_package(CLOCK, apps.serial.as_deref(), deadline)?;
+        if let Some(user) = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline) {
             user.wait_for_activity(CLOCK, deadline.min(Instant::now() + Duration::from_secs(4)))?;
             return Ok("Android подтвердил активность системных часов.".into());
         }
@@ -444,6 +620,25 @@ mod linux {
                 parse_session("Session: STOPPED", 1000),
                 Ok(Session::Stopped)
             ));
+            assert!(matches!(
+                parse_session(UNINITIALIZED_STATUS, 1000),
+                Ok(Session::Uninitialized)
+            ));
+        }
+
+        #[test]
+        fn listing_requires_android_to_acknowledge_the_exact_store_activity() {
+            let result = "Status: ok\r\nActivity: com.android.vending/.AssetBrowserActivity\r\n";
+            assert!(activity_started(result, STORE));
+            assert!(!activity_started(
+                &result.replace("Status: ok", "Status: timeout"),
+                STORE
+            ));
+            assert!(!activity_started(
+                &result.replace(STORE, "com.android.vending.other"),
+                STORE
+            ));
+            assert!(!activity_started("Status: ok\n", STORE));
         }
 
         #[test]
@@ -464,7 +659,8 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    Availability, GameState, availability, launch_game, open_store, report, run_probe, start_pc,
+    Availability, GameState, PlayOpen, availability, launch_game, open_setup, open_store, report,
+    run_probe, start_pc,
 };
 
 #[cfg(not(target_os = "linux"))]

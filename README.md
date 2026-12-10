@@ -11,20 +11,20 @@ TapShift — открытый проект на Rust для запуска мо�
 
 Пакеты публикуются на странице релизов. Для сборок из ещё не опубликованного коммита используйте артефакты GitHub Actions. [Релизы](https://github.com/pluseight8/TapShift/releases) · [Сборки](https://github.com/pluseight8/TapShift/actions)
 
-## Что работает
+## Сценарии запуска
 
 | Раздел | Linux | Windows |
 | --- | --- | --- |
-| **Google Play** | В подготовленном Waydroid открывает установленный Google Play. Для остальных устройств открывает официальную карточку игры в браузере. | Открывает карточку Brawl Stars и официальную страницу установки Google Play Игры для ПК. Доступность игры определяет каталог Google. |
-| **Brawl Stars** | Проверяет пакет игры и источник установки в активном профиле Android. После запроса запуска ожидает активность игры. | Ищет ярлык Brawl Stars для Google Play Games и передаёт распознанный адрес системному обработчику. |
+| **Google Play** | Для новой среды запускает штатную загрузку Android с Google Apps через Waydroid. В готовой среде открывает Google Play в отдельном окне. | Открывает карточку Brawl Stars и официальную страницу установки Google Play Игры для ПК. Доступность игры определяет каталог Google. |
+| **Brawl Stars** | Запускает установленную игру после подтверждения её источника через авторизованный локальный ADB. Если источник недоступен, игру можно открыть из Google Play. | Ищет ярлык Brawl Stars для Google Play Games и передаёт распознанный адрес системному обработчику. |
 
-Авторизацию, выбор устройства, установку и обновления выполняет Google. В TapShift нет формы ввода пароля Google или Supercell, загрузчика APK и рабочего стола Android. Открытие страницы в браузере позволяет установить игру на совместимое привязанное устройство. Для локального запуска на Linux нужен заранее предоставленный Android-контейнер с доступом к Google Play. Образ с GMS в поставку не входит. [Brawl Stars в Google Play](https://play.google.com/store/apps/details?id=com.supercell.brawlstars) · [Установка приложения на другое устройство](https://support.google.com/googleplay/answer/16671014?co=GENIE.Platform%3DDesktop)
+На Bazzite выберите **Google Play → Установить Android с Google Apps**, если у Waydroid ещё нет образа. По запросу пользователя системная служба Waydroid загружает штатный образ для личного использования. Для готовой среды нажмите **Открыть Google Play**. Авторизация, установка и обновления игры идут внутри магазина. [Подготовка Bazzite](docs/install-linux.md#google-play-в-нативном-waydroid-на-bazzite) · [Лицензирование Waydroid](https://waydro.id/licensing.html)
 
 **Телефон по USB.** Оба раздела также поддерживают отдельный режим для физического Android. TapShift готовит проверенную версию scrcpy, открывает карточку в Google Play на телефоне и выводит его экран при запуске установленной через Play игры. Ввод остаётся на телефоне. [Подключение и сквозная проверка](docs/play-validation.md)
 
 Работают полноэкранный режим окна по F11, системная, светлая и тёмная темы, настройки масштаба и локальная проверка клавиш, мыши и геймпада. В проверочном поле можно переназначить клавиши и настроить чувствительность и мёртвую зону стика.
 
-**Статус 1.0.** Сквозная установка Brawl Stars и матч на Linux и Windows остаются открытыми. На Bazzite с Intel Arc B390 автоматизированный стенд загружает Android без смартфона, проверяет аппаратный Vulkan и позволяет измерить доставку ввода к независимой нагрузке. Для Linux остаётся открытой поставка среды с Google Play. Для Windows требуется проверить доступность Brawl Stars в каталоге официального клиента. [Варианты Google Play](docs/pc-google-play.md) · [Проверки и измерения](docs/testing.md) · [Критерии выпуска 1.0](docs/release.md)
+**Статус 1.0.** Сквозная установка Brawl Stars из Google Play и матч в нативном Waydroid на Bazzite ещё не подтверждены. Для Windows требуется проверить доступность игры в каталоге официального клиента. [Сквозная проверка](docs/play-validation.md) · [Критерии выпуска 1.0](docs/release.md)
 
 ## Сборка и запуск
 
@@ -37,7 +37,7 @@ cargo build --release --locked
 ./target/release/tapshift
 ```
 
-Для Linux-адаптера нужны Wayland, Waydroid, GNU `timeout` и `gdbus` (в Debian/Ubuntu входит в `libglib2.0-bin`). Команда `tapshift pc start` загружает уже подготовленный Android. Команда `tapshift doctor` показывает состояние среды, ABI и графические свойства. Для прямого запуска Brawl Stars адаптер использует уже авторизованный локальный ADB-транспорт Waydroid. Если источник установки неизвестен, откройте игру со страницы в Google Play. Интерфейс TapShift и веб-страница магазина также работают в X11. [Выбор Android-среды](docs/runtime-architecture.md)
+Для Linux-адаптера нужны Wayland, Waydroid, GNU `timeout` и `gdbus` (в Debian/Ubuntu входит в `libglib2.0-bin`). Команда `tapshift pc setup` запускает установку штатного Android-образа с Google Apps через службу Waydroid. Команда `tapshift store` открывает локальный Google Play. Команда `tapshift doctor` показывает состояние среды, заявленные Android ABI и графические свойства. ABI установленной игры доступен при авторизованном локальном подключении ADB. [Подготовка Bazzite](docs/install-linux.md#google-play-в-нативном-waydroid-на-bazzite)
 
 **Windows.** Для обычной сборки используйте Rust для Windows и инструменты C++ из Visual Studio Build Tools. В PowerShell выполните
 

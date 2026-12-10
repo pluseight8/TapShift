@@ -21,8 +21,10 @@ TapShift — Same game. New platform.
 tapshift                   Открыть окно TapShift
 tapshift launch            Запросить запуск установленной Brawl Stars
 tapshift store             Открыть Google Play для этой платформы
+tapshift store --enable-windows  Включить отдельные окна Waydroid и открыть Google Play
 tapshift doctor            Проверить состояние Android-среды
 tapshift pc start          Загрузить Android в подготовленном Waydroid
+tapshift pc setup          Подготовить Android с Google Apps через Waydroid
 tapshift probe             Запустить системное приложение в подготовленном Waydroid
 tapshift phone prepare     Подготовить инструменты Android по USB
 tapshift phone doctor      Проверить Android по USB
@@ -34,11 +36,15 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         [] => app::run(),
         [arg] if arg == "launch" => desktop::launch().map(|()| desktop::launch_message().into()),
-        [arg] if arg == "store" => {
-            desktop::local_store().map(|()| "Запрос открытия магазина передан системе.".into())
+        [arg] if arg == "store" => desktop::local_store().map(str::to_owned),
+        #[cfg(target_os = "linux")]
+        [store, flag] if store == "store" && flag == "--enable-windows" => {
+            desktop::setup_play_windows().map(str::to_owned)
         }
         [arg] if arg == "doctor" => Ok(runtime::report()),
         [pc, action] if pc == "pc" && action == "start" => runtime::start_pc(),
+        #[cfg(target_os = "linux")]
+        [pc, action] if pc == "pc" && action == "setup" => desktop::prepare_pc().map(str::to_owned),
         [arg] if arg == "probe" => runtime::run_probe(),
         [phone, action] if phone == "phone" && action == "prepare" => {
             phone::prepare().map(|()| "Инструменты Android по USB готовы.".into())
