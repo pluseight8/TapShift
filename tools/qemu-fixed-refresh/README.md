@@ -1,10 +1,10 @@
 # Фиксированный режим VirtIO-GPU для Android
 
-Патч добавляет параметр `fixed-refresh-rate` в миллигерцах. При ненулевом значении выбранный режим становится единственным в EDID. Требуется один выход и тайминг, который можно записать в базовый блок EDID. Нулевое значение сохраняет штатные режимы QEMU. Патч относится к исходному коду QEMU под GPL-2.0-or-later. [Исходники QEMU](https://gitlab.com/qemu-project/qemu/-/tree/v11.1.3) · [Патчи Guesthouse](https://github.com/ruxnlabs/guesthouse/tree/c1d158f97f0b7b0e8ee2971209e10a8e4b19e3d7/qemu)
+Патч добавляет параметр `fixed-refresh-rate` в миллигерцах. При ненулевом значении выбранный режим становится единственным в EDID. Требуется один выход и тайминг, который можно записать в базовый блок EDID. Нулевое значение сохраняет штатные режимы QEMU. Патч сохраняет лицензионные условия GPLv2 и уведомления об авторских правах в исходниках QEMU. Проверочная программа распространяется по GPL-2.0-or-later. [Лицензия QEMU](https://gitlab.com/qemu-project/qemu/-/blob/v11.1.3/COPYING) · [Патчи Guesthouse](https://github.com/ruxnlabs/guesthouse/tree/c1d158f97f0b7b0e8ee2971209e10a8e4b19e3d7/qemu)
 
 ## Сборка для испытаний
 
-Рецепт рассчитан на окружение сборки Fedora 45 x86‑64. Для него нужны Bash, GCC, Git, Meson, Ninja, Python с wheel, pkg-config и заголовки GLib, pixman, zlib, libseccomp, libslirp, libfdt, libusb, liburing, libepoxy, libgbm, libdrm и PipeWire. `TAPSHIFT_FEDORA_SDK` может указывать на подготовленный префикс Fedora с каталогами `include` и `lib64`. По умолчанию используется `/usr`.
+Рецепт рассчитан на окружение сборки Fedora 45 x86‑64. Для него нужны Bash, GCC для C и C++, Git, curl, Make, Meson, Ninja, Python с pip, setuptools, wheel и PyYAML, pkg-config и пакеты разработки GLib, pixman, zlib, libseccomp, libslirp, libfdt, libusb, liburing, libepoxy, libgbm, libdrm и PipeWire. Для проверки EDID нужен `edid-decode`. `TAPSHIFT_FEDORA_SDK` может указывать на подготовленный префикс Fedora с каталогами `include` и `lib64`. По умолчанию используется `/usr`.
 
 ```bash
 set -euo pipefail
@@ -70,11 +70,13 @@ for width_height in '1920 1080' '4096 2160'; do
 done
 "$work/check-fixed" 1920 1080 120000 >"$work/fixed-120.edid"
 edid-decode --check "$work/fixed-120.edid"
-! "$work/check-fixed" 3840 2160 120000
+if "$work/check-fixed" 3840 2160 120000; then
+    exit 1
+fi
 ```
 
 ## Проверка на Bazzite
 
-Локальная сборка прошла проверку с системными библиотеками Fedora 45, подписанными пакетами Fedora `libslirp-4.9.3-2.fc45` и `libfdt-1.8.1-6.fc45`, а также с `libvirglrenderer.so.1` и `virgl_render_server` из подписанного Guesthouse 0.19.1. При испытании рядом с QEMU в `lib/` лежали только libslirp, libfdt и virglrenderer. Остальные зависимости загрузились из системы Bazzite. Для публичной поставки нужен согласованный набор бинарника и библиотек с исходниками и лицензиями. Сборка против библиотек Fedora зависит от ABI среды сборки. [Рецепт пакета Guesthouse](https://github.com/ruxnlabs/guesthouse/blob/c1d158f97f0b7b0e8ee2971209e10a8e4b19e3d7/packaging/build-release.sh) · [Подпись пакетов Fedora](https://fedoraproject.org/security/)
+Локальная сборка прошла проверку с системными библиотеками Fedora 45, подписанными пакетами Fedora `libslirp-4.9.3-2.fc45` и `libfdt-1.8.1-6.fc45`, а также с `libvirglrenderer.so.1` и `virgl_render_server` из подписанного Guesthouse 0.19.1. При испытании рядом с QEMU в `lib/` лежали только libslirp, libfdt и virglrenderer. Остальные зависимости загрузились из системы Bazzite. Сборка требует ABI `SLIRP_4.9` и символ GLib `g_variant_builder_init_static`, которых нет в библиотеках штатного комплекта Guesthouse 0.19.1. Для публичной поставки нужен согласованный набор бинарника и библиотек с исходниками и лицензиями. [Рецепт пакета Guesthouse](https://github.com/ruxnlabs/guesthouse/blob/c1d158f97f0b7b0e8ee2971209e10a8e4b19e3d7/packaging/build-release.sh) · [Подпись пакетов Fedora](https://fedoraproject.org/security/)
 
 При фоновом запуске через обычный Guesthouse с KVM, Landlock, seccomp и `honor-guest-pat=auto` проверен параметр `-global virtio-vga-gl.fixed-refresh-rate=120000` при `xres=1920` и `yres=1080`. Android получил ровно один режим 119,999 Гц. Проверить его можно через `cmd display get-supported-modes 0`, `cmd display get-active-mode 0` и `dumpsys SurfaceFlinger --latency` в уже авторизованной тестовой сессии. Эталон EDID прошёл `edid-decode --check`. Системные параметры частоты Android при проверке остались пустыми.
