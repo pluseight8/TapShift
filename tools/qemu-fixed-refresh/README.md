@@ -86,3 +86,27 @@ fi
 Локальная сборка прошла проверку с системными библиотеками Fedora 45, подписанными пакетами Fedora `libslirp-4.9.3-2.fc45` и `libfdt-1.8.1-6.fc45`, а также с `libvirglrenderer.so.1` и `virgl_render_server` из подписанного Guesthouse 0.19.1. При испытании рядом с QEMU в `lib/` лежали только libslirp, libfdt и virglrenderer. Остальные зависимости загрузились из системы Bazzite. Сборка требует ABI `SLIRP_4.9` и символ GLib `g_variant_builder_init_static`, которых нет в библиотеках штатного комплекта Guesthouse 0.19.1. Для публичной поставки нужен согласованный набор бинарника и библиотек с исходниками и лицензиями. [Рецепт пакета Guesthouse](https://github.com/ruxnlabs/guesthouse/blob/c1d158f97f0b7b0e8ee2971209e10a8e4b19e3d7/packaging/build-release.sh) · [Подпись пакетов Fedora](https://fedoraproject.org/security/)
 
 При фоновом запуске через обычный Guesthouse с KVM, Landlock, seccomp и `honor-guest-pat=auto` проверен параметр `-global virtio-vga-gl.fixed-refresh-rate=120000` при `xres=1920` и `yres=1080`. Android получил ровно один режим 119,999 Гц. Проверить его можно через `cmd display get-supported-modes 0`, `cmd display get-active-mode 0` и `dumpsys SurfaceFlinger --latency` в уже авторизованной тестовой сессии. Эталон EDID прошёл `edid-decode --check`. Системные параметры частоты Android при проверке остались пустыми.
+
+## Эксперимент с линейными буферами в Zink
+
+Патч `virgl-explicit-linear.patch` запрашивает модификатор `DRM_FORMAT_MOD_LINEAR` для общих GBM-буферов, которым VirGL уже назначил линейную раскладку. При выделении только с флагом `GBM_BO_USE_LINEAR` проверенный Zink возвращал `DRM_FORMAT_MOD_INVALID`. Явный модификатор позволил экспортировать буфер и открыть его как EGLImage. [Zink](https://docs.mesa3d.org/drivers/zink.html)
+
+Примените `drm-render-node.patch` и `virgl-explicit-linear.patch` к исходникам virglrenderer 1.3.0 из выпуска. Для испытания нужны Meson, Ninja и зависимости из рецепта сборки. Соберите библиотеку и вспомогательный процесс из одного дерева исходников.
+
+```sh
+meson setup "$build_dir" "$virgl_source" --prefix="$install_dir" --libdir=lib \
+  -Dplatforms=egl -Dvenus=true -Ddrm-renderers=amdgpu-experimental \
+  -Dvideo=false -Dtests=false -Dbuildtype=release
+ninja -C "$build_dir" -j 4 install
+```
+
+Используйте эту пару компонентов в отдельном процессе QEMU стенда Waydroid. Пример переменных дочернего процесса приведён ниже.
+
+```sh
+LD_LIBRARY_PATH="$install_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+RENDER_SERVER_EXEC_PATH="$install_dir/libexec/virgl_render_server"
+export LD_LIBRARY_PATH RENDER_SERVER_EXEC_PATH
+export VIRGL_GBM_LAYOUT_ENABLE=1 MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink
+```
+
+В офлайн-копии Waydroid GAPPS на Intel Arc B390 прошли три цикла ARM64-пробы. Она передавала по 48 кадров Vulkan до и после пересоздания поверхности. Для каждой из шести поверхностей цвет контрольных пикселей совпал с ожидаемым. В этой же копии TapShift открыл экран входа Google Play. Стенд использовал Fedora QEMU 11.1.3, Mesa 26.3.1 и libdrm 2.4.134. Для включения патча в обычную поставку нужна проверка стабильности и совместимости Guesthouse Android 17.
