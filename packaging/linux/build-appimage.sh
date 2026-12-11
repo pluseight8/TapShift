@@ -59,6 +59,12 @@ if [[ $# -eq 3 ]]; then
         exit 1
     fi
     (cd -- "$bundle" && sha256sum --strict --check "$assets/qemu-120-source.sha256")
+    # Different zstd versions can encode the same reproducible source tar differently.
+    archive_hash=$(zstd -dc -- "$bundle/$qemu_source" | sha256sum)
+    if [[ ${archive_hash%% *} != 9f98c47c5805ea56c9531a858710a31097cb7f68687475b2dd2335f6c454f79a ]]; then
+        printf 'The fixed-refresh QEMU source tar failed its SHA-256 check.\n' >&2
+        exit 1
+    fi
 fi
 
 mkdir -p -- "$2"

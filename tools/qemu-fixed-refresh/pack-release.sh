@@ -31,9 +31,11 @@ copy_verified_sources() {
     while read -r _ file; do
         mkdir -p "$archive/$directory/$(dirname -- "$file")"
         cp --reflink=auto -- "$sources/$directory/$file" "$archive/$directory/$file"
+        chmod 644 -- "$archive/$directory/$file"
     done < "$2"
 }
 copy_verified_sources upstream "$recipe/upstream.sha256"
+chmod 755 -- "$archive/upstream/ruxn/packaging/build-release.sh"
 copy_verified_sources libraries "$recipe/ubuntu-library-sources.sha256"
 
 cp "$sources/LIBRARIES.txt" "$archive/"

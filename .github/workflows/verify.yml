@@ -38,7 +38,7 @@ jobs:
 
   linux:
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,13 +61,16 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         run: cc -fsyntax-only -Wall -Wextra -Werror tools/android-probe/vk_probe.c &&
           python3 -m unittest discover -s tools -p 'test_measure_android.py' -v
-      - name: Build AppImage and check the packaged executable
+      - name: Build both AppImages and check the packaged executable
         run: |
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           export TAPSHIFT_GUESTHOUSE_SCREEN_BUNDLE="$RUNNER_TEMP/tapshift-guesthouse-screen"
           bash tools/guesthouse-screen/build.sh "$TAPSHIFT_GUESTHOUSE_SCREEN_BUNDLE"
           packaging/linux/build-appimage.sh target/release/tapshift dist
+          bash tools/qemu-fixed-refresh/build-release.sh "$RUNNER_TEMP/tapshift-qemu-120"
+          packaging/linux/build-appimage.sh target/release/tapshift dist "$RUNNER_TEMP/tapshift-qemu-120"
           dist/TapShift-x86_64.AppImage --appimage-extract-and-run --version
+          dist/TapShift-x86_64-120Hz.AppImage --appimage-extract-and-run --version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TapShift-Linux-x86_64
@@ -75,6 +78,9 @@ jobs:
             dist/TapShift-x86_64.AppImage
             dist/TapShift-x86_64.AppImage.zsync
             dist/TapShift-Guesthouse-screen-source.tar.zst
+            dist/TapShift-x86_64-120Hz.AppImage
+            dist/TapShift-x86_64-120Hz.AppImage.zsync
+            dist/TapShift-QEMU-120Hz-source.tar.zst
           compression-level: 0
           if-no-files-found: error
 
@@ -134,6 +140,8 @@ jobs:
           (
             cd dist
             sha256sum TapShift-x86_64.AppImage TapShift-x86_64.AppImage.zsync \
+              TapShift-x86_64-120Hz.AppImage TapShift-x86_64-120Hz.AppImage.zsync \
+              TapShift-QEMU-120Hz-source.tar.zst \
               TapShift-Guesthouse-screen-source.tar.zst TapShift-x64-Setup.exe > SHA256SUMS
           )
           gh release create "$TAG" --verify-tag --draft --prerelease --generate-notes --title "TapShift $TAG" dist/*
