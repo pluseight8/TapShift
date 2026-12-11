@@ -750,7 +750,7 @@ mod linux {
         if !store_available(&apps.list, user.as_ref(), deadline)? {
             return Err("В этой среде Waydroid нет запускаемого Google Play.".into());
         }
-        let missing = "Brawl Stars отсутствует. Установите игру через Google Play.";
+        let missing = "Brawl Stars недоступна в активном профиле. Проверьте игру в Google Play.";
         let Some(user) = user else {
             return Err(if listed(&apps.list, BRAWL_STARS.package) {
                 "Активный профиль Waydroid недоступен через локальный ADB. Откройте Brawl Stars в Google Play."

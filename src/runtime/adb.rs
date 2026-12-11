@@ -105,7 +105,7 @@ pub(super) fn package(
     let deadline = deadline.min(Instant::now() + Duration::from_secs(2));
     let text = shell(
         transport,
-        &format!("pm list packages -i --user {user} {package}"),
+        &format!("pm list packages -e -i --user {user} {package}"),
         deadline,
     )?;
     parse_package(&text, package)

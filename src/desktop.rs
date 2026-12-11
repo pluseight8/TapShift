@@ -125,10 +125,7 @@ fn waydroid_status(availability: runtime::Availability) -> Status {
                 ("В этой Android-среде нет Google Play.", false)
             } else {
                 match game {
-                    GameState::Missing => (
-                        "Игра не установлена. Откройте Google Play для установки.",
-                        false,
-                    ),
+                    GameState::Missing => ("Игра недоступна. Проверьте её в Google Play.", false),
                     GameState::Play if windows => {
                         ("Android указал Google Play как установщик игры.", true)
                     }

@@ -10,7 +10,7 @@ import threading
 STORE = "com.android.vending"
 GAME = "com.supercell.brawlstars"
 CURRENT = "am get-current-user"
-PACKAGES = "pm list packages -i --user 10 "
+PACKAGES = "pm list packages -e -i --user 10 "
 LAUNCHER = "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER"
 RESOLVE = f"cmd package resolve-activity --brief --user 10 {LAUNCHER} -p "
 LISTING = f"am start -W --user 10 -a android.intent.action.VIEW -d 'market://details?id={GAME}' -p {STORE}"
@@ -39,6 +39,8 @@ class Case:
         if command == PACKAGES + STORE:
             return f"package:{STORE} installer=null\n"
         if command == PACKAGES + GAME:
+            if self.mode == "disabled-game":
+                return ""
             installer = "com.android.shell" if self.mode == "other-installer" else STORE
             return f"package:{GAME} installer={installer}\n"
         if command in (RESOLVE + GAME, RESOLVE + STORE):
@@ -150,6 +152,7 @@ def main():
                 ("listing-fallback", "store", [LISTING, start_main(STORE)]),
                 ("switch", "launch", []),
                 ("other-installer", "launch", []),
+                ("disabled-game", "launch", []),
                 ("resolver", "launch", []),
                 ("disconnect", "launch", []),
             ]:
