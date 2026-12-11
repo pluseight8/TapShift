@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
 use crate::runtime;
 use crate::{official, phone};
+#[cfg(windows)]
+pub use official::WindowsStore;
 
 pub struct Status {
     pub game: String,
@@ -13,6 +15,8 @@ pub enum Store {
     Open,
     Unavailable,
     PreparePhone,
+    #[cfg(windows)]
+    Windows(WindowsStore),
     #[cfg(target_os = "linux")]
     PreparePc,
     #[cfg(target_os = "linux")]
@@ -157,13 +161,24 @@ fn waydroid_status(availability: runtime::Availability) -> Status {
 
 #[cfg(windows)]
 pub fn inspect() -> Result<Status, String> {
-    let found = official::game_shortcut_available()?;
+    let (store, shortcut) = match official::windows_store() {
+        Ok(store) => (
+            Store::Windows(store),
+            store
+                .require_client()
+                .and_then(|()| official::game_shortcut_available()),
+        ),
+        Err(error) => (Store::Unavailable, Err(error)),
+    };
+    let (game, launch_label) = match shortcut {
+        Ok(true) => ("Найден игровой ярлык Google Play Games.".into(), Some("Запустить Brawl Stars")),
+        Ok(false) => ("Поддерживаемый ярлык не найден. Проверьте доступность Brawl Stars в Google Play Games на этом ПК. Для установленной игры можно создать ярлык в клиенте Google.".into(), None),
+        Err(error) => (error, None),
+    };
     Ok(Status {
-        game: if found { "Найден игровой ярлык Google Play Games." } else {
-            "Поддерживаемый ярлык не найден. Проверьте доступность Brawl Stars в Google Play Games на этом ПК. Для установленной игры можно создать ярлык в клиенте Google."
-        }.into(),
-        launch_label: found.then_some("Запустить Brawl Stars"),
-        store: Store::Unavailable,
+        game,
+        launch_label,
+        store,
     })
 }
 
@@ -185,7 +200,7 @@ pub fn local_store() -> Result<&'static str, String> {
     #[cfg(target_os = "linux")]
     return open_pc_store(false);
     #[cfg(windows)]
-    return official::open_play().map(|()| "Запрос открытия магазина передан системе.");
+    return official::windows_store()?.open();
 }
 
 #[cfg(target_os = "linux")]
@@ -194,6 +209,9 @@ fn open_pc_store(enable_windows: bool) -> Result<&'static str, String> {
         runtime::PlayOpen::Listing => {
             Ok("Запрос на открытие карточки Brawl Stars передан Google Play.")
         }
+        runtime::PlayOpen::ListingRequested => Ok(
+            "Ссылка на Brawl Stars отправлена в Waydroid. Проверьте карточку в окне Google Play.",
+        ),
         runtime::PlayOpen::Store => {
             Ok("Запрос на открытие Google Play передан. В магазине найдите Brawl Stars.")
         }
@@ -218,9 +236,6 @@ pub fn setup_play_windows() -> Result<&'static str, String> {
 pub fn open_web() -> Result<(), String> {
     official::open_play()
 }
-
-#[cfg(windows)]
-pub use official::open_windows_store;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {

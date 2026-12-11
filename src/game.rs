@@ -5,6 +5,10 @@ pub struct Game {
 }
 
 impl Game {
+    pub fn market_url(&self) -> String {
+        format!("market://details?id={}", self.package)
+    }
+
     pub fn play_url(&self) -> String {
         format!(
             "https://play.google.com/store/apps/details?id={}",

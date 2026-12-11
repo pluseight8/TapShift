@@ -271,7 +271,7 @@ pub fn open_store() -> Result<(), String> {
     if !device.has_play()? {
         return Err("На телефоне нет доступного приложения Google Play.".into());
     }
-    let url = format!("market://details?id={}", BRAWL_STARS.package);
+    let url = BRAWL_STARS.market_url();
     device.open(&["-a", "android.intent.action.VIEW", "-d", &url], STORE)
 }
 

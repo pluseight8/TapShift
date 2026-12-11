@@ -36,7 +36,56 @@ pub fn open_play() -> Result<(), String> {
 }
 
 #[cfg(windows)]
-pub use win::{game_shortcut_available, launch_game, open_play, open_windows_store};
+pub use win::{game_shortcut_available, launch_game, open_play, windows_store};
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WindowsStore {
+    Client,
+    Download,
+}
+
+#[cfg(any(windows, test))]
+impl WindowsStore {
+    fn for_services(installed: bool) -> Self {
+        if installed {
+            Self::Client
+        } else {
+            Self::Download
+        }
+    }
+
+    fn address(self) -> String {
+        match self {
+            Self::Client => format!(
+                "googleplaygames://deeplink/details?id={}",
+                BRAWL_STARS.package
+            ),
+            Self::Download => "https://play.google.com/googleplaygames".into(),
+        }
+    }
+
+    pub fn require_client(self) -> Result<(), String> {
+        match self {
+            Self::Client => Ok(()),
+            Self::Download => Err(
+                "Установите Google Play Игры для ПК через раздел Google Play или команду tapshift store."
+                    .into(),
+            ),
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn open(self) -> Result<&'static str, String> {
+        win::open(&self.address())?;
+        Ok(match self {
+            Self::Client => {
+                "Windows приняла запрос на открытие карточки Brawl Stars. Если карточка не открылась, найдите игру в клиенте Google Play Игры для ПК."
+            }
+            Self::Download => "Запрос на открытие официальной страницы загрузки передан браузеру.",
+        })
+    }
+}
 
 #[cfg(any(windows, test))]
 fn game_uri(text: &str) -> Option<&str> {
@@ -94,7 +143,7 @@ fn internet_shortcut(bytes: &[u8]) -> Option<String> {
 
 #[cfg(windows)]
 mod win {
-    use super::{BRAWL_STARS, game_uri, internet_shortcut};
+    use super::{BRAWL_STARS, WindowsStore, game_uri, internet_shortcut};
     use std::{
         ffi::OsString,
         fs::{self, File},
@@ -104,8 +153,16 @@ mod win {
     };
     use windows::{
         Win32::{
-            Foundation::RPC_E_CHANGED_MODE,
-            System::Com::*,
+            Foundation::{
+                ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, RPC_E_CHANGED_MODE,
+            },
+            System::{
+                Com::*,
+                Registry::{
+                    HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+                    RegCloseKey, RegOpenKeyExW,
+                },
+            },
             UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL},
         },
         core::{GUID, HSTRING, Interface, PCWSTR, PWSTR, w},
@@ -146,7 +203,7 @@ mod win {
         }
     }
 
-    fn open(address: &str) -> Result<(), String> {
+    pub(super) fn open(address: &str) -> Result<(), String> {
         let _apartment = Apartment::enter()?;
         let result = unsafe {
             ShellExecuteW(
@@ -172,8 +229,38 @@ mod win {
         open(&BRAWL_STARS.play_url())
     }
 
-    pub fn open_windows_store() -> Result<(), String> {
-        open("https://play.google.com/googleplaygames")
+    pub fn windows_store() -> Result<WindowsStore, String> {
+        // Google documents this marker as an installation check for Play Games Services.
+        let mut first_error = None;
+        for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+            let mut key = HKEY::default();
+            let status = unsafe {
+                RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    w!(r"SOFTWARE\Google\Play Games Services"),
+                    None,
+                    KEY_QUERY_VALUE | view,
+                    &mut key,
+                )
+            };
+            match status {
+                ERROR_SUCCESS => {
+                    let _ = unsafe { RegCloseKey(key) };
+                    return Ok(WindowsStore::for_services(true));
+                }
+                ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => {}
+                _ => {
+                    first_error.get_or_insert(status);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(format!(
+                "Не удалось проверить наличие служб Google Play Игр для ПК. {}",
+                io::Error::from_raw_os_error(error.0 as i32)
+            ));
+        }
+        Ok(WindowsStore::for_services(false))
     }
 
     fn read_link(path: &Path) -> Option<String> {
@@ -329,6 +416,7 @@ mod win {
     }
 
     pub fn launch_game() -> Result<(), String> {
+        windows_store()?.require_client()?;
         let uri = find_game()?
             .ok_or("Поддерживаемый ярлык Brawl Stars из Google Play Games не найден.")?;
         open(&uri)
@@ -340,6 +428,24 @@ mod tests {
     use super::*;
 
     const EXAMPLE: &str = "googleplaygames://launch/?pid=2&id=com.supercell.brawlstars";
+
+    #[test]
+    fn routes_the_windows_store_by_services_presence() {
+        let client = WindowsStore::for_services(true);
+        let download = WindowsStore::for_services(false);
+        let details = client.address();
+        assert_eq!(
+            details,
+            "googleplaygames://deeplink/details?id=com.supercell.brawlstars"
+        );
+        assert_eq!(game_uri(&details), None);
+        assert_eq!(
+            download.address(),
+            "https://play.google.com/googleplaygames"
+        );
+        assert!(client.require_client().is_ok());
+        assert!(download.require_client().is_err());
+    }
 
     #[test]
     fn accepts_complete_client_uri_from_shortcut() {

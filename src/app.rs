@@ -5,6 +5,8 @@ use crate::{
     phone, settings,
     theme::{self, Appearance, Palette, heading},
 };
+#[cfg(windows)]
+use desktop::WindowsStore;
 use eframe::egui::{self, Align, Button, Frame, Layout, Margin, RichText, Stroke, pos2, vec2};
 use std::{
     panic::catch_unwind,
@@ -35,7 +37,7 @@ impl Page {
 enum Action {
     OpenWeb,
     #[cfg(windows)]
-    OpenWindowsStore,
+    OpenWindowsStore(WindowsStore),
     OpenStore,
     #[cfg(target_os = "linux")]
     PreparePc,
@@ -51,7 +53,7 @@ impl Action {
         match self {
             Self::OpenWeb => desktop::open_web().map(|()| Outcome::WebOpened),
             #[cfg(windows)]
-            Self::OpenWindowsStore => desktop::open_windows_store().map(|()| Outcome::WebOpened),
+            Self::OpenWindowsStore(store) => store.open().map(Outcome::StoreRequested),
             Self::OpenStore => target.open_store().map(Outcome::StoreRequested),
             #[cfg(target_os = "linux")]
             Self::PreparePc => desktop::prepare_pc().map(Outcome::StoreRequested),
@@ -67,7 +69,7 @@ impl Action {
         match self {
             Self::OpenWeb | Self::OpenStore => true,
             #[cfg(windows)]
-            Self::OpenWindowsStore => true,
+            Self::OpenWindowsStore(_) => true,
             _ => false,
         }
     }
@@ -203,6 +205,8 @@ impl App {
             Action::OpenStore => self.target == Target::Desktop,
             #[cfg(target_os = "linux")]
             Action::PreparePc | Action::EnablePlayWindows => true,
+            #[cfg(windows)]
+            Action::OpenWindowsStore(WindowsStore::Client) => result.is_err(),
             _ => false,
         };
         let refresh = std::mem::take(&mut self.inspect_when_idle)
@@ -533,23 +537,34 @@ impl App {
     #[cfg(windows)]
     fn desktop_store_actions(&mut self, ui: &mut egui::Ui, colors: &Palette) {
         let busy = self.pending.is_some();
-        let checking = self.status.is_none()
-            && self
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.action == Action::Inspect);
-        let label = if checking {
-            "Открыть Google Play"
-        } else {
-            ui.label("Войдите в Google Play в браузере и выберите совместимое устройство.");
-            "Открыть Google Play в браузере"
+        let primary_action = match self.status.as_ref().map(|status| status.store) {
+            Some(Store::Windows(WindowsStore::Client)) => {
+                ui.label("Войдите в аккаунт в клиенте Google Play Игры для ПК. Если карточка не открылась, найдите Brawl Stars по точному названию в клиенте.");
+                Some(("Открыть карточку Brawl Stars", WindowsStore::Client))
+            }
+            Some(Store::Windows(WindowsStore::Download)) => {
+                ui.label("Установите Google Play Игры для ПК, чтобы проверить доступность Brawl Stars на этом компьютере.");
+                Some(("Скачать Google Play Игры для ПК", WindowsStore::Download))
+            }
+            Some(Store::Unavailable) => {
+                ui.label("Не удалось проверить наличие служб Google Play Игр для ПК.");
+                None
+            }
+            _ => None,
         };
-        if primary(ui, !busy, label, colors) {
-            self.request(Action::OpenWeb, ui.ctx());
+        if let Some((label, store)) = primary_action
+            && primary(ui, !busy, label, colors)
+        {
+            self.request(Action::OpenWindowsStore(store), ui.ctx());
         }
-        if secondary(ui, !busy, "Google Play Игры для ПК") {
-            self.request(Action::OpenWindowsStore, ui.ctx());
-        }
+        ui.horizontal_wrapped(|ui| {
+            if secondary(ui, !busy, "Карточка для Android в браузере") {
+                self.request(Action::OpenWeb, ui.ctx());
+            }
+            if secondary(ui, !busy, "Проверить клиент") {
+                self.request(Action::Inspect, ui.ctx());
+            }
+        });
     }
 
     fn phone_store_actions(&mut self, ui: &mut egui::Ui, colors: &Palette) {
@@ -719,8 +734,7 @@ impl eframe::App for App {
             }
         }
         let focused = ctx.input(|input| input.focused);
-        let refresh_on_focus = self.page == Page::Game
-            || (cfg!(target_os = "linux") && self.target == Target::Desktop);
+        let refresh_on_focus = self.page == Page::Game || self.target == Target::Desktop;
         if focused && !self.focused && refresh_on_focus {
             self.request(Action::Inspect, ctx);
         }

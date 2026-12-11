@@ -69,6 +69,7 @@ mod linux {
     pub enum PlayOpen {
         Store,
         Listing,
+        ListingRequested,
         NeedsWindows,
     }
 
@@ -106,8 +107,9 @@ mod linux {
         fn open_play_listing(&self, deadline: Instant) -> bool {
             let deadline = deadline.min(Instant::now() + Duration::from_secs(3));
             let command = format!(
-                "am start -W --user {} -a android.intent.action.VIEW -d 'market://details?id={}' -p {STORE}",
-                self.id, BRAWL_STARS.package,
+                "am start -W --user {} -a android.intent.action.VIEW -d '{}' -p {STORE}",
+                self.id,
+                BRAWL_STARS.market_url(),
             );
             adb::shell(&self.transport, &command, deadline)
                 .is_ok_and(|output| activity_started(&output, STORE))
@@ -523,11 +525,7 @@ mod linux {
         run("waydroid", &["app", "list"], deadline)
     }
 
-    fn launch_package(
-        package: &str,
-        expected_serial: Option<&str>,
-        deadline: Instant,
-    ) -> Result<(), String> {
+    fn ready_session(expected_serial: Option<&str>, deadline: Instant) -> Result<(), String> {
         let mut current = session(deadline)?;
         if matches!(current, Session::Frozen) {
             thaw(deadline)?;
@@ -539,11 +537,41 @@ mod linux {
         if expected_serial.is_some() && serial.as_deref() != expected_serial {
             return Err("Сессия Waydroid изменилась. Повторите запуск.".into());
         }
+        Ok(())
+    }
+
+    fn launch_package(
+        package: &str,
+        expected_serial: Option<&str>,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        ready_session(expected_serial, deadline)?;
         run("waydroid", &["app", "launch", package], deadline)?;
         if property("waydroid.active_apps", deadline)? != package {
             return Err(format!("Waydroid не подтвердил выбор окна {package}."));
         }
         Ok(())
+    }
+
+    fn request_play_listing(
+        expected_serial: Option<&str>,
+        deadline: Instant,
+    ) -> Result<bool, String> {
+        ready_session(expected_serial, deadline)?;
+        let link = BRAWL_STARS.market_url();
+        if run(
+            "waydroid",
+            &["app", "intent", "android.intent.action.VIEW", &link],
+            deadline,
+        )
+        .is_err()
+        {
+            return Ok(false);
+        }
+        ready_session(expected_serial, deadline)?;
+        // The resolver and active-app property can identify the selected window,
+        // but the Waydroid CLI does not acknowledge the listing that was shown.
+        Ok(property("waydroid.active_apps", deadline).as_deref() == Ok(STORE))
     }
 
     fn action() -> Result<(Instant, File), String> {
@@ -617,12 +645,19 @@ mod linux {
                 return Err("После перезапуска Waydroid не нашёл Google Play.".into());
             }
         }
-        launch_package(STORE, apps.serial.as_deref(), deadline)?;
-        if AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline)
-            .is_some_and(|user| user.open_play_listing(deadline))
-        {
-            return Ok(PlayOpen::Listing);
+        let serial = apps.serial.as_deref();
+        if let Some(user) = AndroidUser::from_existing_transport(serial, deadline) {
+            launch_package(STORE, serial, deadline)?;
+            return Ok(if user.open_play_listing(deadline) {
+                PlayOpen::Listing
+            } else {
+                PlayOpen::Store
+            });
         }
+        if request_play_listing(serial, deadline)? {
+            return Ok(PlayOpen::ListingRequested);
+        }
+        launch_package(STORE, serial, deadline)?;
         Ok(PlayOpen::Store)
     }
 
