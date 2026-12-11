@@ -1,0 +1,51 @@
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -8626,25 +8626,33 @@
+       return;
+ 
+-   struct gbm_bo *bo = gbm_bo_create(gbm->device, gr->base.width0, gr->base.height0,
+-                                     gbm_format, gbm_flags);
++   struct gbm_bo *bo;
++#if !defined(MINIGBM)
++   if ((gr->base.bind & VIRGL_BIND_SHARED) && (gbm_flags & GBM_BO_USE_LINEAR)) {
++      const uint64_t modifier = 0; /* DRM_FORMAT_MOD_LINEAR */
++      bo = gbm_bo_create_with_modifiers2(gbm->device, gr->base.width0, gr->base.height0,
++                                         gbm_format, &modifier, 1, gbm_flags & ~GBM_BO_USE_LINEAR);
++   } else
++#endif
++   {
++      bo = gbm_bo_create(gbm->device, gr->base.width0, gr->base.height0,
++                        gbm_format, gbm_flags);
++   }
+    if (!bo)
+       return;
+ 
+-   gr->gbm_bo = bo;
+-   gr->storage_bits |= VREND_STORAGE_GBM_BUFFER;
+-
+-   gr->map_info = virgl_gbm_get_map_info(bo);
++   if (virgl_gbm_gpu_import_required(gr->base.bind)) {
++      void *image = virgl_egl_image_from_gbm_bo(egl, bo);
++      if (!image) {
++         gbm_bo_destroy(bo);
++         return;
++      }
+ 
+-   if (!virgl_gbm_gpu_import_required(gr->base.bind))
+-      return;
+-
+-   gr->egl_image = virgl_egl_image_from_gbm_bo(egl, bo);
+-   if (!gr->egl_image) {
+-      gr->gbm_bo = NULL;
+-      gbm_bo_destroy(bo);
+-      return;
++      gr->egl_image = image;
++      gr->storage_bits |= VREND_STORAGE_EGL_IMAGE;
+    }
+ 
+-   gr->storage_bits |= VREND_STORAGE_EGL_IMAGE;
++   gr->gbm_bo = bo;
++   gr->storage_bits |= VREND_STORAGE_GBM_BUFFER;
++   gr->map_info = virgl_gbm_get_map_info(bo);
+ 
+ #else

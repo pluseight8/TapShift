@@ -56,6 +56,7 @@ git -C "$work/tree/qemu-source" apply "$work/tree/qemu/"{qemu-gpupv,qemu-host-lo
 printf '%s  %s\n' af7479156feef5b47d15dce1511e98c62e53af3a8f80c9c8d1cbe42294d2404b "$recipe/fixed-refresh-rate.patch" | sha256sum --strict --check
 git -C "$work/tree/qemu-source" apply "$recipe/fixed-refresh-rate.patch"
 git -C "$work/tree/virglrenderer-source" apply "$recipe/drm-render-node.patch"
+git -C "$work/tree/virglrenderer-source" apply "$recipe/gbm-shared-resource.patch"
 
 cp "$recipe/"{Containerfile,ubuntu-indices.sha256} "$work/context/"
 ca="$work/context/ca-certificates.deb"

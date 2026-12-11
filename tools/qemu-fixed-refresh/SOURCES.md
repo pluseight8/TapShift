@@ -6,7 +6,7 @@
 - `upstream/ruxn/` — патчи и сценарий сборки Guesthouse из коммита `c1d158f97f0b7b0e8ee2971209e10a8e4b19e3d7`.
 - `upstream/virglrenderer.tar` — исходники virglrenderer 1.3.0 из коммита `ca50e008863837e094747a69974dde3ae148aeaa`.
 - `libraries/` — точные исходные пакеты динамических библиотек Ubuntu из `LIBRARIES.txt` с их комплектами `.dsc`. Исходники пакетов содержат инструкции Debian в `debian/rules` и сведения о лицензиях в `debian/copyright`.
-- `recipe/` содержит патчи фиксированной частоты и поиска DRM render node, параметры сборки и контрольные суммы.
+- `recipe/` содержит патчи фиксированной частоты, поиска DRM render node и подготовки общих GBM-буферов, параметры сборки и контрольные суммы. Патч GBM явно задаёт линейный модификатор для общих буферов, которым требуется линейная разметка, и регистрирует буфер только после успешного импорта в EGL, когда он необходим.
 
 Корневой каталог архива содержит `COPYING`, `COPYING.LIB` и `LICENSE` из релиза QEMU. Окружение сборки закреплено на подписанном снимке Ubuntu `20261211T070000Z`. [Снимки Ubuntu](https://ubuntu.com/server/docs/how-to/software/snapshot-service/) · [Проверка подписей архива Ubuntu](https://documentation.ubuntu.com/security/software-integrity/archive-verification/)
 

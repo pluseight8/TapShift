@@ -144,21 +144,26 @@ fn format_windows_report(
 }
 
 #[cfg(any(windows, test))]
-fn game_uri(text: &str) -> Option<&str> {
+fn game_parameters(text: &str) -> Option<(&str, Option<&str>)> {
     let query = text.strip_prefix("googleplaygames://launch/?")?;
-    let (mut game, mut player, mut library) = (false, false, false);
+    let (mut game, mut player, mut library) = (false, None, None);
     for field in query.split('&') {
         let (key, value) = field.split_once('=')?;
         let numeric =
             !value.is_empty() && value.len() <= 10 && value.bytes().all(|c| c.is_ascii_digit());
         match key {
             "id" if !game && value == BRAWL_STARS.package => game = true,
-            "pid" if !player && numeric => player = true,
-            "lid" if !library && numeric => library = true,
+            "pid" if player.is_none() && numeric => player = Some(value),
+            "lid" if library.is_none() && numeric => library = Some(value),
             _ => return None,
         }
     }
-    (game && player).then_some(text)
+    game.then_some((player?, library))
+}
+
+#[cfg(any(windows, test))]
+fn game_uri(text: &str) -> Option<&str> {
+    game_parameters(text).map(|_| text)
 }
 
 #[cfg(any(windows, test))]
@@ -200,7 +205,7 @@ fn internet_shortcut(bytes: &[u8]) -> Option<String> {
 #[cfg(windows)]
 mod win {
     use super::{
-        BRAWL_STARS, WindowsClient, WindowsStore, format_windows_report, game_uri,
+        BRAWL_STARS, WindowsClient, WindowsStore, format_windows_report, game_parameters, game_uri,
         internet_shortcut,
     };
     use std::{
@@ -431,7 +436,11 @@ mod win {
             .ok_or_else(|| "Windows вернул пустой путь к каталогу ярлыков.".into())
     }
 
-    fn scan(dir: &Path, match_name: bool) -> io::Result<Option<String>> {
+    fn scan(
+        dir: &Path,
+        match_name: bool,
+        renamed: &mut Vec<PathBuf>,
+    ) -> io::Result<Option<String>> {
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -445,6 +454,13 @@ mod win {
                     .file_stem()
                     .is_some_and(|name| name.eq_ignore_ascii_case(BRAWL_STARS.title))
             {
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("url"))
+                    && entry.file_type()?.is_file()
+                {
+                    renamed.push(path);
+                }
                 continue;
             }
             if entry.file_type()?.is_file()
@@ -456,9 +472,24 @@ mod win {
         Ok(None)
     }
 
+    fn renamed_game(paths: Vec<PathBuf>) -> Result<Option<String>, String> {
+        let mut urls = paths.into_iter().filter_map(|path| shortcut(&path));
+        let Some(first) = urls.next() else {
+            return Ok(None);
+        };
+        let target = game_parameters(&first);
+        if urls.any(|url| game_parameters(&url) != target) {
+            return Err(
+                "Найдены разные ярлыки Brawl Stars. Назовите нужный ярлык «Brawl Stars».".into(),
+            );
+        }
+        Ok(Some(first))
+    }
+
     fn find_game() -> Result<Option<String>, String> {
         let _apartment = Apartment::enter()?;
         let mut first_error = None;
+        let mut renamed = Vec::new();
         for (id, programs) in [
             (FOLDERID_Programs, true),
             (FOLDERID_CommonPrograms, true),
@@ -467,12 +498,12 @@ mod win {
         ] {
             let found = known_folder(&id).and_then(|dir| {
                 if programs
-                    && let Some(uri) =
-                        scan(&dir.join("Google Play Games"), false).map_err(|e| e.to_string())?
+                    && let Some(uri) = scan(&dir.join("Google Play Games"), false, &mut renamed)
+                        .map_err(|e| e.to_string())?
                 {
                     return Ok(Some(uri));
                 }
-                scan(&dir, true).map_err(|e| e.to_string())
+                scan(&dir, true, &mut renamed).map_err(|e| e.to_string())
             });
             match found {
                 Ok(Some(uri)) => return Ok(Some(uri)),
@@ -485,7 +516,44 @@ mod win {
                 "Не удалось проверить каталоги ярлыков Windows: {error}"
             ));
         }
-        Ok(None)
+        renamed_game(renamed)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn renamed_internet_shortcuts_require_one_unambiguous_game_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let first = "googleplaygames://launch/?id=com.supercell.brawlstars&pid=1";
+        let other = "googleplaygames://launch/?id=com.supercell.brawlstars&pid=2";
+        let write_url = |name, uri: &str| {
+            fs::write(
+                dir.join(name),
+                format!("[InternetShortcut]\r\nURL={uri}\r\n"),
+            )
+            .unwrap();
+        };
+        let discover = || {
+            let mut renamed = Vec::new();
+            match scan(dir, true, &mut renamed).unwrap() {
+                Some(url) => Ok(Some(url)),
+                None => renamed_game(renamed),
+            }
+        };
+        write_url("another game.url", &first.replace("brawlstars", "other"));
+        write_url("oversized.url", &format!("{other}\n{}", " ".repeat(65536)));
+        write_url("Игра (1).URL", first);
+        assert_eq!(discover().unwrap().as_deref(), Some(first));
+        write_url(
+            "duplicate.url",
+            "googleplaygames://launch/?pid=1&id=com.supercell.brawlstars",
+        );
+        let duplicate = discover().unwrap().unwrap();
+        assert_eq!(game_parameters(&duplicate), game_parameters(first));
+        write_url("alternate.url", other);
+        assert!(discover().is_err());
+        write_url("Brawl Stars.url", other);
+        assert_eq!(discover().unwrap().as_deref(), Some(other));
     }
 
     #[cfg(test)]
@@ -509,6 +577,9 @@ mod win {
                 link.SetArguments(&HSTRING::from(args)).unwrap();
                 file.Save(&HSTRING::from(path.as_os_str()), true).unwrap();
                 assert_eq!(shortcut(&path), expected);
+                let mut renamed = Vec::new();
+                assert_eq!(scan(temp.path(), true, &mut renamed).unwrap(), None);
+                assert!(renamed.is_empty());
             }
         }
     }
