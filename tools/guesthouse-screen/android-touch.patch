@@ -1,3 +1,265 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 7625b24..a06b815 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -622,6 +622,18 @@ dependencies = [
+  "no_std_io2",
+ ]
+ 
++[[package]]
++name = "bitvec"
++version = "1.1.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ddcec3d12c579d40898fe0a9a358a803c23e9c52ca3c425707f81c9436211837"
++dependencies = [
++ "funty",
++ "radium",
++ "tap",
++ "wyz",
++]
++
+ [[package]]
+ name = "blade-graphics"
+ version = "0.7.1"
+@@ -1696,6 +1708,18 @@ dependencies = [
+  "num-traits",
+ ]
+ 
++[[package]]
++name = "evdev"
++version = "0.13.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "25b686663ba7f08d92880ff6ba22170f1df4e83629341cba34cf82cd65ebea99"
++dependencies = [
++ "bitvec",
++ "cfg-if",
++ "libc",
++ "nix 0.29.0",
++]
++
+ [[package]]
+ name = "event-listener"
+ version = "2.5.3"
+@@ -1966,6 +1990,12 @@ dependencies = [
+  "pkg-config",
+ ]
+ 
++[[package]]
++name = "funty"
++version = "2.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e6d5a32815ae3f33302d95fdcb2ce17862f8c65363dcfd29360480ba1001fc9c"
++
+ [[package]]
+ name = "futf"
+ version = "0.1.5"
+@@ -3035,6 +3065,7 @@ dependencies = [
+  "ash",
+  "calloop",
+  "calloop-wayland-source",
++ "evdev",
+  "fontdue",
+  "glow",
+  "guesthouse-app-core",
+@@ -3050,6 +3081,7 @@ dependencies = [
+  "rustix 1.1.6",
+  "serde_json",
+  "tiny-skia",
++ "udev",
+  "wayland-backend",
+  "wayland-client",
+  "wayland-protocols 0.32.13",
+@@ -3254,6 +3286,12 @@ version = "0.5.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
+ 
++[[package]]
++name = "hermit-abi"
++version = "0.3.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d231dfb89cfffdbc30e7fc41579ed6066ad03abda9e567ccafae602b97ec5024"
++
+ [[package]]
+ name = "hermit-abi"
+ version = "0.5.3"
+@@ -3645,6 +3683,17 @@ dependencies = [
+  "rustversion",
+ ]
+ 
++[[package]]
++name = "io-lifetimes"
++version = "1.0.11"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "eae7b9aee968036d54dce06cebaefd919e4472e753296daccd6d344e3e2df0c2"
++dependencies = [
++ "hermit-abi 0.3.9",
++ "libc",
++ "windows-sys 0.48.0",
++]
++
+ [[package]]
+ name = "io-surface"
+ version = "0.16.1"
+@@ -3890,6 +3939,16 @@ dependencies = [
+  "libc",
+ ]
+ 
++[[package]]
++name = "libudev-sys"
++version = "0.1.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3c8469b4a23b962c1396b9b451dda50ef5b283e8dd309d69033475fa9b334324"
++dependencies = [
++ "libc",
++ "pkg-config",
++]
++
+ [[package]]
+ name = "linux-raw-sys"
+ version = "0.4.15"
+@@ -4421,7 +4480,7 @@ version = "1.17.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "91df4bbde75afed763b708b7eee1e8e7651e02d97f6d5dd763e89367e957b23b"
+ dependencies = [
+- "hermit-abi",
++ "hermit-abi 0.5.3",
+  "libc",
+ ]
+ 
+@@ -4814,7 +4873,7 @@ checksum = "5d0e4f59085d47d8241c88ead0f274e8a0cb551f3625263c05eb8dd897c34218"
+ dependencies = [
+  "cfg-if",
+  "concurrent-queue",
+- "hermit-abi",
++ "hermit-abi 0.5.3",
+  "pin-project-lite",
+  "rustix 1.1.6",
+  "windows-sys 0.61.2",
+@@ -5068,6 +5127,12 @@ version = "6.0.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+ 
++[[package]]
++name = "radium"
++version = "0.7.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "dc33ff2d4973d518d823d61aa239014831e521c75da58e3df4840d3f47749d09"
++
+ [[package]]
+ name = "rand"
+ version = "0.8.8"
+@@ -6387,6 +6452,12 @@ dependencies = [
+  "objc",
+ ]
+ 
++[[package]]
++name = "tap"
++version = "1.0.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
++
+ [[package]]
+ name = "target-features"
+ version = "0.1.6"
+@@ -6809,6 +6880,18 @@ version = "1.20.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+ 
++[[package]]
++name = "udev"
++version = "0.9.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "af4e37e9ea4401fc841ff54b9ddfc9be1079b1e89434c1a6a865dd68980f7e9f"
++dependencies = [
++ "io-lifetimes",
++ "libc",
++ "libudev-sys",
++ "pkg-config",
++]
++
+ [[package]]
+ name = "uds_windows"
+ version = "1.2.1"
+@@ -7899,6 +7982,15 @@ version = "0.6.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+ 
++[[package]]
++name = "wyz"
++version = "0.5.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "05f360fc0b24296329c78fda852a1e9ae82de9cf7b27dae4b7f62f118f77b9ed"
++dependencies = [
++ "tap",
++]
++
+ [[package]]
+ name = "x11"
+ version = "2.21.0"
+diff --git a/THIRD-PARTY.md b/THIRD-PARTY.md
+index 04976d3..9fc9142 100644
+--- a/THIRD-PARTY.md
++++ b/THIRD-PARTY.md
+@@ -605,6 +605,59 @@ The Linux app, `guesthouse` (`linux/app`), the shared window it draws (`shared/u
+ - The Wayland protocol bindings, [wayland-client, wayland-backend and wayland-protocols](https://github.com/Smithay/wayland-rs) by Elinor Berger and the Smithay project, are under the MIT licence. They carry the protocols' own XML, under each protocol's licence (MIT for those of `wayland-protocols`). `shared/ui/src/blur.rs` asks for `ext-background-effect-v1` through them. None of the protocol files are copied here.
+ - The AppImage carries three fonts from [DejaVu](https://dejavu-fonts.github.io/), as Ubuntu 24.04's `fonts-dejavu-core` and `fonts-dejavu-mono` have them: `DejaVuSans.ttf`, `DejaVuSans-Bold.ttf` and `DejaVuSansMono.ttf`, in `installer-libs/fonts/`, for an install window on a PC with no font configuration. They are under the Bitstream Vera Fonts licence, with DejaVu's changes in the public domain, and Ubuntu's copyright files for both packages go beside them in `installer-libs/licences/`. Their source package is in the release's bundled source, with the AppImage's other libraries. None of them is in this repo.
+ 
++## TapShift Guesthouse viewer gamepad input
++
++The Linux viewer uses the kernel evdev interface and the host's libudev.
++Its source archive includes the following Rust crates in `vendor-crates/`
++with their original manifests, copyright notices and licence texts.
++
++| Crate | Version | Licence choices in the manifest |
++| --- | --- | --- |
++| `bitvec` | 1.1.1 | MIT |
++| `evdev` | 0.13.2 | Apache-2.0 OR MIT |
++| `funty` | 2.0.0 | MIT |
++| `hermit-abi` | 0.3.9 | MIT OR Apache-2.0 |
++| `io-lifetimes` | 1.0.11 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
++| `libudev-sys` | 0.1.4 | MIT |
++| `radium` | 0.7.0 | MIT |
++| `tap` | 1.0.1 | MIT |
++| `udev` | 0.9.3 | MIT |
++| `wyz` | 0.5.1 | MIT |
++
++The MIT licence applies to these crates in this distribution. Cargo also
++vendors `hermit-abi` 0.3.9 for Hermit targets. The `io-lifetimes` contributors
++retain their copyrights as stated in `vendor-crates/io-lifetimes/COPYRIGHT`.
++
++- `bitvec`, `wyz` — Copyright (c) 2018 myrrlyn (Alexander Payne)
++- `funty` — Copyright (c) 2020 myrrlyn (Alexander Payne)
++- `libudev-sys`, `udev` — Copyright (c) 2015 David Cuddeback
++- `radium` — Copyright (c) 2019 kneecaw (Nika Layzell)
++- `tap` — Copyright (c) 2017 Elliot Linder <darfink@gmail.com>
++
++    Permission is hereby granted, free of charge, to any
++    person obtaining a copy of this software and associated
++    documentation files (the "Software"), to deal in the
++    Software without restriction, including without
++    limitation the rights to use, copy, modify, merge,
++    publish, distribute, sublicense, and/or sell copies of
++    the Software, and to permit persons to whom the Software
++    is furnished to do so, subject to the following
++    conditions:
++
++    The above copyright notice and this permission notice
++    shall be included in all copies or substantial portions
++    of the Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
++    ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
++    TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
++    PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
++    SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
++    CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
++    OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
++    IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++    DEALINGS IN THE SOFTWARE.
++
+ ## Trademarks
+ 
+ NVIDIA, GeForce and CUDA are trademarks of NVIDIA Corporation. AMD and Radeon are trademarks of Advanced Micro Devices, Inc. Intel and Arc are trademarks of Intel Corporation. Microsoft, Windows and Direct3D are trademarks of the Microsoft group of companies. Apple and macOS are trademarks of Apple Inc. Google, Android and Google Play are trademarks of Google LLC. LineageOS is a trademark of LineageOS. Ubuntu is a trademark of Canonical Ltd. Linux is the registered trademark of Linus Torvalds. Vulkan and OpenGL ES are trademarks of the Khronos Group Inc. Other names are trademarks of their owners. They're used here only to say what Guesthouse works with, and Guesthouse isn't made, endorsed or supported by NVIDIA, AMD, Intel, Microsoft, Apple, Google, the LineageOS project or Canonical.
 diff --git a/linux/app-core/src/input.rs b/linux/app-core/src/input.rs
 index 76a87f3..d606f93 100644
 --- a/linux/app-core/src/input.rs
@@ -417,7 +679,7 @@ index 76a87f3..d606f93 100644
          assert_eq!(next(&commands)["arguments"]["events"][0]["data"]["key"]["data"], 30);
      }
 diff --git a/linux/screen/Cargo.toml b/linux/screen/Cargo.toml
-index f61b004..375fa42 100644
+index f61b004..ef9132c 100644
 --- a/linux/screen/Cargo.toml
 +++ b/linux/screen/Cargo.toml
 @@ -30,7 +30,7 @@ wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
@@ -429,6 +691,15 @@ index f61b004..375fa42 100644
  # Dynamic Vulkan loader (libvulkan.so.1) for X11, Wayland fallback, and hybrid GPU offload.
  ash = "0.38"
  # Optional system EGL/GBM rendering for the QEMU D-Bus display.
+@@ -50,6 +50,8 @@ png = "0.18"
+ rustix = { version = "1", features = ["event", "fs", "mm", "net", "process", "shm"] }
+ serde_json = "1"
+ libc = "0.2"
++udev = "0.9.3"
++evdev = "0.13.2"
+ 
+ [lints]
+ workspace = true
 diff --git a/linux/screen/src/frames/screen_frame.rs b/linux/screen/src/frames/screen_frame.rs
 index 9726cbc..f615ae5 100644
 --- a/linux/screen/src/frames/screen_frame.rs
@@ -466,19 +737,280 @@ index 9726cbc..f615ae5 100644
  /// The room `width` by `height` logical pixels give the picture, in the screen's own pixels at `scale`.
  pub fn room_pixels(width: i32, height: i32, scale: f64) -> (u32, u32) {
      let side = |length: i32| (f64::from(length.max(0)) * scale).round() as u32;
+diff --git a/linux/screen/src/session/gamepad.rs b/linux/screen/src/session/gamepad.rs
+new file mode 100644
+index 0000000..be623b4
+--- /dev/null
++++ b/linux/screen/src/session/gamepad.rs
+@@ -0,0 +1,253 @@
++use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken, generic::Generic};
++use evdev::{
++    AbsoluteAxisCode as Abs, EventSummary, KeyCode, SynchronizationCode as Syn, raw_stream::RawDevice,
++};
++use std::ffi::OsStr;
++use std::fs::OpenOptions;
++use std::io;
++use std::os::fd::AsFd;
++use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
++use std::path::Path;
++use std::time::{Duration, Instant};
++
++#[derive(Clone, Copy)]
++struct Response {
++    dead: f64,
++    sensitivity: f64,
++}
++
++impl Response {
++    fn parse(value: &str) -> Option<Self> {
++        let (dead, sensitivity) = value.split_once(' ')?;
++        let percent =
++            |s: &str| s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse::<u16>().ok()).flatten();
++        let (dead, sensitivity) = (percent(dead)?, percent(sensitivity)?);
++        (dead <= 45 && (50..=200).contains(&sensitivity))
++            .then_some(Self { dead: f64::from(dead) / 100.0, sensitivity: f64::from(sensitivity) / 100.0 })
++    }
++
++    fn vector(self, x: f64, y: f64) -> (f64, f64) {
++        let length = x.hypot(y);
++        if length <= self.dead {
++            return (0.0, 0.0);
++        }
++        let magnitude = ((length.min(1.0) - self.dead) / (1.0 - self.dead) * self.sensitivity).min(1.0);
++        (x / length * magnitude, y / length * magnitude)
++    }
++}
++
++#[derive(Clone, Copy)]
++struct Axis {
++    min: i32,
++    max: i32,
++    value: i32,
++}
++
++impl Axis {
++    fn normalized(self) -> f64 {
++        // Integer axes with an even number of codes have two middle codes (e.g. 127/128).
++        let lo = (i64::from(self.min) + i64::from(self.max)).div_euclid(2);
++        let hi = (i64::from(self.min) + i64::from(self.max) + 1).div_euclid(2);
++        let value = i64::from(self.value.clamp(self.min, self.max));
++        if value < lo {
++            (value - lo) as f64 / (lo - i64::from(self.min)) as f64
++        } else if value > hi {
++            (value - hi) as f64 / (i64::from(self.max) - hi) as f64
++        } else {
++            0.0
++        }
++    }
++}
++
++struct Controller {
++    device: RawDevice,
++    x: Axis,
++    y: Axis,
++    armed: bool,
++}
++
++impl Controller {
++    fn discover(response: Response) -> Option<Self> {
++        let mut devices = udev::Enumerator::new().ok()?;
++        devices.match_subsystem("input").ok()?;
++        devices.match_sysname("event*").ok()?;
++        devices.match_property("ID_INPUT_JOYSTICK", "1").ok()?;
++        devices.scan_devices().ok()?.find_map(|device| Self::open(device, response))
++    }
++
++    fn open(node: udev::Device, response: Response) -> Option<Self> {
++        let yes = Some(OsStr::new("1"));
++        if node.property_value("ID_INPUT_JOYSTICK") != yes
++            || [
++                "ID_INPUT_KEYBOARD",
++                "ID_INPUT_MOUSE",
++                "ID_INPUT_POINTINGSTICK",
++                "ID_INPUT_TOUCHPAD",
++                "ID_INPUT_TOUCHSCREEN",
++                "ID_INPUT_TABLET",
++                "ID_INPUT_ACCELEROMETER",
++            ]
++            .iter()
++            .any(|key| node.property_value(key) == yes)
++        {
++            return None;
++        }
++        let path = node.devnode()?;
++        let suffix = path.file_name()?.to_str()?.strip_prefix("event")?;
++        if path.parent()? != Path::new("/dev/input")
++            || suffix.is_empty()
++            || !suffix.bytes().all(|b| b.is_ascii_digit())
++        {
++            return None;
++        }
++        let file = OpenOptions::new()
++            .read(true)
++            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
++            .open(path)
++            .ok()?;
++        let meta = file.metadata().ok()?;
++        if !meta.file_type().is_char_device() || node.devnum()? != meta.rdev() {
++            return None;
++        }
++        let device = RawDevice::from_fd(file.into()).ok()?;
++        if !device.supported_keys()?.contains(KeyCode::BTN_SOUTH) {
++            return None;
++        }
++        let axes = device.supported_absolute_axes()?;
++        if !axes.contains(Abs::ABS_X) || !axes.contains(Abs::ABS_Y) {
++            return None;
++        }
++        let current = device.get_abs_state().ok()?;
++        let axis = |code: Abs| {
++            let a = current[usize::from(code.0)];
++            (i64::from(a.maximum) - i64::from(a.minimum) >= 2).then_some(Axis {
++                min: a.minimum,
++                max: a.maximum,
++                value: a.value,
++            })
++        };
++        let (x, y) = (axis(Abs::ABS_X)?, axis(Abs::ABS_Y)?);
++        let armed = response.vector(x.normalized(), y.normalized()) == (0.0, 0.0);
++        Some(Self { device, x, y, armed })
++    }
++
++    /// Complete evdev reports only. A lost synchronization closes the descriptor; its
++    /// replacement takes a fresh EVIOCGABS snapshot and requires neutral again.
++    fn read(&mut self, response: Response, mut sample: impl FnMut((f64, f64)) -> bool) -> io::Result<bool> {
++        let events = match self.device.fetch_events() {
++            Ok(events) => events,
++            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
++                return Ok(true);
++            }
++            Err(e) => return Err(e),
++        };
++        let mut read_any = false;
++        for event in events {
++            read_any = true;
++            match event.destructure() {
++                EventSummary::AbsoluteAxis(_, Abs::ABS_X, value) => self.x.value = value,
++                EventSummary::AbsoluteAxis(_, Abs::ABS_Y, value) => self.y.value = value,
++                EventSummary::Synchronization(_, Syn::SYN_DROPPED, _) => {
++                    return Err(io::Error::other("evdev lost sync"));
++                }
++                EventSummary::Synchronization(_, Syn::SYN_REPORT, _) => {
++                    let vector = response.vector(self.x.normalized(), self.y.normalized());
++                    self.armed |= vector == (0.0, 0.0);
++                    if self.armed && !sample(vector) {
++                        return Ok(false);
++                    }
++                }
++                _ => {}
++            }
++        }
++        if read_any { Ok(true) } else { Err(io::ErrorKind::UnexpectedEof.into()) }
++    }
++}
++
++pub(super) struct Gamepad {
++    response: Response,
++    device: Option<Controller>,
++    last_search: Option<Instant>,
++    generation: u64,
++}
++
++impl Gamepad {
++    pub fn parse(value: &str) -> Option<Self> {
++        Some(Self { response: Response::parse(value)?, device: None, last_search: None, generation: 0 })
++    }
++
++    pub fn suspend(&mut self) {
++        self.device = None;
++        self.last_search = None;
++    }
++
++    pub fn poll(&mut self, mut sample: impl FnMut((f64, f64)) -> bool) -> bool {
++        if self.device.is_none() {
++            let now = Instant::now();
++            if self.last_search.is_some_and(|last| now.duration_since(last) < Duration::from_secs(1)) {
++                return true;
++            }
++            self.last_search = Some(now);
++            self.device = Controller::discover(self.response);
++            if self.device.is_some() {
++                self.generation = self.generation.wrapping_add(1);
++            }
++        }
++        let Some(device) = self.device.as_mut() else { return true };
++        match device.read(self.response, &mut sample) {
++            Ok(accepted) => accepted,
++            Err(_) => {
++                self.device = None;
++                self.last_search = Some(Instant::now());
++                sample((0.0, 0.0))
++            }
++        }
++    }
++}
++
++/// Register readiness in the same compositor loop. A connected, motionless pad adds no timer.
++#[derive(Default)]
++pub(crate) struct GamepadWatch(Option<(u64, RegistrationToken)>);
++
++impl GamepadWatch {
++    pub(crate) fn update<D>(&mut self, session: &super::ScreenSession, handle: &LoopHandle<'_, D>) {
++        let pad = session.gamepad.as_ref();
++        let current = pad.and_then(|pad| Some((pad.generation, &pad.device.as_ref()?.device)));
++        if self.0.as_ref().map(|(id, _)| *id) == current.map(|(id, _)| id) {
++            return;
++        }
++        if let Some((_, token)) = self.0.take() {
++            handle.remove(token);
++        }
++        if let Some((id, device)) = current
++            && let Ok(fd) = device.as_fd().try_clone_to_owned()
++            && let Ok(token) = handle
++                .insert_source(Generic::new(fd, Interest::READ, Mode::Level), |_, _, _| {
++                    Ok(PostAction::Continue)
++                })
++        {
++            self.0 = Some((id, token));
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn endpoints_center_and_dead_zone_match_the_calibration() {
++        for (min, max, center) in [(-32768, 32767, 0), (0, 255, 128), (-100, 100, 0)] {
++            let value = |value| Axis { min, max, value }.normalized();
++            assert_eq!((value(min), value(center), value(max)), (-1.0, 0.0, 1.0));
++        }
++        let r = Response::parse("15 100").unwrap();
++        assert_eq!(r.vector(0.1, 0.1), (0.0, 0.0));
++        assert!((r.vector(0.575, 0.0).0 - 0.5).abs() < 1e-12);
++        let (x, y) = r.vector(-1.0, 1.0);
++        assert!(x < 0.0 && y > 0.0 && (x.hypot(y) - 1.0).abs() < 1e-12);
++        assert_eq!(Response::parse("0 200").unwrap().vector(0.6, 0.0), (1.0, 0.0));
++        for invalid in ["46 100", "15 0", "15 201", "15 100 0", "15  100", "+1 100"] {
++            assert!(Response::parse(invalid).is_none());
++        }
++    }
++}
 diff --git a/linux/screen/src/session/mod.rs b/linux/screen/src/session/mod.rs
-index d354d54..25a5fa5 100644
+index d354d54..686fd84 100644
 --- a/linux/screen/src/session/mod.rs
 +++ b/linux/screen/src/session/mod.rs
-@@ -4,6 +4,7 @@
+@@ -4,6 +4,9 @@
  pub mod capture_state;
  pub mod clipboard_worker;
  pub mod files_worker;
++mod gamepad;
++pub(crate) use gamepad::GamepadWatch;
 +mod touch_stick;
  pub mod window_size;
  
  use crate::bar_state::BarState;
-@@ -24,7 +25,7 @@ use guesthouse_app_core::context::Context;
+@@ -24,7 +27,7 @@ use guesthouse_app_core::context::Context;
  use guesthouse_app_core::forwarded_input::ForwardedInput;
  use guesthouse_app_core::gpu_sample::{SAMPLE_INTERVAL, Sampler};
  use guesthouse_app_core::host_sensors::{HostSensors, sensors_file};
@@ -487,7 +1019,7 @@ index d354d54..25a5fa5 100644
  use guesthouse_app_core::library::save_thumbnail;
  use guesthouse_app_core::log::write_log;
  use guesthouse_app_core::machine::{Kind, Machine};
-@@ -47,6 +48,7 @@ use std::path::{Path, PathBuf};
+@@ -47,6 +50,7 @@ use std::path::{Path, PathBuf};
  use std::sync::Arc;
  use std::thread;
  use std::time::{Duration, Instant};
@@ -495,18 +1027,19 @@ index d354d54..25a5fa5 100644
  use window_size::WindowSize;
  
  const WHEEL_STEPS_MOST: f64 = 30.0;
-@@ -133,6 +135,10 @@ pub struct ScreenSession {
+@@ -133,6 +137,11 @@ pub struct ScreenSession {
      qemu_gpu_disabled: bool,
      pub guest_input: Option<Guest>,
      pub guest_tablet_primed: bool,
 +    android_touch: bool,
 +    stick: Option<TouchStick>,
++    gamepad: Option<gamepad::Gamepad>,
 +    touch_reset_pending: bool,
 +    input_release_pending: bool,
      pub forwarded_input: Option<ForwardedInput>,
      pub keys_down: BTreeSet<u32>,
      pub buttons_down: BTreeSet<&'static str>,
-@@ -195,11 +201,17 @@ impl ScreenSession {
+@@ -195,11 +204,17 @@ impl ScreenSession {
          }
          let route = FrameRoute::of(&machine);
          let direct_frames = machine.direct_frames();
@@ -525,7 +1058,7 @@ index d354d54..25a5fa5 100644
          let overlay_sampler = machine.overlay.then(|| {
              let path = sensors_file(&context, &machine);
              Sampler::start(Box::new(move || HostSensors::open_at(&path)), SAMPLE_INTERVAL)
-@@ -243,6 +255,13 @@ impl ScreenSession {
+@@ -243,6 +258,17 @@ impl ScreenSession {
              qemu_gpu_disabled: false,
              guest_input: None,
              guest_tablet_primed: false,
@@ -534,16 +1067,24 @@ index d354d54..25a5fa5 100644
 +                .ok()
 +                .filter(|_| android_touch)
 +                .and_then(|value| TouchStick::parse(&value)),
++            gamepad: std::env::var("TAPSHIFT_ANDROID_GAMEPAD")
++                .ok()
++                .filter(|_| android_touch)
++                .and_then(|v| gamepad::Gamepad::parse(&v)),
 +            touch_reset_pending: android_touch,
 +            input_release_pending: android_touch,
              forwarded_input: None,
              keys_down: BTreeSet::new(),
              buttons_down: BTreeSet::new(),
-@@ -308,11 +327,30 @@ impl ScreenSession {
--        shortcuts_go_to_guest(self.focused, self.shortcuts_on_focus(), self.capture.held())
-+        !self.machine.android() && shortcuts_go_to_guest(self.focused, self.shortcuts_on_focus(), self.capture.held())
+@@ -305,14 +331,34 @@ impl ScreenSession {
      }
  
+     pub fn should_inhibit_shortcuts(&self) -> bool {
+-        shortcuts_go_to_guest(self.focused, self.shortcuts_on_focus(), self.capture.held())
++        !self.machine.android()
++            && shortcuts_go_to_guest(self.focused, self.shortcuts_on_focus(), self.capture.held())
++    }
++
 +    pub fn native_touch(&self) -> bool {
 +        self.android_touch && self.guest_input.as_ref().is_some_and(Guest::supports_touch)
 +    }
@@ -551,8 +1092,8 @@ index d354d54..25a5fa5 100644
 +    pub fn dragging_pointer(&self) -> bool {
 +        self.guest_input.as_ref().is_some_and(|guest| guest.touching(TouchSlot::Pointer))
 +            || !self.buttons_down.is_empty()
-+    }
-+
+     }
+ 
      /// Connects or checks guest QMP input, forwarded input, and QEMU D-Bus display.
      pub fn follow_guest(&mut self, qemu_wake: Option<calloop::ping::Ping>, qemu_gpu: Option<&Path>) {
 +        if self.android_touch && self.guest_input.as_ref().is_some_and(|g| g.take_resets() != 0) {
@@ -571,7 +1112,7 @@ index d354d54..25a5fa5 100644
          }
          if self.guest_input.is_none()
              && let Ok(guest) = Guest::connect(&self.run_folder.join(INPUT_SOCKET))
-@@ -320,14 +358,24 @@ impl ScreenSession {
+@@ -320,14 +366,24 @@ impl ScreenSession {
              self.guest_input = Some(guest);
              self.guest_tablet_primed = false;
          }
@@ -597,7 +1138,7 @@ index d354d54..25a5fa5 100644
          }
          if self.route == FrameRoute::Forwarded {
              if self.forwarded_input.as_ref().is_some_and(|f| !f.alive()) {
-@@ -455,9 +503,45 @@ impl ScreenSession {
+@@ -455,9 +511,72 @@ impl ScreenSession {
          has_screen(status.state)
      }
  
@@ -607,6 +1148,28 @@ index d354d54..25a5fa5 100644
 +
 +    pub fn disable_touch_stick(&mut self) {
 +        self.stick = None;
++    }
++
++    pub fn poll_gamepad(&mut self) {
++        let Some(pad) = self.gamepad.as_mut() else { return };
++        let Some(stick) = self.stick.as_mut() else {
++            pad.suspend();
++            return;
++        };
++        let frame = self.frame_size.filter(|&(w, h)| w > 0 && h > 0);
++        let guest = self.guest_input.as_mut().filter(|g| g.knows_mice() && g.supports_touch());
++        if let (Some(frame), Some(guest)) = (frame, guest)
++            && self.focused
++            && !self.input_release_pending
++            && !stick.keyboard_held()
++        {
++            if !pad.poll(|vector| stick.pad(vector, frame, guest)) {
++                pad.suspend();
++                self.input_release_pending = true;
++            }
++        } else {
++            pad.suspend();
++        }
 +    }
 +
 +    pub fn stick_focus_enter(&mut self, held: impl Fn(u32) -> bool) {
@@ -631,6 +1194,11 @@ index d354d54..25a5fa5 100644
 +                stick.disarm();
 +                self.input_release_pending = true;
 +            }
++            if stick.keyboard_held()
++                && let Some(pad) = self.gamepad.as_mut()
++            {
++                pad.suspend();
++            }
 +        } else {
 +            stick.block_key(dir, down);
 +        }
@@ -644,7 +1212,7 @@ index d354d54..25a5fa5 100644
              return;
          }
          let t0 = Instant::now();
-@@ -466,7 +550,9 @@ impl ScreenSession {
+@@ -466,7 +585,9 @@ impl ScreenSession {
              self.bench.record_input_to_send(t0.elapsed());
              return;
          }
@@ -655,7 +1223,7 @@ index d354d54..25a5fa5 100644
              && (down || self.keys_down.contains(&evdev_code))
          {
              guest.key(evdev_code, down);
-@@ -533,19 +619,35 @@ impl ScreenSession {
+@@ -533,19 +654,35 @@ impl ScreenSession {
          let Some(guest) = self.guest_input.as_mut() else {
              return;
          };
@@ -694,7 +1262,7 @@ index d354d54..25a5fa5 100644
              guest.flush();
              self.bench.record_input_to_send(t0.elapsed());
          }
-@@ -554,7 +656,7 @@ impl ScreenSession {
+@@ -554,7 +691,7 @@ impl ScreenSession {
      /// Losslessly coalesced relative pointer motion when captured (max 250 Hz to QEMU USB mouse,
      /// flushed immediately before buttons/scroll so clicks land cleanly without QMP queue flooding).
      pub fn send_rel_motion(&mut self, dx: i64, dy: i64) {
@@ -703,7 +1271,7 @@ index d354d54..25a5fa5 100644
              return;
          }
          self.pending_rel.0 = self.pending_rel.0.saturating_add(dx);
-@@ -576,6 +678,7 @@ impl ScreenSession {
+@@ -576,6 +713,7 @@ impl ScreenSession {
          let (dx, dy) = std::mem::take(&mut self.pending_rel);
          if (dx != 0 || dy != 0)
              && self.capture.held()
@@ -711,7 +1279,7 @@ index d354d54..25a5fa5 100644
              && let Some(guest) = self.guest_input.as_mut()
          {
              let t0 = Instant::now();
-@@ -597,19 +700,44 @@ impl ScreenSession {
+@@ -597,19 +735,44 @@ impl ScreenSession {
              self.bench.record_input_to_send(t0.elapsed());
              return;
          }
@@ -762,7 +1330,7 @@ index d354d54..25a5fa5 100644
          if self.capture.held() {
              self.flush_pending_rel_now();
          } else {
-@@ -623,7 +751,9 @@ impl ScreenSession {
+@@ -623,7 +786,9 @@ impl ScreenSession {
              fwd.scroll(steps);
              return;
          }
@@ -773,12 +1341,15 @@ index d354d54..25a5fa5 100644
              let name = if steps > 0 { "wheel-down" } else { "wheel-up" };
              for _ in 0..steps.unsigned_abs() {
                  guest.button(name, true);
-@@ -634,25 +764,56 @@ impl ScreenSession {
+@@ -634,25 +799,59 @@ impl ScreenSession {
      }
  
      pub fn release_all_input(&mut self) {
 -        if let Some(guest) = self.guest_input.as_mut() {
 -            for &code in &self.keys_down {
++        if let Some(pad) = self.gamepad.as_mut() {
++            pad.suspend();
++        }
 +        if let Some(stick) = &mut self.stick {
 +            stick.disarm();
 +        }
@@ -839,7 +1410,7 @@ index d354d54..25a5fa5 100644
                  if let Some(guest) = self.guest_input.as_mut() {
                      guest.point_with(MOUSE);
                  }
-@@ -660,8 +821,8 @@ impl ScreenSession {
+@@ -660,8 +859,8 @@ impl ScreenSession {
                  self.bar.hint = format!("Mouse captured · {CAPTURE_KEYS} releases");
              }
              Step::Leave { had_mouse } => {
@@ -852,10 +1423,10 @@ index d354d54..25a5fa5 100644
                  }
 diff --git a/linux/screen/src/session/touch_stick.rs b/linux/screen/src/session/touch_stick.rs
 new file mode 100644
-index 0000000..fb10e75
+index 0000000..d84d63e
 --- /dev/null
 +++ b/linux/screen/src/session/touch_stick.rs
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,166 @@
 +use guesthouse_app_core::input::{Guest, TABLET_RANGE, TouchPhase, TouchSlot};
 +
 +/// Local physical keys in up/left/down/right order. Normalized positions use guest pixels.
@@ -865,6 +1436,7 @@ index 0000000..fb10e75
 +    radius: u16,
 +    held: [bool; 4],
 +    blocked: [bool; 4],
++    pad_target: Option<(i64, i64)>,
 +}
 +
 +impl TouchStick {
@@ -892,7 +1464,7 @@ index 0000000..fb10e75
 +        {
 +            return None;
 +        }
-+        Some(Self { keys, center, radius, held: [false; 4], blocked: [false; 4] })
++        Some(Self { keys, center, radius, held: [false; 4], blocked: [false; 4], pad_target: None })
 +    }
 +
 +    pub fn direction(&self, evdev: u32) -> Option<usize> {
@@ -905,6 +1477,7 @@ index 0000000..fb10e75
 +    }
 +
 +    pub fn disarm(&mut self) {
++        self.pad_target = None;
 +        for (blocked, held) in self.blocked.iter_mut().zip(&mut self.held) {
 +            *blocked |= *held;
 +            *held = false;
@@ -918,9 +1491,8 @@ index 0000000..fb10e75
 +        }
 +    }
 +
-+    fn position(&self, dx: i8, dy: i8, (w, h): (i32, i32)) -> (i64, i64) {
++    fn position(&self, dx: f64, dy: f64, (w, h): (i32, i32)) -> (i64, i64) {
 +        let (w, h) = (f64::from(w), f64::from(h));
-+        let (dx, dy) = (f64::from(dx), f64::from(dy));
 +        let distance = f64::from(self.radius) * w.min(h) / dx.hypot(dy).max(1.0);
 +        let axis = |center, delta: f64, size: f64| {
 +            ((f64::from(center) + delta * distance / size) * TABLET_RANGE as f64 / 100.0).round() as i64
@@ -937,18 +1509,52 @@ index 0000000..fb10e75
 +            return true;
 +        }
 +        self.held[dir] = down;
-+        if !self.held.contains(&true) {
++        self.pad_target = None;
++        if !self.keyboard_held() {
 +            return guest.touch(TouchSlot::Stick, TouchPhase::End, 0, 0);
 +        }
++        let [up, left, down, right] = self.held.map(i8::from);
++        let target = self.position(f64::from(right - left), f64::from(down - up), frame);
++        self.move_finger(target, frame, guest)
++    }
++
++    pub fn keyboard_held(&self) -> bool {
++        self.held.contains(&true)
++    }
++
++    pub fn pad(&mut self, vector: (f64, f64), frame: (i32, i32), guest: &mut Guest) -> bool {
++        if self.keyboard_held() {
++            return true;
++        }
++        if vector == (0.0, 0.0) {
++            if self.pad_target.is_none() {
++                return true;
++            }
++            if !guest.touch(TouchSlot::Stick, TouchPhase::End, 0, 0) {
++                return false;
++            }
++            self.pad_target = None;
++            return true;
++        }
++        let target = self.position(vector.0, vector.1, frame);
++        if self.pad_target == Some(target) {
++            return true;
++        }
++        if !self.move_finger(target, frame, guest) {
++            return false;
++        }
++        self.pad_target = Some(target);
++        true
++    }
++
++    fn move_finger(&self, target: (i64, i64), frame: (i32, i32), guest: &mut Guest) -> bool {
 +        if !guest.touching(TouchSlot::Stick) {
-+            let (x, y) = self.position(0, 0, frame);
++            let (x, y) = self.position(0.0, 0.0, frame);
 +            if !guest.touch(TouchSlot::Stick, TouchPhase::Begin, x, y) {
 +                return false;
 +            }
 +        }
-+        let [up, left, down, right] = self.held.map(i8::from);
-+        let (x, y) = self.position(right - left, down - up, frame);
-+        guest.touch(TouchSlot::Stick, TouchPhase::Move, x, y)
++        guest.touch(TouchSlot::Stick, TouchPhase::Move, target.0, target.1)
 +    }
 +}
 +
@@ -977,9 +1583,9 @@ index 0000000..fb10e75
 +    fn diagonals_and_axes_reach_the_same_pixel_radius_in_either_orientation() {
 +        let stick = TouchStick::parse("17 30 31 32 20 75 12").unwrap();
 +        for (w, h) in [(1600, 900), (900, 1600), (600, 600)] {
-+            let center = stick.position(0, 0, (w, h));
++            let center = stick.position(0.0, 0.0, (w, h));
 +            for (dx, dy) in [(-1, 0), (0, 1), (1, -1)] {
-+                let p = stick.position(dx, dy, (w, h));
++                let p = stick.position(f64::from(dx), f64::from(dy), (w, h));
 +                let x = (p.0 - center.0) as f64 * f64::from(w) / TABLET_RANGE as f64;
 +                let y = (p.1 - center.1) as f64 * f64::from(h) / TABLET_RANGE as f64;
 +                assert!((x.hypot(y) - 0.12 * f64::from(w.min(h))).abs() < 0.1);
@@ -1201,6 +1807,28 @@ index 5108f3b..0002049 100644
          self.locked_pointer = Some(locked);
          self.hide_pointer_cursor();
          true
+diff --git a/linux/screen/src/wayland/mod.rs b/linux/screen/src/wayland/mod.rs
+index a83eb21..83ebcaa 100644
+--- a/linux/screen/src/wayland/mod.rs
++++ b/linux/screen/src/wayland/mod.rs
+@@ -394,7 +394,9 @@ impl WaylandScreen {
+         state.sync_overlays();
+ 
+         let mut closed = None;
++        let mut gamepad_watch = crate::session::GamepadWatch::default();
+         while state.session.running {
++            gamepad_watch.update(&state.session, &state.loop_handle);
+             let timeout = if state.session.has_pending_abs() || state.session.has_pending_rel() {
+                 Some(crate::session::ABS_MIN_INTERVAL)
+             } else if !state.session.bar.has_picture {
+@@ -405,6 +407,7 @@ impl WaylandScreen {
+                 Some(Duration::from_secs(1))
+             };
+             event_loop.dispatch(timeout, &mut state).map_err(|e| format!("calloop dispatch: {e}"))?;
++            state.session.poll_gamepad();
+             state.session.flush_pending_abs_if_due();
+             state.session.flush_pending_rel_if_due();
+             if !state.session.bar.has_picture {
 diff --git a/linux/screen/src/x11/input.rs b/linux/screen/src/x11/input.rs
 index 2915e81..56ab99f 100644
 --- a/linux/screen/src/x11/input.rs
@@ -1237,7 +1865,7 @@ index 2915e81..56ab99f 100644
      pub fn match_shortcut(&self, x11_keycode: u8, state: KeyButMask) -> Option<HostShortcut> {
          let ctrl = state.contains(KeyButMask::CONTROL);
 diff --git a/linux/screen/src/x11/mod.rs b/linux/screen/src/x11/mod.rs
-index 29bacd6..62e8a76 100644
+index 29bacd6..a59cce8 100644
 --- a/linux/screen/src/x11/mod.rs
 +++ b/linux/screen/src/x11/mod.rs
 @@ -7,7 +7,7 @@ pub mod monitors;
@@ -1260,7 +1888,25 @@ index 29bacd6..62e8a76 100644
          let monitors = monitors::list_monitors(&conn, root);
          session.bar.rebuild_menu(&monitors);
  
-@@ -364,6 +368,13 @@ impl X11Screen {
+@@ -296,7 +300,9 @@ impl X11Screen {
+         state.ensure_sources();
+         state.render_now();
+ 
++        let mut gamepad_watch = crate::session::GamepadWatch::default();
+         while state.session.running {
++            gamepad_watch.update(&state.session, &state.loop_handle);
+             let timeout = if state.session.has_pending_abs() || state.session.has_pending_rel() {
+                 Some(crate::session::ABS_MIN_INTERVAL)
+             } else if !state.session.bar.has_picture {
+@@ -306,6 +312,7 @@ impl X11Screen {
+             };
+             event_loop.dispatch(timeout, &mut state).map_err(|e| e.to_string())?;
+             state.drain_x11_events();
++            state.session.poll_gamepad();
+             state.session.flush_pending_abs_if_due();
+             state.session.flush_pending_rel_if_due();
+             if !state.session.bar.has_picture {
+@@ -364,6 +371,13 @@ impl X11Screen {
              }
              XEvent::Expose(_) => self.overlay_dirty = true,
              XEvent::FocusIn(_) => {
@@ -1274,7 +1920,7 @@ index 29bacd6..62e8a76 100644
                  self.session.focused = true;
                  self.input.set_keyboard_grab(
                      &self.conn,
-@@ -433,6 +444,15 @@ impl X11Screen {
+@@ -433,6 +447,15 @@ impl X11Screen {
                      self.bar_button_down = true;
                      return;
                  }
@@ -1290,7 +1936,7 @@ index 29bacd6..62e8a76 100644
                  if let Some(name) = x11_button_name(b.detail) {
                      self.session.send_button(name, true);
                  }
-@@ -644,7 +664,7 @@ impl X11Screen {
+@@ -644,7 +667,7 @@ impl X11Screen {
      fn apply_capture(&mut self, step: Step) {
          match step {
              Step::Ask => {
@@ -1299,7 +1945,7 @@ index 29bacd6..62e8a76 100644
                      let alive = self.session.guest_input.as_ref().is_some_and(|g| g.alive());
                      let (next, s2) = self.session.capture.followed(true, false, alive);
                      self.session.capture = next;
-@@ -804,7 +824,12 @@ impl X11Screen {
+@@ -804,7 +827,12 @@ impl X11Screen {
          } else {
              None
          };

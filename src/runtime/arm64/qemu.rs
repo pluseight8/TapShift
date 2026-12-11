@@ -463,9 +463,14 @@ mod tests {
                 "-machine",
                 "q35,accel=kvm",
                 "-accel",
-                "kvm,honor-guest-pat=on"
+                "kvm,honor-guest-pat=on",
+                "-device",
+                "virtio-sound-pci,audiodev=sound,streams=2",
             ]),
-            "-machine\nq35,accel=kvm\n-accel\nkvm,honor-guest-pat=on\n"
+            concat!(
+                "-machine\nq35,accel=kvm\n-accel\nkvm,honor-guest-pat=on\n",
+                "-device\nvirtio-sound-pci,audiodev=sound,streams=2\n",
+            )
         );
         assert_eq!(
             command(&[
@@ -481,6 +486,10 @@ mod tests {
                 "virtio",
                 "-device",
                 "virtconsole,chardev=android-shell",
+                "-audiodev",
+                "pipewire,id=sound",
+                "-device",
+                "virtio-sound-pci,audiodev=sound,streams=2",
                 "-device",
                 "usb-tablet,bus=xhci.0",
             ]),
@@ -492,6 +501,8 @@ mod tests {
                 "-device\nvirtio-blk-pci,drive=vdb\n",
                 "-vga\nnone\n",
                 "-device\nvirtconsole,chardev=android-shell\n",
+                "-audiodev\npipewire,id=sound\n",
+                "-device\nvirtio-sound-pci,audiodev=sound,streams=1\n",
                 "-device\nusb-tablet,bus=xhci.0\n",
                 "-device\nvirtio-multitouch-pci,id=tapshift-touch,display=tapshift-display,head=0\n",
             )

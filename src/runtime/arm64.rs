@@ -40,7 +40,7 @@ pub(crate) fn open_touch() -> Result<(), String> {
         return Err(TOUCH_VIEWER_REQUIRED.into());
     }
     if read_profile(&data_root()?)?.is_none() {
-        crate::controls::android_stick_setting()?;
+        crate::controls::android_input_settings()?;
         dispatch(OsStr::new("prepare"), None)?;
     }
     dispatch(OsStr::new("start"), Some("--touch")).map(|_| ())
@@ -113,8 +113,8 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
             inspect_disks(&profile)?;
             let headless = detail == Some("--headless");
             let touch = detail == Some("--touch");
-            let stick = if touch {
-                crate::controls::android_stick_setting()?
+            let input = if touch {
+                crate::controls::android_input_settings()?
             } else {
                 None
             };
@@ -130,7 +130,7 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
                 wait_for_boot(&profile, &host_runtime, BOOT_TIMEOUT)?;
                 return Ok("Android 17 загрузился в фоновом режиме.".into());
             }
-            open_screen(&profile, &host_runtime, touch, stick.as_deref())?;
+            open_screen(&profile, &host_runtime, touch, input.as_ref())?;
             Ok("Guesthouse запустил профиль Android 17. Запрос на открытие окна передан.".into())
         }
         (Some("status"), Some(profile)) => {
@@ -1130,7 +1130,7 @@ fn open_screen(
     profile: &Path,
     host_runtime: &Path,
     touch: bool,
-    stick: Option<&str>,
+    input: Option<&crate::controls::AndroidInputSettings>,
 ) -> Result<(), String> {
     let root = profile
         .parent()
@@ -1154,9 +1154,13 @@ fn open_screen(
         .arg(machine_id(profile))
         .env("TAPSHIFT_ANDROID_TOUCH", if touch { "1" } else { "0" })
         .env_remove("TAPSHIFT_ANDROID_STICK")
+        .env_remove("TAPSHIFT_ANDROID_GAMEPAD")
         .stdout(Stdio::null());
-    if let Some(stick) = stick {
-        command.env("TAPSHIFT_ANDROID_STICK", stick);
+    if let Some(input) = input {
+        command.env("TAPSHIFT_ANDROID_STICK", &input.stick);
+        if let Some(gamepad) = &input.gamepad {
+            command.env("TAPSHIFT_ANDROID_GAMEPAD", gamepad);
+        }
     }
     environment(&mut command, profile, host_runtime)?;
     tools.apply(&mut command)?;

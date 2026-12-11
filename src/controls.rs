@@ -87,6 +87,7 @@ const ANDROID_STICK_SETTINGS: &str = "android-touch-stick";
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct AndroidStick {
     enabled: bool,
+    gamepad: bool,
     x: u8,
     y: u8,
     radius: u8,
@@ -97,6 +98,7 @@ impl Default for AndroidStick {
     fn default() -> Self {
         Self {
             enabled: false,
+            gamepad: false,
             x: 20,
             y: 75,
             radius: 10,
@@ -116,12 +118,18 @@ impl AndroidStick {
         let x = fields.next()?.parse().ok()?;
         let y = fields.next()?.parse().ok()?;
         let radius = fields.next()?.parse().ok()?;
+        let gamepad = match fields.next() {
+            None => false,
+            Some("gamepad") => true,
+            _ => return None,
+        };
         if !(3..=25).contains(&radius) || fields.next().is_some() {
             return None;
         }
         let center = radius..=100 - radius;
         (center.contains(&x) && center.contains(&y)).then_some(Self {
             enabled,
+            gamepad,
             x,
             y,
             radius,
@@ -143,13 +151,14 @@ impl AndroidStick {
 
     fn save(self) -> io::Result<()> {
         let enabled = if self.enabled { "on" } else { "off" };
+        let gamepad = if self.gamepad { " gamepad" } else { "" };
         settings::write(
             ANDROID_STICK_SETTINGS,
-            &format!("{enabled} {} {} {}\n", self.x, self.y, self.radius),
+            &format!("{enabled} {} {} {}{gamepad}\n", self.x, self.y, self.radius),
         )
     }
 
-    fn viewer_setting(self, bindings: [Key; 4]) -> Option<String> {
+    fn viewer_settings(self, profile: Profile) -> Option<AndroidInputSettings> {
         if !self.enabled {
             return None;
         }
@@ -158,22 +167,34 @@ impl AndroidStick {
             30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47,
             17, 45, 21, 44,
         ];
-        let [up, left, down, right] = bindings.map(|key| match key {
+        let [up, left, down, right] = profile.bindings.map(|key| match key {
             Key::ArrowUp => 103,
             Key::ArrowLeft => 105,
             Key::ArrowDown => 108,
             Key::ArrowRight => 106,
             letter => LETTERS[usize::from(letter.name().as_bytes()[0] - b'A')],
         });
-        Some(format!(
-            "{up} {left} {down} {right} {} {} {}",
-            self.x, self.y, self.radius,
-        ))
+        Some(AndroidInputSettings {
+            stick: format!(
+                "{up} {left} {down} {right} {} {} {}",
+                self.x, self.y, self.radius,
+            ),
+            gamepad: self
+                .gamepad
+                .then(|| format!("{} {}", profile.stick.dead_zone, profile.stick.sensitivity)),
+        })
     }
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn android_stick_setting() -> Result<Option<String>, String> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AndroidInputSettings {
+    pub stick: String,
+    pub gamepad: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn android_input_settings() -> Result<Option<AndroidInputSettings>, String> {
     let stick = AndroidStick::load()
         .map_err(|error| format!("Не удалось загрузить настройку сенсорного джойстика. {error}"))?;
     if !stick.enabled {
@@ -184,7 +205,7 @@ pub(crate) fn android_stick_setting() -> Result<Option<String>, String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => DEFAULT_PROFILE,
         Err(error) => return Err(format!("Не удалось загрузить раскладку джойстика. {error}")),
     };
-    Ok(stick.viewer_setting(profile.bindings))
+    Ok(stick.viewer_settings(profile))
 }
 
 /// Android screen coordinates and the preview both grow downwards on the Y axis.
@@ -449,10 +470,14 @@ impl Controls {
         use eframe::egui::Slider;
 
         let stick = &mut self.android_stick;
+        let previous = *stick;
         let mut changed = ui
             .checkbox(&mut stick.enabled, "Включить сенсорный джойстик Android 17")
             .changed();
         if stick.enabled {
+            changed |= ui
+                .checkbox(&mut stick.gamepad, "Управлять левым стиком геймпада")
+                .changed();
             let center = stick.radius..=100 - stick.radius;
             let x = ui.add(Slider::new(&mut stick.x, center.clone()).text("Центр X, %"));
             let y = ui.add(Slider::new(&mut stick.y, center).text("Центр Y, %"));
@@ -471,7 +496,10 @@ impl Controls {
                 Ok(()) => {
                     self.android_stick_error = None;
                 }
-                Err(error) => self.android_stick_error = Some(error.to_string()),
+                Err(error) => {
+                    *stick = previous;
+                    self.android_stick_error = Some(error.to_string());
+                }
             }
         }
         if let Some(error) = &self.android_stick_error {
@@ -558,20 +586,44 @@ mod tests {
     fn android_stick_uses_physical_bindings_and_checks_its_geometry() {
         let enabled = AndroidStick::parse("on 20 75 10\n").unwrap();
         assert_eq!(
-            enabled.viewer_setting(WASD).as_deref(),
-            Some("17 30 31 32 20 75 10")
+            enabled.viewer_settings(DEFAULT_PROFILE),
+            Some(AndroidInputSettings {
+                stick: "17 30 31 32 20 75 10".into(),
+                gamepad: None,
+            })
         );
+        let gamepad = AndroidStick::parse("on 20 75 10 gamepad\n").unwrap();
         assert_eq!(
-            enabled.viewer_setting(ARROWS).as_deref(),
-            Some("103 105 108 106 20 75 10")
+            gamepad.viewer_settings(Profile {
+                bindings: ARROWS,
+                stick: Stick {
+                    dead_zone: 24,
+                    sensitivity: 75,
+                },
+            }),
+            Some(AndroidInputSettings {
+                stick: "103 105 108 106 20 75 10".into(),
+                gamepad: Some("24 75".into()),
+            })
         );
-        assert!(AndroidStick::default().viewer_setting(WASD).is_none());
+        assert!(
+            AndroidStick::default()
+                .viewer_settings(DEFAULT_PROFILE)
+                .is_none()
+        );
+        assert!(
+            AndroidStick::parse("off 20 75 10 gamepad")
+                .unwrap()
+                .viewer_settings(DEFAULT_PROFILE)
+                .is_none()
+        );
         for invalid in [
             "on 7 75 10",
             "on 20 92 10",
             "on 20 75 2",
             "on 50 50 26",
             "on 20 75 10 extra",
+            "on 20 75 10 gamepad extra",
         ] {
             assert!(AndroidStick::parse(invalid).is_none());
         }

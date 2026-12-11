@@ -15,23 +15,22 @@ launch() {
     if [ "$android" -eq 1 ]; then
         # Route QMP touch events to the Android display independently of the USB tablet.
         original_count=$#
-        vga=0
+        previous=
         touch=0
         while [ "$original_count" -gt 0 ]; do
             argument=$1
             shift
             original_count=$((original_count - 1))
-            if [ "$vga" -eq 1 ] && [ "$argument" = virtio ]; then
+            if [ "$previous" = -vga ] && [ "$argument" = virtio ]; then
                 set -- "$@" none
                 touch=1
+            elif [ "$previous" = -device ] && [[ "$argument" == virtio-sound-pci,audiodev=*,streams=2 ]]; then
+                # QEMU exposes capture with two streams. A single stream is playback only.
+                set -- "$@" "${argument%,streams=2},streams=1"
             else
                 set -- "$@" "$argument"
             fi
-            if [ "$argument" = -vga ]; then
-                vga=1
-            else
-                vga=0
-            fi
+            previous=$argument
         done
         if [ "$touch" -eq 1 ]; then
             # Keep the display ahead of the disks. Android labels the early
