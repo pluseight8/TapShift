@@ -13,6 +13,10 @@ use std::{
 pub(super) const REVISION: &str =
     "4a2f7eb6631de7871b3e949916be2e4d384fb545b9d851b628e670e43a1c3637";
 const DISK_SIZE: u64 = 5 * 1024 * 1024 * 1024;
+// SHA-256 of all logical bytes outside misc, metadata, cache and persist,
+// concatenated in GPT order. Both GPTs and the EFI partition are included.
+const LEGACY_SYSTEM: &str = "e86796a183fbf8c0e3d5a3ba6d566c4534725cfbd93f48a10ede5229ba56e9d4";
+const UPDATED_SYSTEM: &str = "460e6a16c491facb92cea089bd9a8c73db3928c60268e8d8b2684d6764f70996";
 const STAGE_PREFIX: &str = ".android-image-";
 const STAGE_MARKER: &str = "tapshift-disk-stage";
 // Locations of the size and data of surfaceflinger.rc in this exact base.
@@ -30,10 +34,36 @@ on property:ro.hardware.egl=* && property:init.svc.vendor.graphics.allocator.min
 ";
 const NEW_INIT_LEN: usize = OLD_INIT_LEN + DISABLE_AUTOSTART.len() + START_AFTER_EGL.len();
 
+#[derive(Clone, Copy)]
+enum Source {
+    Pristine,
+    Initialized,
+}
+
 pub(super) fn stage(
     directory: &Path,
     base: &Path,
     qemu_img: &Path,
+) -> Result<(tempfile::TempDir, PathBuf), String> {
+    stage_system(directory, base, qemu_img, Source::Pristine)
+}
+
+pub(super) fn stage_legacy_update(
+    directory: &Path,
+    previous_disk: &Path,
+    qemu_img: &Path,
+) -> Result<(tempfile::TempDir, PathBuf), String> {
+    if ensure_standalone_qcow2(previous_disk, qemu_img)? != DISK_SIZE {
+        return Err("Размер прежнего системного диска Android не соответствует образу.".into());
+    }
+    stage_system(directory, previous_disk, qemu_img, Source::Initialized)
+}
+
+fn stage_system(
+    directory: &Path,
+    base: &Path,
+    qemu_img: &Path,
+    source: Source,
 ) -> Result<(tempfile::TempDir, PathBuf), String> {
     // The caller holds the data-root lock. Each attempt gets its own paths,
     // including when a previous qemu-img process is still shutting down.
@@ -58,7 +88,7 @@ pub(super) fn stage(
         base,
         &raw,
     )?;
-    patch_init(&raw)?;
+    patch_init(&raw, source)?;
     qemu_img_command(
         qemu_img,
         &["convert", "-f", "raw", "-O", "qcow2", "-c", "-m", "2"],
@@ -101,7 +131,35 @@ fn clean_interrupted_stages(directory: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn patch_init(path: &Path) -> Result<(), String> {
+// Hash both alternating sets of extents in one pass. The mutable fingerprint
+// is specific to this machine and must survive the edits byte for byte.
+fn extent_digests(disk: &mut File) -> io::Result<(String, String)> {
+    let mut system = Sha256::new();
+    let mut state = Sha256::new();
+    let mut start = 0;
+    disk.rewind()?;
+    let mut reader = io::BufReader::with_capacity(256 * 1024, disk);
+    for (end, mutable) in [
+        (8_914_944 * 512, false),
+        (9_084_928 * 512, true), // misc, metadata, cache
+        (9_609_216 * 512, false),
+        (9_641_984 * 512, true), // persist
+        (DISK_SIZE, false),
+    ] {
+        let length = end - start;
+        let digest = if mutable { &mut state } else { &mut system };
+        if io::copy(&mut (&mut reader).take(length), digest)? != length {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        start = end;
+    }
+    Ok((
+        format!("{:x}", system.finalize()),
+        format!("{:x}", state.finalize()),
+    ))
+}
+
+fn patch_init(path: &Path, source: Source) -> Result<(), String> {
     let invalid = || "Системный диск Android не соответствует закреплённому образу.".to_owned();
     let mut disk = OpenOptions::new()
         .read(true)
@@ -111,6 +169,16 @@ fn patch_init(path: &Path) -> Result<(), String> {
     if disk.metadata().map_err(storage_error)?.len() != DISK_SIZE {
         return Err(invalid());
     }
+    let saved_state = match source {
+        Source::Pristine => None,
+        Source::Initialized => {
+            let (system, state) = extent_digests(&mut disk).map_err(storage_error)?;
+            if system != LEGACY_SYSTEM {
+                return Err(invalid());
+            }
+            Some(state)
+        }
+    };
     let mut size = [0; 4];
     let mut config = [0; NEW_INIT_LEN];
     disk.seek(SeekFrom::Start(INIT_SIZE_OFFSET))
@@ -141,13 +209,110 @@ fn patch_init(path: &Path) -> Result<(), String> {
     for edit in revised {
         disk.write_all(edit).map_err(storage_error)?;
     }
-    disk.rewind().map_err(storage_error)?;
-    let mut digest = Sha256::new();
-    let size = io::copy(&mut disk, &mut digest).map_err(storage_error)?;
-    if size != DISK_SIZE || format!("{:x}", digest.finalize()) != REVISION {
-        return Err(invalid());
+    if let Some(saved) = saved_state {
+        let (system, state) = extent_digests(&mut disk).map_err(storage_error)?;
+        if system != UPDATED_SYSTEM || state != saved {
+            return Err(invalid());
+        }
+    } else {
+        disk.rewind().map_err(storage_error)?;
+        let mut digest = Sha256::new();
+        let size = io::copy(&mut disk, &mut digest).map_err(storage_error)?;
+        if size != DISK_SIZE || format!("{:x}", digest.finalize()) != REVISION {
+            return Err(invalid());
+        }
     }
     Ok(())
+}
+
+pub(super) fn ensure_standalone_qcow2(path: &Path, qemu_img: &Path) -> Result<u64, String> {
+    let invalid = || {
+        "Требуется самостоятельный диск QCOW2 без снимков, шифрования образа и внешних файлов."
+            .to_owned()
+    };
+    if !path.symlink_metadata().map_err(storage_error)?.is_file() {
+        return Err(invalid());
+    }
+    // Reject backing files and external data before opening the image with
+    // QEMU. Android's guest-side encryption is independent of these fields.
+    let mut file = File::open(path).map_err(storage_error)?;
+    let mut header = [0; 72];
+    file.read_exact(&mut header).map_err(storage_error)?;
+    let version = u32::from_be_bytes(header[4..8].try_into().unwrap());
+    // Both backing-file fields, the image encryption method, and the number
+    // of internal snapshots must all be zero.
+    if header[..4] != *b"QFI\xfb"
+        || !matches!(version, 2 | 3)
+        || header[8..20] != [0; 12]
+        || header[32..36] != [0; 4]
+        || header[60..64] != [0; 4]
+    {
+        return Err(invalid());
+    }
+    if version == 3 {
+        let mut flags = [0; 8];
+        file.read_exact(&mut flags).map_err(storage_error)?;
+        // Incompatible feature bits 0 through 2: dirty, corrupt, data file.
+        if u64::from_be_bytes(flags) & 7 != 0 {
+            return Err(invalid());
+        }
+    }
+    let output = run_qemu_img(qemu_img, &["info", "-f", "qcow2", "--output=json"], &[path])?;
+    if !output.status.success() {
+        return Err(qemu_error("info", &output));
+    }
+    let info: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|_| "Не удалось прочитать параметры QCOW2.".to_owned())?;
+    if info["format"] != "qcow2"
+        || !info["backing-filename"].is_null()
+        || !info["format-specific"]["data"]["data-file"].is_null()
+        || !info["format-specific"]["data"]["bitmaps"].is_null()
+    {
+        return Err(invalid());
+    }
+    info["virtual-size"].as_u64().ok_or_else(invalid)
+}
+
+pub(super) fn userdata_needs_preservation(
+    previous: &Path,
+    blank: &Path,
+    qemu_img: &Path,
+) -> Result<bool, String> {
+    ensure_standalone_qcow2(previous, qemu_img)?;
+    ensure_standalone_qcow2(blank, qemu_img)?;
+    let output = run_qemu_img(
+        qemu_img,
+        &["compare", "-q", "-f", "qcow2", "-F", "qcow2"],
+        &[previous, blank],
+    )?;
+    match output.status.code() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(qemu_error("compare", &output)),
+    }
+}
+
+fn run_qemu_img(
+    program: &Path,
+    options: &[&str],
+    paths: &[&Path],
+) -> Result<std::process::Output, String> {
+    clean_command("timeout")
+        .args(["--signal=KILL", "180s"])
+        .arg(program)
+        .args(options)
+        .args(paths)
+        .output()
+        .map_err(storage_error)
+}
+
+fn qemu_error(operation: &str, output: &std::process::Output) -> String {
+    format!(
+        "Не удалось подготовить диск Android. qemu-img {operation} завершился с {}. {} {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout).trim(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    )
 }
 
 fn qemu_img_command(
@@ -156,21 +321,32 @@ fn qemu_img_command(
     from: &Path,
     to: &Path,
 ) -> Result<(), String> {
-    let output = clean_command("timeout")
-        .args(["--signal=KILL", "180s"])
-        .arg(program)
-        .args(options)
-        .args([from, to])
-        .output()
-        .map_err(storage_error)?;
+    let output = run_qemu_img(program, options, &[from, to])?;
     if output.status.success() {
-        return Ok(());
+        Ok(())
+    } else {
+        Err(qemu_error(options[0], &output))
     }
-    Err(format!(
-        "Не удалось подготовить системный диск Android. qemu-img {} завершился с {}. {} {}",
-        options[0],
-        output.status,
-        String::from_utf8_lossy(&output.stdout).trim(),
-        String::from_utf8_lossy(&output.stderr).trim()
-    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_external_or_snapshot_qcow2_before_invoking_qemu() {
+        let stage = tempfile::tempdir().unwrap();
+        let disk = stage.path().join("disk.qcow2");
+        let absent_qemu = stage.path().join("unused-qemu-img");
+        let mut header = [0; 104];
+        header[..4].copy_from_slice(b"QFI\xfb");
+        header[4..8].copy_from_slice(&3_u32.to_be_bytes());
+        for (index, flag) in [(15, 32), (19, 8), (35, 1), (63, 1), (79, 4)] {
+            header[index] = flag;
+            fs::write(&disk, header).unwrap();
+            let error = ensure_standalone_qcow2(&disk, &absent_qemu).unwrap_err();
+            assert!(error.contains("самостоятельный диск QCOW2"), "{error}");
+            header[index] = 0;
+        }
+    }
 }

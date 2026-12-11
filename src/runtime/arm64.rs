@@ -85,10 +85,11 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
         }
         (Some("update"), Some(profile)) => {
             let network = inspect_disks(&profile)?;
-            if image_hash(&profile)? == image::REVISION {
-                return Ok("Уже установлен образ из этой версии TapShift.".into());
+            match image_hash(&profile)?.as_str() {
+                image::REVISION => Ok("Уже установлен образ из этой версии TapShift.".into()),
+                IMAGE_HASH => update_legacy_profile(&root, &host_runtime, &profile, network),
+                _ => Err("Для этой версии Android нет проверенного способа переноса данных. Активный профиль сохранён.".into()),
             }
-            replace_profile(&root, &host_runtime, Some(&profile), network)
         }
         (Some("update"), None) => Err("Подготовьте профиль командой tapshift pc arm64 prepare.".into()),
         (Some("repair"), profile) => {
@@ -550,6 +551,14 @@ fn create_profile(root: &Path, host_runtime: &Path) -> Result<tempfile::TempDir,
     qemu::launcher(root, &tools.program)?;
     let base = get_image(root)?;
     let (_staging, system_disk) = image::stage(root, &base, &tools.qemu_img())?;
+    create_profile_with_disk(root, host_runtime, &system_disk)
+}
+
+fn create_profile_with_disk(
+    root: &Path,
+    host_runtime: &Path,
+    system_disk: &Path,
+) -> Result<tempfile::TempDir, String> {
     let image = system_disk
         .to_str()
         .ok_or("Guesthouse требует путь к образу в UTF-8.")?;
@@ -657,11 +666,118 @@ fn replace_profile(
     network: Network,
 ) -> Result<String, String> {
     check_stopped_profiles(host_runtime)?;
+    let replacement = create_profile(root, host_runtime)?;
+    activate_verified_profile(root, host_runtime, replacement, network, false)?;
+    Ok(previous.map_or_else(
+        || "Новый профиль активирован. Сохранённые профили доступны через tapshift pc arm64 profiles.".into(),
+        |path| format!("Новый профиль активирован. Прежние диски сохранены в {}.", path.display()),
+    ))
+}
+
+fn update_legacy_profile(
+    root: &Path,
+    host_runtime: &Path,
+    previous: &Path,
+    network: Network,
+) -> Result<String, String> {
+    check_stopped_profiles(host_runtime)?;
+    let machine = machine_id(previous);
+    if !stopped_status(&vm_with_timeout(
+        previous,
+        host_runtime,
+        &["status", &machine],
+        STATUS_TIMEOUT,
+    )?) {
+        return Err("Перед обновлением остановите активный профиль Android 17.".into());
+    }
+    let tools = Guesthouse::prepare(root, host_runtime)?;
+    tools.check_vm()?;
+    tools.check_qemu_img()?;
+    qemu::launcher(root, &tools.program)?;
+    let qemu_img = tools.qemu_img();
+    let old = machine_folder(previous);
+    let (_staging, disk) = image::stage_legacy_update(root, &old.join("disk.qcow2"), &qemu_img)?;
+    let replacement = create_profile_with_disk(root, host_runtime, &disk)?;
+    let new = machine_folder(replacement.path());
+    let preserve_userdata = image::userdata_needs_preservation(
+        &old.join("data.qcow2"),
+        &new.join("data.qcow2"),
+        &qemu_img,
+    )?;
+    copy_profile_state(&old, &new)?;
+    inspect_disks(replacement.path())?;
+    set_profile_disk_permissions(replacement.path())?;
+    activate_verified_profile(root, host_runtime, replacement, network, preserve_userdata)?;
+    Ok(format!(
+        "Android 17 обновлён с сохранением данных. Прежний профиль доступен в {}.",
+        previous.display()
+    ))
+}
+
+fn copy_profile_state(old: &Path, new: &Path) -> Result<(), String> {
+    for name in ["data.qcow2", "OVMF_VARS.fd"] {
+        let source = old.join(name);
+        let info = source.symlink_metadata().map_err(storage_error)?;
+        if !info.is_file() || info.uid() != lifecycle::uid()? || info.nlink() != 1 {
+            return Err(format!(
+                "Ожидался отдельный файл профиля. {}",
+                source.display()
+            ));
+        }
+        let copy = clean_command("cp")
+            .args(["--reflink=auto", "-T", "--"])
+            .arg(&source)
+            .arg(new.join(name))
+            .output()
+            .map_err(storage_error)?;
+        if !copy.status.success() {
+            return Err(format!(
+                "Не удалось перенести данные Android. {}",
+                String::from_utf8_lossy(&copy.stderr).trim()
+            ));
+        }
+    }
+    let load = |directory: &Path| -> Result<serde_json::Value, String> {
+        let text =
+            read_regular(&directory.join("machine.json"), 128 * 1024).map_err(storage_error)?;
+        serde_json::from_str(&text).map_err(|error| error.to_string())
+    };
+    let source = load(old)?;
+    let mut target = load(new)?;
+    for key in [
+        "cores",
+        "ram_gib",
+        "screen",
+        "refresh_hz",
+        "hdr",
+        "sound",
+        "mac",
+        "vcache_pin",
+    ] {
+        if let Some(value) = source.get(key) {
+            target[key] = value.clone();
+        }
+    }
+    fs::write(new.join("machine.json"), target.to_string()).map_err(storage_error)
+}
+
+fn activate_verified_profile(
+    root: &Path,
+    host_runtime: &Path,
+    replacement: tempfile::TempDir,
+    network: Network,
+    preserve_userdata: bool,
+) -> Result<(), String> {
     // Keep the staging directory even if Guesthouse starts and then fails to stop.
-    let replacement = create_profile(root, host_runtime)?.keep();
+    let replacement = replacement.keep();
     let machine = machine_id(&replacement);
     let boot = vm(&replacement, host_runtime, &["start", &machine])
         .and_then(|_| wait_for_boot(&replacement, host_runtime, BOOT_TIMEOUT));
+    let userdata = boot
+        .as_ref()
+        .ok()
+        .filter(|_| preserve_userdata)
+        .map_or(Ok(()), |log| confirm_reused_userdata(log));
     let shutdown = if boot.is_ok() {
         stop_profile(&replacement, host_runtime)
     } else {
@@ -673,7 +789,7 @@ fn replace_profile(
             .expect("profile directory name")
             .to_string_lossy();
         let error = match &boot {
-            Ok(()) => error,
+            Ok(_) => error,
             Err(boot_error) => format!("{boot_error}\n{error}"),
         };
         format!(
@@ -692,14 +808,37 @@ fn replace_profile(
             replacement.display()
         ));
     }
+    userdata.map_err(|error| {
+        format!(
+            "Новый профиль не активирован. {}. {error}",
+            replacement.display()
+        )
+    })?;
     if network == Network::Nat {
         set_network(&replacement, host_runtime, network)?;
     }
-    activate_when_stopped(root, host_runtime, &replacement)?;
-    Ok(previous.map_or_else(
-        || "Новый профиль активирован. Сохранённые профили доступны через tapshift pc arm64 profiles.".into(),
-        |path| format!("Новый профиль активирован. Прежние диски сохранены в {}.", path.display()),
-    ))
+    activate_when_stopped(root, host_runtime, &replacement)
+}
+
+fn confirm_reused_userdata(log: &Path) -> Result<(), String> {
+    let report = read_regular(log, 16 * 1024 * 1024).map_err(storage_error)?;
+    if reused_userdata(&report) {
+        Ok(())
+    } else {
+        Err("Android не подтвердил подключение существующего зашифрованного диска данных.".into())
+    }
+}
+
+fn reused_userdata(log: &str) -> bool {
+    let format = "vdc cryptfs encryptFstab /dev/block/vdb /data";
+    let mount = "vdc cryptfs mountFstab /dev/block/vdb /data";
+    !log.contains(format)
+        && log.split_once(mount).is_some_and(|(_, following)| {
+            following.lines().any(|line| {
+                line.contains("init: Command 'mount_all --late'")
+                    && line.trim_end().ends_with(" and succeeded")
+            })
+        })
 }
 
 fn boot_confirmed(log: &str) -> bool {
@@ -815,7 +954,11 @@ fn wait_for_shutdown_ready(profile: &Path, host_runtime: &Path, machine: &str, d
     }
 }
 
-fn wait_for_boot(profile: &Path, host_runtime: &Path, timeout: Duration) -> Result<(), String> {
+fn wait_for_boot(
+    profile: &Path,
+    host_runtime: &Path,
+    timeout: Duration,
+) -> Result<PathBuf, String> {
     let machine = machine_id(profile);
     let status = vm(profile, host_runtime, &["status", &machine])?;
     let slot = running_slot(&status)
@@ -832,7 +975,7 @@ fn wait_for_boot(profile: &Path, host_runtime: &Path, timeout: Duration) -> Resu
                     && running_slot(&vm(profile, host_runtime, &["status", &machine])?)
                         == Some(slot)
                 {
-                    return Ok(());
+                    return Ok(log);
                 }
                 return Err("Android 17 завершил загрузку, но Guesthouse больше не подтверждает работающую ВМ.".into());
             }
@@ -1264,6 +1407,19 @@ fn verified_screen(path: &Path, expected: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_requires_the_existing_encrypted_data_mount() {
+        let mount =
+            "init: Calling: /system/bin/vdc cryptfs mountFstab /dev/block/vdb /data false\r\n";
+        let success =
+            "init: Command 'mount_all --late' action=late-fs took 188ms and succeeded\r\n";
+        let reformat = "init: Calling: /system/bin/vdc cryptfs encryptFstab /dev/block/vdb /data true ext4\r\n";
+        assert!(reused_userdata(&format!("{mount}{success}")));
+        assert!(!reused_userdata(&format!("{reformat}{mount}{success}")));
+        assert!(!reused_userdata(&format!("{success}{mount}")));
+        assert!(!reused_userdata(mount));
+    }
 
     #[test]
     fn prepared_profile_disks_are_private_and_writable() {
