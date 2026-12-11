@@ -1,0 +1,1569 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 3e817eb..7625b24 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3036,12 +3036,15 @@ dependencies = [
+  "calloop",
+  "calloop-wayland-source",
+  "fontdue",
++ "glow",
+  "guesthouse-app-core",
+  "guesthouse-basics",
+  "guesthouse-daemon",
+  "guesthouse-frame-socket",
+  "guesthouse-remote-view-core",
++ "khronos-egl",
+  "libc",
++ "libloading",
+  "memmap2",
+  "png 0.18.1",
+  "rustix 1.1.6",
+diff --git a/linux/screen/Cargo.toml b/linux/screen/Cargo.toml
+index 6c3c266..f61b004 100644
+--- a/linux/screen/Cargo.toml
++++ b/linux/screen/Cargo.toml
+@@ -33,6 +33,10 @@ wayland-protocols = { version = "0.32", features = ["client", "staging", "unstab
+ x11rb = { version = "0.13", features = ["dl-libxcb", "randr", "render", "shm", "xfixes", "xinput"] }
+ # Dynamic Vulkan loader (libvulkan.so.1) for X11, Wayland fallback, and hybrid GPU offload.
+ ash = "0.38"
++# Optional system EGL/GBM rendering for the QEMU D-Bus display.
++khronos-egl = { version = "6", features = ["dynamic"] }
++glow = "0.16"
++libloading = "0.8"
+ # Software painter for the floating pill bar, menus, toasts, HUD, and opening dialog.
+ tiny-skia = "0.11"
+ fontdue = "0.9"
+diff --git a/linux/screen/src/app_windows/dispatch.rs b/linux/screen/src/app_windows/dispatch.rs
+index 007b11b..a579d85 100644
+--- a/linux/screen/src/app_windows/dispatch.rs
++++ b/linux/screen/src/app_windows/dispatch.rs
+@@ -553,10 +553,12 @@ impl Dispatch<ZwpLinuxBufferParamsV1, BufferParamTag> for AppWindowsHub {
+         _: &Connection,
+         qh: &QueueHandle<Self>,
+     ) {
+-        if let Some(view) = s.views.get_mut(&tag.owner)
++        if let (Some(view), Some(compositor)) = (s.views.get_mut(&tag.owner), &s.compositor)
+             && view.own.on_dmabuf_params_event(params, *tag, ev)
++            && view.own.commit_pending(compositor, s.presentation.as_ref(), &s.colour, None, qh)
++            && view.own.take_parent_commit()
+         {
+-            view.own.commit_pending(s.presentation.as_ref(), &s.colour, None, qh);
++            view.surface.commit();
+         }
+     }
+ 
+diff --git a/linux/screen/src/frames/dbus_frames.rs b/linux/screen/src/frames/dbus_frames.rs
+index b3c85b2..4edab84 100644
+--- a/linux/screen/src/frames/dbus_frames.rs
++++ b/linux/screen/src/frames/dbus_frames.rs
+@@ -1,8 +1,9 @@
+ //! QEMU's peer-to-peer D-Bus display listener using pure-Rust `zbus` (zero GTK/GIO).
+ 
+ use super::display_surface::{PIXMAN_A8R8G8B8, PIXMAN_X8R8G8B8, Surface};
++use super::gpu_copy::{DmaBuf, GpuDevice};
+ use super::guest_cursor::CursorPicture;
+-use super::{CpuFrame, CursorUpdate, FrameSource};
++use super::{CpuFrame, CursorUpdate, FrameSource, SlotFrame};
+ use guesthouse_app_core::monitor::LONGEST_LINE;
+ use guesthouse_basics::capped_line::read_capped_line;
+ use rustix::net::{
+@@ -14,7 +15,8 @@ use std::mem::MaybeUninit;
+ use std::os::fd::{AsFd, OwnedFd};
+ use std::os::unix::net::UnixStream;
+ use std::path::{Path, PathBuf};
+-use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
++use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+ use std::sync::{Arc, Mutex};
+ use std::thread;
+ use std::time::Duration;
+@@ -25,6 +27,11 @@ const ANSWER_TIME: Duration = Duration::from_secs(5);
+ const DISPLAY_INTERFACE: &str = "org.qemu.Display1";
+ const CONSOLE: &str = "/org/qemu/Display1/Console_0";
+ const LISTENER_PATH: &str = "/org/qemu/Display1/Listener";
++// QEMU 11.1.3's DBUS_DEFAULT_TIMEOUT is 1000ms. Leave time for D-Bus
++// dispatch and kernel cleanup before QEMU releases its render block.
++const COPY_WATCHDOG: Duration = Duration::from_millis(750);
++const WORKER_IDLE: Duration = Duration::from_millis(50);
++const LISTENER_DMABUF2: &str = "org.qemu.Display1.Listener.Unix.ScanoutDMABUF2";
+ const LISTENER_MAP: &str = "org.qemu.Display1.Listener.Unix.Map";
+ const MOST_CURSOR_SIDE: i32 = 1024;
+ 
+@@ -32,14 +39,113 @@ const MOST_CURSOR_SIDE: i32 = 1024;
+ struct Shared {
+     surface: Option<Surface>,
+     dirty: bool,
++    scanout: Option<Arc<DmaBuf>>,
++    copied: Option<SlotFrame>,
+     cursor: Option<CursorPicture>,
+     cursor_on: Option<bool>,
+     cursor_changed: bool,
+ }
+ 
++impl Shared {
++    fn set_cpu_surface(&mut self, surface: Option<Surface>) {
++        self.surface = surface;
++        self.dirty = true;
++        self.scanout = None;
++        self.copied = None;
++    }
++
++    fn set_gpu_surface(&mut self, scanout: DmaBuf) {
++        self.surface = None;
++        self.dirty = false;
++        self.scanout = Some(Arc::new(scanout));
++        // A new announcement can arrive on each guest flip. The previously copied
++        // frame remains safe and drawable until a newer copy completes.
++    }
++}
++
++const QUEUED: u8 = 0;
++const COPYING: u8 = 1;
++const FINISHED: u8 = 2;
++const CANCELLED: u8 = 3;
++
++struct CopyRequest {
++    input: Arc<DmaBuf>,
++    result: SyncSender<Result<Option<SlotFrame>, String>>,
++    state: Arc<AtomicU8>,
++}
++
++impl CopyRequest {
++    fn run(self, device: &mut GpuDevice) {
++        if self.state.compare_exchange(QUEUED, COPYING, Ordering::AcqRel, Ordering::Acquire).is_err() {
++            return;
++        }
++        let result = device.copy(&self.input);
++        self.state.store(FINISHED, Ordering::Release);
++        let _ = self.result.send(result);
++    }
++}
++
++#[derive(Clone)]
++struct GpuTransport {
++    requests: SyncSender<CopyRequest>,
++    failed: Arc<AtomicBool>,
++    wake: Option<calloop::ping::Ping>,
++}
++
++impl GpuTransport {
++    fn fail(&self, detail: String) -> zbus::fdo::Error {
++        mark_gpu_failed(&self.failed, self.wake.as_ref(), &detail);
++        zbus::fdo::Error::Failed(detail)
++    }
++
++    fn copy(&self, input: Arc<DmaBuf>) -> zbus::fdo::Result<Option<SlotFrame>> {
++        let (result, complete) = sync_channel(1);
++        let state = Arc::new(AtomicU8::new(QUEUED));
++        self.requests
++            .try_send(CopyRequest { input, result, state: state.clone() })
++            .map_err(|error| self.fail(format!("GPU copy worker unavailable: {error}")))?;
++
++        match complete.recv_timeout(COPY_WATCHDOG) {
++            Ok(result) => result.map_err(|error| self.fail(error)),
++            Err(RecvTimeoutError::Disconnected) => {
++                if state.load(Ordering::Acquire) == COPYING {
++                    // A worker panic may have interrupted a driver call after submission.
++                    stop_after_gpu_hang("GPU copy worker disappeared during an active copy");
++                }
++                Err(self.fail("GPU copy worker stopped".into()))
++            }
++            Err(RecvTimeoutError::Timeout) => {
++                if state.compare_exchange(QUEUED, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
++                    == Err(COPYING)
++                {
++                    stop_after_gpu_hang("GPU copy exceeded its deadline with the source in use");
++                }
++                Err(self.fail("GPU copy did not complete before its deadline".into()))
++            }
++        }
++    }
++}
++
++fn stop_after_gpu_hang(reason: &str) -> ! {
++    // Replying to UpdateDMABUF would let QEMU reuse a buffer the GPU still reads.
++    // Close the process and its driver context if the driver's finite waits break.
++    eprintln!("frames: {reason}; closing the viewer");
++    std::process::exit(1);
++}
++
++fn mark_gpu_failed(failed: &AtomicBool, wake: Option<&calloop::ping::Ping>, detail: &str) {
++    if !failed.swap(true, Ordering::AcqRel) {
++        eprintln!("frames: QEMU DMA-BUF unavailable: {detail}");
++    }
++    if let Some(ping) = wake {
++        ping.ping();
++    }
++}
++
+ struct Listener {
+     shared: Arc<Mutex<Shared>>,
+     wake: Option<calloop::ping::Ping>,
++    gpu: Option<GpuTransport>,
+ }
+ 
+ impl Listener {
+@@ -50,17 +156,23 @@ impl Listener {
+     }
+ }
+ 
+-#[interface(name = "org.qemu.Display1.Listener")]
++// All three interfaces are serialized by the same object server. UpdateDMABUF
++// refers to the current scanout and carries no buffer id, so parallel dispatch
++// could pair it with the wrong announcement.
++#[interface(name = "org.qemu.Display1.Listener", spawn = false)]
+ impl Listener {
+     #[zbus(property)]
+     fn interfaces(&self) -> Vec<String> {
+-        vec![LISTENER_MAP.to_owned()]
++        let mut interfaces = vec![LISTENER_MAP.to_owned()];
++        if self.gpu.is_some() {
++            interfaces.push(LISTENER_DMABUF2.to_owned());
++        }
++        interfaces
+     }
+ 
+     fn scanout(&self, width: u32, height: u32, stride: u32, pixman_format: u32, data: Vec<u8>) {
+         if let Ok(mut shared) = self.shared.lock() {
+-            shared.surface = Surface::new(width, height, stride, pixman_format, data);
+-            shared.dirty = true;
++            shared.set_cpu_surface(Surface::new(width, height, stride, pixman_format, data));
+         }
+         self.notify();
+     }
+@@ -76,7 +188,63 @@ impl Listener {
+         self.notify();
+     }
+ 
+-    fn disable(&self) {}
++    fn disable(&self) {
++        if let Ok(mut shared) = self.shared.lock() {
++            shared.set_cpu_surface(None);
++        }
++        self.notify();
++    }
++
++    #[zbus(name = "ScanoutDMABUF")]
++    #[allow(clippy::too_many_arguments)]
++    fn scanout_dmabuf(
++        &self,
++        handle: ZbusFd,
++        width: u32,
++        height: u32,
++        pitch: u32,
++        fourcc: u32,
++        modifier: u64,
++        y0_top: bool,
++    ) -> zbus::fdo::Result<()> {
++        let Some(gpu) = &self.gpu else {
++            return Err(zbus::fdo::Error::NotSupported("DMA-BUF scanouts are disabled".into()));
++        };
++        let scanout = DmaBuf {
++            file: Arc::new(handle.into()),
++            width,
++            height,
++            pitch,
++            offset: 0,
++            fourcc,
++            modifier,
++            y0_top,
++        };
++        accept_scanout(&self.shared, gpu, scanout)
++    }
++
++    #[zbus(name = "UpdateDMABUF")]
++    fn update_dmabuf(&self, _x: i32, _y: i32, w: i32, h: i32) -> zbus::fdo::Result<()> {
++        let Some(gpu) = &self.gpu else {
++            return Err(zbus::fdo::Error::NotSupported("DMA-BUF scanouts are disabled".into()));
++        };
++        if gpu.failed.load(Ordering::Acquire) || w <= 0 || h <= 0 {
++            return Ok(());
++        }
++        let input =
++            self.shared.lock().map_err(|_| gpu.fail("frame state lock poisoned".into()))?.scanout.clone();
++        let Some(input) = input else {
++            return Ok(());
++        };
++
++        // This method reply lets QEMU resume rendering into its source image.
++        // Leave the source exclusively readable until copy() confirms completion.
++        if let Some(slot) = gpu.copy(input)? {
++            self.shared.lock().map_err(|_| gpu.fail("frame state lock poisoned".into()))?.copied = Some(slot);
++            self.notify();
++        }
++        Ok(())
++    }
+ 
+     fn mouse_set(&self, _x: i32, _y: i32, on: i32) {
+         if let Ok(mut shared) = self.shared.lock() {
+@@ -109,12 +277,65 @@ impl Listener {
+     }
+ }
+ 
++struct Dmabuf2Listener {
++    shared: Arc<Mutex<Shared>>,
++    gpu: GpuTransport,
++}
++
++#[interface(name = "org.qemu.Display1.Listener.Unix.ScanoutDMABUF2", spawn = false)]
++impl Dmabuf2Listener {
++    #[zbus(name = "ScanoutDMABUF2")]
++    #[allow(clippy::too_many_arguments)]
++    fn scanout_dmabuf2(
++        &self,
++        handles: Vec<ZbusFd>,
++        x: u32,
++        y: u32,
++        width: u32,
++        height: u32,
++        offsets: Vec<u32>,
++        strides: Vec<u32>,
++        planes: u32,
++        fourcc: u32,
++        backing_width: u32,
++        backing_height: u32,
++        modifier: u64,
++        y0_top: bool,
++    ) -> zbus::fdo::Result<()> {
++        if x != 0 || y != 0 || width != backing_width || height != backing_height || planes != 1 {
++            return Err(self.gpu.fail("cropped or multi-plane DMA-BUF scanout".into()));
++        }
++        let [handle] = <[ZbusFd; 1]>::try_from(handles)
++            .map_err(|_| self.gpu.fail("unexpected DMA-BUF descriptor count".into()))?;
++        let ([offset], [pitch]) = (offsets.as_slice(), strides.as_slice()) else {
++            return Err(self.gpu.fail("unexpected DMA-BUF plane layout".into()));
++        };
++        let scanout = DmaBuf {
++            file: Arc::new(handle.into()),
++            width,
++            height,
++            pitch: *pitch,
++            offset: *offset,
++            fourcc,
++            modifier,
++            y0_top,
++        };
++        accept_scanout(&self.shared, &self.gpu, scanout)
++    }
++}
++
++fn accept_scanout(shared: &Mutex<Shared>, gpu: &GpuTransport, input: DmaBuf) -> zbus::fdo::Result<()> {
++    input.validate().map_err(|error| gpu.fail(error))?;
++    shared.lock().map_err(|_| gpu.fail("frame state lock poisoned".into()))?.set_gpu_surface(input);
++    Ok(())
++}
++
+ struct MapListener {
+     shared: Arc<Mutex<Shared>>,
+     wake: Option<calloop::ping::Ping>,
+ }
+ 
+-#[interface(name = "org.qemu.Display1.Listener.Unix.Map")]
++#[interface(name = "org.qemu.Display1.Listener.Unix.Map", spawn = false)]
+ impl MapListener {
+     fn scanout_map(
+         &self,
+@@ -127,8 +348,14 @@ impl MapListener {
+     ) {
+         let file: OwnedFd = handle.into();
+         if let Ok(mut shared) = self.shared.lock() {
+-            shared.surface = Surface::shared(width, height, stride, pixman_format, file, offset.into());
+-            shared.dirty = true;
++            shared.set_cpu_surface(Surface::shared(
++                width,
++                height,
++                stride,
++                pixman_format,
++                file,
++                offset.into(),
++            ));
+         }
+         if let Some(ping) = &self.wake {
+             ping.ping();
+@@ -136,7 +363,9 @@ impl MapListener {
+     }
+ 
+     fn update_map(&self, _x: i32, _y: i32, _w: i32, _h: i32) {
+-        if let Ok(mut shared) = self.shared.lock() {
++        if let Ok(mut shared) = self.shared.lock()
++            && shared.surface.is_some()
++        {
+             shared.dirty = true;
+         }
+         if let Some(ping) = &self.wake {
+@@ -187,9 +416,18 @@ fn attach_and_run(
+     shared: Arc<Mutex<Shared>>,
+     alive: Arc<AtomicBool>,
+     wake: Option<calloop::ping::Ping>,
++    gpu_setup: Option<(&Path, Arc<AtomicBool>)>,
+ ) -> io::Result<()> {
++    let (mut worker, transport) = if let Some((node, failed)) = gpu_setup {
++        let device = GpuDevice::new(node).map_err(io::Error::other)?;
++        let (requests, jobs) = sync_channel(1);
++        (Some((device, jobs)), Some(GpuTransport { requests, failed, wake: wake.clone() }))
++    } else {
++        (None, None)
++    };
+     let stream = UnixStream::connect(monitor)?;
+     stream.set_read_timeout(Some(ANSWER_TIME))?;
++    stream.set_write_timeout(Some(ANSWER_TIME))?;
+     let mut reader = BufReader::new(stream.try_clone()?);
+     read_capped_line(&mut reader, LONGEST_LINE)?;
+     let (ours, theirs) = pair()?;
+@@ -211,6 +449,7 @@ fn attach_and_run(
+     let control_stream = UnixStream::from(ours);
+     let control = zbus::blocking::connection::Builder::async_io_unix_stream(control_stream)
+         .p2p()
++        .method_timeout(ANSWER_TIME)
+         .build()
+         .map_err(io::Error::other)?;
+     let zfd = ZbusFd::from(listener_theirs);
+@@ -220,46 +459,112 @@ fn attach_and_run(
+         .map_err(io::Error::other)?;
+ 
+     let listener_stream = UnixStream::from(listener_ours);
+-    let _listener_conn = zbus::blocking::connection::Builder::async_io_unix_stream(listener_stream)
++    let mut listener = zbus::blocking::connection::Builder::async_io_unix_stream(listener_stream)
+         .p2p()
+-        .serve_at(LISTENER_PATH, Listener { shared: shared.clone(), wake: wake.clone() })
++        .serve_at(
++            LISTENER_PATH,
++            Listener { shared: shared.clone(), wake: wake.clone(), gpu: transport.clone() },
++        )
+         .map_err(io::Error::other)?
+-        .serve_at(LISTENER_PATH, MapListener { shared, wake })
+-        .map_err(io::Error::other)?
+-        .build()
++        .serve_at(LISTENER_PATH, MapListener { shared: shared.clone(), wake: wake.clone() })
+         .map_err(io::Error::other)?;
++    if let Some(gpu) = &transport {
++        listener = listener
++            .serve_at(LISTENER_PATH, Dmabuf2Listener { shared, gpu: gpu.clone() })
++            .map_err(io::Error::other)?;
++    }
++    let connection = listener.build().map_err(io::Error::other)?;
+     drop(control);
+-    while alive.load(Ordering::Relaxed) {
+-        thread::sleep(Duration::from_millis(50));
++    if let Some((device, jobs)) = &mut worker {
++        let Some(gpu) = transport else { unreachable!("GPU copy queue has a sender") };
++        run_copy_loop(device, jobs, &alive, &gpu.failed, &connection);
++    } else {
++        while alive.load(Ordering::Acquire) && !connection.is_closed() {
++            thread::sleep(WORKER_IDLE);
++        }
++    }
++    if connection.is_closed() {
++        return Ok(());
++    }
++    connection.close().map_err(io::Error::other)
++}
++
++fn run_copy_loop(
++    device: &mut GpuDevice,
++    jobs: &Receiver<CopyRequest>,
++    alive: &AtomicBool,
++    failed: &AtomicBool,
++    connection: &zbus::blocking::Connection,
++) {
++    while alive.load(Ordering::Acquire) && !failed.load(Ordering::Acquire) && !connection.is_closed() {
++        match jobs.recv_timeout(WORKER_IDLE) {
++            Ok(job) => job.run(device),
++            Err(RecvTimeoutError::Timeout) => {}
++            Err(RecvTimeoutError::Disconnected) => break,
++        }
+     }
+-    Ok(())
+ }
+ 
+ pub struct DbusFrames {
+     shared: Arc<Mutex<Shared>>,
+     alive: Arc<AtomicBool>,
++    gpu_failed: Arc<AtomicBool>,
+ }
+ 
+ impl DbusFrames {
+     pub fn connect(monitor: PathBuf, wake: Option<calloop::ping::Ping>) -> Self {
++        Self::connect_to(monitor, wake, None)
++    }
++
++    pub fn connect_gpu(monitor: PathBuf, wake: Option<calloop::ping::Ping>, node: PathBuf) -> Self {
++        Self::connect_to(monitor, wake, Some(node))
++    }
++
++    pub fn gpu_failed(&self) -> bool {
++        self.gpu_failed.load(Ordering::Acquire)
++    }
++
++    fn connect_to(monitor: PathBuf, wake: Option<calloop::ping::Ping>, node: Option<PathBuf>) -> Self {
+         let shared = Arc::new(Mutex::new(Shared::default()));
+         let alive = Arc::new(AtomicBool::new(true));
+-        let (s, a) = (shared.clone(), alive.clone());
+-        thread::spawn(move || {
+-            let _ = attach_and_run(&monitor, s, a.clone(), wake);
+-            a.store(false, Ordering::Relaxed);
++        let gpu_failed = Arc::new(AtomicBool::new(false));
++        let (s, a, failed, worker_wake) = (shared.clone(), alive.clone(), gpu_failed.clone(), wake.clone());
++        let wants_gpu = node.is_some();
++        let worker = thread::Builder::new().name("qemu-display".into()).spawn(move || {
++            let gpu_setup = node.as_deref().map(|node| (node, failed.clone()));
++            let outcome = attach_and_run(&monitor, s, a.clone(), worker_wake.clone(), gpu_setup);
++            if let Err(error) = outcome
++                && wants_gpu
++                && a.load(Ordering::Acquire)
++            {
++                mark_gpu_failed(&failed, worker_wake.as_ref(), &error.to_string());
++            }
++            a.store(false, Ordering::Release);
++            if let Some(ping) = worker_wake {
++                ping.ping();
++            }
+         });
+-        Self { shared, alive }
++        if let Err(error) = worker {
++            alive.store(false, Ordering::Release);
++            if wants_gpu {
++                mark_gpu_failed(&gpu_failed, wake.as_ref(), &error.to_string());
++            }
++        }
++        Self { shared, alive, gpu_failed }
+     }
+ }
+ 
+ impl Drop for DbusFrames {
+     fn drop(&mut self) {
+-        self.alive.store(false, Ordering::Relaxed);
++        self.alive.store(false, Ordering::Release);
+     }
+ }
+ 
+ impl FrameSource for DbusFrames {
++    fn newest_slot(&mut self) -> Option<SlotFrame> {
++        self.shared.lock().ok()?.copied.take()
++    }
++
+     fn newest_cpu(&mut self) -> Option<CpuFrame> {
+         let mut shared = self.shared.lock().ok()?;
+         if !std::mem::take(&mut shared.dirty) {
+@@ -279,7 +584,7 @@ impl FrameSource for DbusFrames {
+     }
+ 
+     fn alive(&self) -> bool {
+-        self.alive.load(Ordering::Relaxed)
++        self.alive.load(Ordering::Acquire)
+     }
+ 
+     fn take_cursor_update(&mut self) -> Option<CursorUpdate> {
+@@ -294,3 +599,54 @@ impl FrameSource for DbusFrames {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn update_reply_waits_for_the_copy_and_v2_has_the_qemu_wire_signature() {
++        use rustix::fs::{MemfdFlags, memfd_create};
++        use zbus::object_server::Interface;
++
++        let (requests, jobs) = sync_channel(1);
++        let gpu = GpuTransport { requests, failed: Arc::new(AtomicBool::new(false)), wake: None };
++        let shared = Arc::new(Mutex::new(Shared::default()));
++        let mut xml = String::new();
++        let v2 = Dmabuf2Listener { shared: shared.clone(), gpu: gpu.clone() };
++        v2.introspect_to_writer(&mut xml, 0);
++        let method =
++            xml.split_once("<method name=\"ScanoutDMABUF2\">").unwrap().1.split_once("</method>").unwrap().0;
++        let types = method
++            .split("type=\"")
++            .skip(1)
++            .map(|attribute| attribute.split_once('"').unwrap().0)
++            .collect::<Vec<_>>();
++        assert_eq!(types, ["ah", "u", "u", "u", "u", "au", "au", "u", "u", "u", "u", "t", "b"]);
++        assert!(!v2.spawn_tasks_for_methods());
++
++        let file = memfd_create("copy-reply-fixture", MemfdFlags::CLOEXEC).unwrap();
++        shared.lock().unwrap().set_gpu_surface(DmaBuf {
++            file: Arc::new(file),
++            width: 1,
++            height: 1,
++            pitch: 4,
++            offset: 0,
++            fourcc: u32::from_le_bytes(*b"AB24"),
++            modifier: 0,
++            y0_top: true,
++        });
++        let listener = Listener { shared, wake: None, gpu: Some(gpu) };
++        let (reply, completed) = sync_channel(1);
++        thread::scope(|scope| {
++            scope.spawn(move || reply.send(listener.update_dmabuf(0, 0, 1, 1)).unwrap());
++            let job = jobs.recv_timeout(Duration::from_secs(1)).unwrap();
++            assert!(matches!(
++                completed.recv_timeout(Duration::from_millis(20)),
++                Err(RecvTimeoutError::Timeout)
++            ));
++            job.result.send(Ok(None)).unwrap();
++            completed.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
++        });
++    }
++}
+diff --git a/linux/screen/src/frames/gpu_copy.rs b/linux/screen/src/frames/gpu_copy.rs
+new file mode 100644
+index 0000000..ec67c61
+--- /dev/null
++++ b/linux/screen/src/frames/gpu_copy.rs
+@@ -0,0 +1,585 @@
++//! Copies each QEMU scanout into a viewer-owned DMA buffer before the producer can reuse it.
++
++use super::SlotFrame;
++use super::ring::{file_size, is_dmabuf};
++use glow::HasContext;
++use guesthouse_frame_socket::{Colour, Descriptor, Format};
++use khronos_egl as egl;
++use libloading::Library;
++use std::collections::VecDeque;
++use std::ffi::c_void;
++use std::fs::{File, OpenOptions};
++use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
++use std::path::Path;
++use std::ptr::{self, NonNull};
++use std::rc::Rc;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
++
++const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
++const ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
++const XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
++const ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
++const GBM_RENDERING: u32 = 1 << 2;
++const GBM_LINEAR: u32 = 1 << 4;
++const EGL_PLATFORM_GBM_KHR: egl::Enum = 0x31d7;
++const EGL_LINUX_DMA_BUF_EXT: egl::Enum = 0x3270;
++const EGL_LINUX_DRM_FOURCC_EXT: egl::Attrib = 0x3271;
++const EGL_DMA_BUF_PLANE0_FD_EXT: egl::Attrib = 0x3272;
++const EGL_DMA_BUF_PLANE0_OFFSET_EXT: egl::Attrib = 0x3273;
++const EGL_DMA_BUF_PLANE0_PITCH_EXT: egl::Attrib = 0x3274;
++const EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT: egl::Attrib = 0x3443;
++const EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT: egl::Attrib = 0x3444;
++// Linux UAPI _IOWR('b', 2, struct dma_buf_export_sync_file), valid on the Linux x86-64 viewer.
++const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: libc::c_ulong = 0xc0086202;
++const DMA_BUF_SYNC_READ: u32 = 1;
++const MAX_PIXELS: u64 = 16 * 1024 * 1024;
++const SLOT_COUNT: usize = 3;
++const SOURCE_CACHE: usize = 4;
++const COPY_WAIT_NS: i32 = 250_000_000;
++static NEXT_GENERATION: AtomicU32 = AtomicU32::new(1);
++
++pub(super) struct DmaBuf {
++    pub file: Arc<OwnedFd>,
++    pub width: u32,
++    pub height: u32,
++    pub pitch: u32,
++    pub offset: u32,
++    pub fourcc: u32,
++    pub modifier: u64,
++    pub y0_top: bool,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct ImageKey {
++    dev: u64,
++    inode: u64,
++    width: u32,
++    height: u32,
++    pitch: u32,
++    offset: u32,
++    fourcc: u32,
++    modifier: u64,
++}
++
++impl DmaBuf {
++    pub fn validate(&self) -> Result<(), String> {
++        let end = input_end(self.width, self.height, self.pitch, self.offset, self.fourcc, self.modifier)
++            .ok_or("unsupported QEMU DMA buffer format or plane bounds")?;
++        if !is_dmabuf(&self.file) || file_size(&*self.file).is_none_or(|size| size < end) {
++            return Err("scanout descriptor does not contain the declared DMA buffer image".into());
++        }
++        Ok(())
++    }
++
++    fn key(&self) -> Result<ImageKey, String> {
++        let stat = rustix::fs::fstat(&*self.file).map_err(|error| error.to_string())?;
++        Ok(ImageKey {
++            dev: stat.st_dev,
++            inode: stat.st_ino,
++            width: self.width,
++            height: self.height,
++            pitch: self.pitch,
++            offset: self.offset,
++            fourcc: self.fourcc,
++            modifier: self.modifier,
++        })
++    }
++
++    fn descriptor(&self) -> Descriptor {
++        Descriptor {
++            width: self.width,
++            height: self.height,
++            stride: self.pitch,
++            offset: self.offset.into(),
++            format: Format { fourcc: self.fourcc, modifier: self.modifier },
++            colour: Colour::SRGB,
++        }
++    }
++
++    fn wait_for_producer(&self) -> Result<(), String> {
++        #[repr(C)]
++        struct Export {
++            flags: u32,
++            fd: libc::c_int,
++        }
++        let mut export = Export { flags: DMA_BUF_SYNC_READ, fd: -1 };
++        // SAFETY: Linux borrows this DMA fd and writes a new sync_file fd to the UAPI struct.
++        let result =
++            unsafe { libc::ioctl(self.file.as_raw_fd(), DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &mut export) };
++        if result != 0 || export.fd < 0 {
++            return Err(format!("cannot export QEMU DMA buffer fence: {}", std::io::Error::last_os_error()));
++        }
++        // SAFETY: The successful ioctl created a distinct, owned sync_file fd.
++        let fence = unsafe { OwnedFd::from_raw_fd(export.fd) };
++        let mut status = libc::pollfd { fd: fence.as_raw_fd(), events: libc::POLLIN, revents: 0 };
++        // SAFETY: A single valid pollfd is writable for the duration of this bounded poll.
++        let result = unsafe { libc::poll(&mut status, 1, COPY_WAIT_NS / 1_000_000) };
++        if result != 1 || status.revents != libc::POLLIN {
++            return Err("QEMU DMA buffer producer fence did not signal cleanly".into());
++        }
++        Ok(())
++    }
++}
++
++fn input_end(width: u32, height: u32, pitch: u32, offset: u32, fourcc: u32, modifier: u64) -> Option<u64> {
++    let sides = 1..=8192;
++    let row = width.checked_mul(4)?;
++    if !sides.contains(&width)
++        || !sides.contains(&height)
++        || u64::from(width) * u64::from(height) > MAX_PIXELS
++        || row > pitch
++        || modifier != 0
++        || !matches!(fourcc, XRGB8888 | ARGB8888 | XBGR8888 | ABGR8888)
++    {
++        return None;
++    }
++    Some(u64::from(offset) + u64::from(pitch) * u64::from(height - 1) + u64::from(row))
++}
++
++type GbmCreate = unsafe extern "C" fn(libc::c_int) -> *mut c_void;
++type GbmDestroy = unsafe extern "C" fn(*mut c_void);
++type BoCreate = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32) -> *mut c_void;
++type BoFd = unsafe extern "C" fn(*mut c_void) -> libc::c_int;
++type BoStride = unsafe extern "C" fn(*mut c_void) -> u32;
++type BoModifier = unsafe extern "C" fn(*mut c_void) -> u64;
++type ImageTarget = unsafe extern "system" fn(u32, *mut c_void);
++
++struct Gbm {
++    device: NonNull<c_void>,
++    destroy_device: GbmDestroy,
++    create_bo: BoCreate,
++    destroy_bo: GbmDestroy,
++    bo_fd: BoFd,
++    bo_pitch: BoStride,
++    bo_modifier: BoModifier,
++    _library: Library,
++    _file: File,
++}
++
++impl Gbm {
++    fn new(node: &Path) -> Result<Self, String> {
++        let file = OpenOptions::new().read(true).write(true).open(node).map_err(|e| e.to_string())?;
++        // SAFETY: Load the system GBM ABI and retain it until every owned GBM object is destroyed.
++        unsafe {
++            let lib = Library::new("libgbm.so.1").map_err(|e| e.to_string())?;
++            let symbol_error = |e: libloading::Error| e.to_string();
++            let create_device = *lib.get::<GbmCreate>(b"gbm_create_device\0").map_err(symbol_error)?;
++            let destroy_device = *lib.get::<GbmDestroy>(b"gbm_device_destroy\0").map_err(symbol_error)?;
++            let create_bo = *lib.get::<BoCreate>(b"gbm_bo_create\0").map_err(symbol_error)?;
++            let destroy_bo = *lib.get::<GbmDestroy>(b"gbm_bo_destroy\0").map_err(symbol_error)?;
++            let bo_fd = *lib.get::<BoFd>(b"gbm_bo_get_fd\0").map_err(symbol_error)?;
++            let bo_pitch = *lib.get::<BoStride>(b"gbm_bo_get_stride\0").map_err(symbol_error)?;
++            let bo_modifier = *lib.get::<BoModifier>(b"gbm_bo_get_modifier\0").map_err(symbol_error)?;
++            let device = NonNull::new(create_device(file.as_raw_fd())).ok_or("cannot open GBM device")?;
++            Ok(Self {
++                device,
++                destroy_device,
++                create_bo,
++                destroy_bo,
++                bo_fd,
++                bo_pitch,
++                bo_modifier,
++                _library: lib,
++                _file: file,
++            })
++        }
++    }
++
++    fn output(&self, width: u32, height: u32) -> Result<DmaBuf, String> {
++        // SAFETY: GBM owns the returned buffer object and gives us a distinct fd on export.
++        unsafe {
++            let bo = NonNull::new((self.create_bo)(
++                self.device.as_ptr(),
++                width,
++                height,
++                XRGB8888,
++                GBM_RENDERING | GBM_LINEAR,
++            ))
++            .ok_or("cannot allocate a renderable linear GBM buffer")?;
++            let pitch = (self.bo_pitch)(bo.as_ptr());
++            let modifier = (self.bo_modifier)(bo.as_ptr());
++            let fd = (self.bo_fd)(bo.as_ptr());
++            (self.destroy_bo)(bo.as_ptr());
++            if fd < 0 {
++                return Err("cannot export GBM output".into());
++            }
++            let file = Arc::new(OwnedFd::from_raw_fd(fd));
++            if modifier != 0 {
++                return Err("GBM output is not linear".into());
++            }
++            Ok(DmaBuf { file, width, height, pitch, offset: 0, fourcc: XRGB8888, modifier, y0_top: true })
++        }
++    }
++}
++
++impl Drop for Gbm {
++    fn drop(&mut self) {
++        // SAFETY: The device was created once and the library and file are still live.
++        unsafe { (self.destroy_device)(self.device.as_ptr()) }
++    }
++}
++
++struct Egl {
++    api: egl::DynamicInstance<egl::EGL1_5>,
++    display: egl::Display,
++    context: Option<egl::Context>,
++    gbm: Gbm,
++}
++
++impl Drop for Egl {
++    fn drop(&mut self) {
++        if let Some(context) = self.context {
++            let _ = self.api.make_current(self.display, None, None, None);
++            let _ = self.api.destroy_context(self.display, context);
++        }
++        let _ = self.api.terminate(self.display);
++    }
++}
++
++struct Image {
++    gl: Rc<glow::Context>,
++    texture: glow::Texture,
++    fbo: glow::Framebuffer,
++}
++
++impl Drop for Image {
++    fn drop(&mut self) {
++        // SAFETY: Images are dropped on the single worker thread before its EGL context.
++        unsafe {
++            self.gl.delete_framebuffer(self.fbo);
++            self.gl.delete_texture(self.texture);
++        }
++    }
++}
++
++struct SourceImage {
++    key: ImageKey,
++    image: Image,
++    // Keep an fd alive as long as its inode is a cache key.
++    _file: Arc<OwnedFd>,
++}
++
++struct OutputSlot {
++    buffer: DmaBuf,
++    image: Image,
++    busy: Arc<AtomicBool>,
++}
++
++pub(super) struct GpuDevice {
++    sources: VecDeque<SourceImage>,
++    outputs: Vec<OutputSlot>,
++    dimensions: (u32, u32),
++    generation: u32,
++    image_target: ImageTarget,
++    gl: Rc<glow::Context>,
++    egl: Egl,
++}
++
++impl GpuDevice {
++    pub fn new(node: &Path) -> Result<Self, String> {
++        let gbm = Gbm::new(node)?;
++        let egl_error = |e: egl::Error| format!("EGL: {e:?}");
++        // SAFETY: The system EGL ABI and valid GBM display handle are held by Egl.
++        let api =
++            unsafe { egl::DynamicInstance::<egl::EGL1_5>::load_required() }.map_err(|e| e.to_string())?;
++        let display = unsafe {
++            api.get_platform_display(EGL_PLATFORM_GBM_KHR, gbm.device.as_ptr(), &[egl::ATTRIB_NONE])
++        }
++        .map_err(egl_error)?;
++        api.initialize(display).map_err(egl_error)?;
++        let mut egl = Egl { api, display, context: None, gbm };
++        let extensions =
++            egl.api.query_string(Some(display), egl::EXTENSIONS).map_err(egl_error)?.to_string_lossy();
++        for extension in [
++            "EGL_EXT_image_dma_buf_import",
++            "EGL_EXT_image_dma_buf_import_modifiers",
++            "EGL_KHR_surfaceless_context",
++        ] {
++            if !extensions.split_ascii_whitespace().any(|entry| entry == extension) {
++                return Err(format!("required EGL extension {extension} is unavailable"));
++            }
++        }
++        egl.api.bind_api(egl::OPENGL_ES_API).map_err(egl_error)?;
++        let config = egl
++            .api
++            .choose_first_config(
++                display,
++                &[
++                    egl::RENDERABLE_TYPE,
++                    egl::OPENGL_ES3_BIT,
++                    egl::RED_SIZE,
++                    8,
++                    egl::GREEN_SIZE,
++                    8,
++                    egl::BLUE_SIZE,
++                    8,
++                    egl::NONE,
++                ],
++            )
++            .map_err(egl_error)?
++            .ok_or("EGL has no OpenGL ES 3 configuration")?;
++        let context = egl
++            .api
++            .create_context(display, config, None, &[egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE])
++            .map_err(egl_error)?;
++        egl.context = Some(context);
++        egl.api.make_current(display, None, None, Some(context)).map_err(egl_error)?;
++        let image_target = egl
++            .api
++            .get_proc_address("glEGLImageTargetTexture2DOES")
++            .ok_or("EGL images are unavailable in OpenGL ES")?;
++        // SAFETY: EGL resolved the Khronos GL function with the declared signature. GL is current.
++        let image_target = unsafe { std::mem::transmute::<extern "system" fn(), ImageTarget>(image_target) };
++        let gl = Rc::new(unsafe {
++            glow::Context::from_loader_function(|name| {
++                egl.api.get_proc_address(name).map_or(ptr::null(), |function| function as *const c_void)
++            })
++        });
++        if !gl.supported_extensions().contains("GL_OES_EGL_image") {
++            return Err("OpenGL ES lacks GL_OES_EGL_image".into());
++        }
++        let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
++        if ["llvmpipe", "softpipe", "swrast"].iter().any(|name| renderer.contains(name)) {
++            return Err(format!("software GL renderer {renderer}"));
++        }
++        eprintln!("QEMU DMA buffer copy via {renderer}");
++        Ok(Self {
++            egl,
++            gl,
++            image_target,
++            sources: VecDeque::new(),
++            outputs: Vec::new(),
++            dimensions: (0, 0),
++            generation: 0,
++        })
++    }
++
++    fn import(&self, buffer: &DmaBuf) -> Result<Image, String> {
++        let attrs = [
++            egl::WIDTH as egl::Attrib,
++            buffer.width as egl::Attrib,
++            egl::HEIGHT as egl::Attrib,
++            buffer.height as egl::Attrib,
++            EGL_LINUX_DRM_FOURCC_EXT,
++            buffer.fourcc as egl::Attrib,
++            EGL_DMA_BUF_PLANE0_FD_EXT,
++            buffer.file.as_raw_fd() as egl::Attrib,
++            EGL_DMA_BUF_PLANE0_OFFSET_EXT,
++            buffer.offset as egl::Attrib,
++            EGL_DMA_BUF_PLANE0_PITCH_EXT,
++            buffer.pitch as egl::Attrib,
++            EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
++            buffer.modifier as u32 as egl::Attrib,
++            EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
++            (buffer.modifier >> 32) as egl::Attrib,
++            egl::ATTRIB_NONE,
++        ];
++        // SAFETY: EGL_LINUX_DMA_BUF_EXT requires a null context and client buffer. EGL
++        // borrows the fd from attributes and the live GL context uses the same display.
++        unsafe {
++            let gl = &self.gl;
++            let texture = gl.create_texture()?;
++            let fbo = match gl.create_framebuffer() {
++                Ok(fbo) => fbo,
++                Err(error) => {
++                    gl.delete_texture(texture);
++                    return Err(error);
++                }
++            };
++            let image = Image { gl: gl.clone(), texture, fbo };
++            let imported = self
++                .egl
++                .api
++                .create_image(
++                    self.egl.display,
++                    egl::Context::from_ptr(ptr::null_mut()),
++                    EGL_LINUX_DMA_BUF_EXT,
++                    egl::ClientBuffer::from_ptr(ptr::null_mut()),
++                    &attrs,
++                )
++                .map_err(|error| format!("cannot import DMA buffer into EGL: {error:?}"))?;
++            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
++            (self.image_target)(glow::TEXTURE_2D, imported.as_ptr());
++            self.egl
++                .api
++                .destroy_image(self.egl.display, imported)
++                .map_err(|e| format!("EGL image cleanup: {e:?}"))?;
++            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
++            gl.framebuffer_texture_2d(
++                glow::FRAMEBUFFER,
++                glow::COLOR_ATTACHMENT0,
++                glow::TEXTURE_2D,
++                Some(texture),
++                0,
++            );
++            let complete = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
++            let error = gl.get_error();
++            if !complete || error != glow::NO_ERROR {
++                return Err(format!("DMA buffer framebuffer is incomplete (GL {error:#x})"));
++            }
++            Ok(image)
++        }
++    }
++
++    pub fn copy(&mut self, input: &DmaBuf) -> Result<Option<SlotFrame>, String> {
++        let key = input.key()?;
++        if self.dimensions != (input.width, input.height) {
++            self.outputs.clear();
++            self.dimensions = (input.width, input.height);
++            self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
++        }
++        let available = self.outputs.iter().position(|slot| !slot.busy.load(Ordering::Acquire));
++        let index = if let Some(index) = available {
++            index
++        } else if self.outputs.len() < SLOT_COUNT {
++            let buffer = self.egl.gbm.output(input.width, input.height)?;
++            buffer.validate()?;
++            let image = self.import(&buffer)?;
++            let index = self.outputs.len();
++            self.outputs.push(OutputSlot { buffer, image, busy: Arc::new(AtomicBool::new(false)) });
++            index
++        } else {
++            return Ok(None);
++        };
++        input.wait_for_producer()?;
++        let source = if let Some(index) = self.sources.iter().position(|entry| entry.key == key) {
++            self.sources.remove(index).expect("source image is cached")
++        } else {
++            let image = self.import(input)?;
++            SourceImage { key, image, _file: input.file.clone() }
++        };
++        let target = &self.outputs[index];
++        let (width, height) = (input.width as i32, input.height as i32);
++        let (start_y, end_y) = if input.y0_top { (0, height) } else { (height, 0) };
++        // SAFETY: Both framebuffers hold validated colour images in the worker's context.
++        // Keep QEMU's read lease until the copy completes, before publishing our own slot.
++        unsafe {
++            let gl = &self.gl;
++            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(source.image.fbo));
++            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(target.image.fbo));
++            gl.blit_framebuffer(
++                0,
++                start_y,
++                width,
++                end_y,
++                0,
++                0,
++                width,
++                height,
++                glow::COLOR_BUFFER_BIT,
++                glow::NEAREST,
++            );
++            let completion = match gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) {
++                Ok(fence) => {
++                    let status = gl.client_wait_sync(fence, glow::SYNC_FLUSH_COMMANDS_BIT, COPY_WAIT_NS);
++                    gl.delete_sync(fence);
++                    matches!(status, glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED)
++                }
++                Err(_) => false,
++            };
++            if !completion {
++                gl.finish();
++                return Err("QEMU DMA buffer copy fence did not complete in time".into());
++            }
++            let error = gl.get_error();
++            if error != glow::NO_ERROR {
++                return Err(format!("OpenGL ES DMA buffer copy failed (GL {error:#x})"));
++            }
++        }
++        self.sources.push_back(source);
++        if self.sources.len() > SOURCE_CACHE {
++            self.sources.pop_front();
++        }
++        target.busy.store(true, Ordering::Release);
++        let release = target.busy.clone();
++        Ok(Some(SlotFrame::new(
++            target.buffer.file.clone(),
++            target.buffer.descriptor(),
++            self.generation,
++            index as u32,
++            None,
++            Box::new(move || release.store(false, Ordering::Release)),
++        )))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn bounds_linear_rgb_scanouts() {
++        assert_eq!(input_end(1920, 1080, 7680, 64, ABGR8888, 0), Some(8_294_464));
++        assert_eq!(input_end(1920, 1080, 7679, 0, ABGR8888, 0), None);
++        assert_eq!(input_end(1920, 0, 7680, 0, ABGR8888, 0), None);
++        assert_eq!(input_end(8192, 8192, 32768, 0, ABGR8888, 0), None);
++        assert_eq!(input_end(1920, 1080, 7680, 0, ABGR8888, 1), None);
++        assert_eq!(input_end(1920, 1080, 7680, 0, u32::from_le_bytes(*b"NV12"), 0), None);
++    }
++
++    #[test]
++    #[ignore = "requires an accelerated GBM render node and explicit opt-in"]
++    fn copies_and_flips_real_gpu_pixels_and_reuses_released_slots() {
++        let node = std::env::var_os("TAPSHIFT_RENDER_NODE").expect("set the DRM render node to test");
++        let mut gpu = GpuDevice::new(Path::new(&node)).unwrap();
++        let mut input = gpu.egl.gbm.output(64, 32).unwrap();
++        input.validate().unwrap();
++        let source = gpu.import(&input).unwrap();
++        // SAFETY: The test uses the same worker's current EGL context and imported FBOs.
++        unsafe {
++            let gl = &gpu.gl;
++            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(source.fbo));
++            gl.clear_color(1.0, 0.0, 0.0, 1.0);
++            gl.clear(glow::COLOR_BUFFER_BIT);
++            gl.enable(glow::SCISSOR_TEST);
++            gl.scissor(0, 0, 64, 16);
++            gl.clear_color(0.0, 0.0, 1.0, 1.0);
++            gl.clear(glow::COLOR_BUFFER_BIT);
++            gl.disable(glow::SCISSOR_TEST);
++            gl.flush();
++        }
++        let first = gpu.copy(&input).unwrap().unwrap();
++        input.y0_top = false;
++        let flipped = gpu.copy(&input).unwrap().unwrap();
++        let third = gpu.copy(&input).unwrap().unwrap();
++        assert!(gpu.copy(&input).unwrap().is_none());
++        let pixels = |index: u32| {
++            let mut first = [0; 4];
++            let mut last = [0; 4];
++            // SAFETY: The output slot is owned by this test, after a completed copy fence.
++            unsafe {
++                let gl = &gpu.gl;
++                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(gpu.outputs[index as usize].image.fbo));
++                gl.read_pixels(
++                    24,
++                    4,
++                    1,
++                    1,
++                    glow::RGBA,
++                    glow::UNSIGNED_BYTE,
++                    glow::PixelPackData::Slice(Some(&mut first)),
++                );
++                gl.read_pixels(
++                    24,
++                    28,
++                    1,
++                    1,
++                    glow::RGBA,
++                    glow::UNSIGNED_BYTE,
++                    glow::PixelPackData::Slice(Some(&mut last)),
++                );
++                assert_eq!(gl.get_error(), glow::NO_ERROR);
++            }
++            (first, last)
++        };
++        let red = [255, 0, 0, 255];
++        let blue = [0, 0, 255, 255];
++        assert_eq!(pixels(first.slot), (blue, red));
++        assert_eq!(pixels(flipped.slot), (red, blue));
++        let reusable = first.slot;
++        drop(first);
++        assert_eq!(gpu.copy(&input).unwrap().unwrap().slot, reusable);
++        drop(third);
++    }
++}
+diff --git a/linux/screen/src/frames/mod.rs b/linux/screen/src/frames/mod.rs
+index 1197719..11ce747 100644
+--- a/linux/screen/src/frames/mod.rs
++++ b/linux/screen/src/frames/mod.rs
+@@ -7,6 +7,7 @@ pub mod display_surface;
+ pub mod dmabuf_feedback;
+ pub mod forwarded_frames;
+ pub mod guest_cursor;
++pub mod gpu_copy;
+ pub mod ring;
+ pub mod screen_frame;
+ pub mod slot_hold;
+diff --git a/linux/screen/src/session/mod.rs b/linux/screen/src/session/mod.rs
+index caa586c..d354d54 100644
+--- a/linux/screen/src/session/mod.rs
++++ b/linux/screen/src/session/mod.rs
+@@ -43,7 +43,7 @@ use guesthouse_frame_socket::Format;
+ use guesthouse_remote_view_core::wording::only_notice;
+ use serde_json::{Value, json};
+ use std::collections::BTreeSet;
+-use std::path::PathBuf;
++use std::path::{Path, PathBuf};
+ use std::sync::Arc;
+ use std::thread;
+ use std::time::{Duration, Instant};
+@@ -129,6 +129,8 @@ pub struct ScreenSession {
+     pub gpu_socket: Option<SocketFrames>,
+     pub forwarded_frames: Option<ForwardedFrames>,
+     pub qemu_display: Option<DbusFrames>,
++    pub qemu_gpu_active: bool,
++    qemu_gpu_disabled: bool,
+     pub guest_input: Option<Guest>,
+     pub guest_tablet_primed: bool,
+     pub forwarded_input: Option<ForwardedInput>,
+@@ -237,6 +239,8 @@ impl ScreenSession {
+             gpu_socket: None,
+             forwarded_frames: None,
+             qemu_display: None,
++            qemu_gpu_active: false,
++            qemu_gpu_disabled: false,
+             guest_input: None,
+             guest_tablet_primed: false,
+             forwarded_input: None,
+@@ -305,7 +309,7 @@ impl ScreenSession {
+     }
+ 
+     /// Connects or checks guest QMP input, forwarded input, and QEMU D-Bus display.
+-    pub fn follow_guest(&mut self, qemu_wake: Option<calloop::ping::Ping>) {
++    pub fn follow_guest(&mut self, qemu_wake: Option<calloop::ping::Ping>, qemu_gpu: Option<&Path>) {
+         if self.guest_input.as_ref().is_some_and(|g| !g.alive()) {
+             self.guest_input = None;
+             self.guest_tablet_primed = false;
+@@ -346,18 +350,39 @@ impl ScreenSession {
+         if self.route == FrameRoute::QemuDisplay
+             || (self.gpu_socket.is_none() && self.forwarded_frames.is_none())
+         {
++            if self.qemu_display.as_ref().is_some_and(DbusFrames::gpu_failed) {
++                self.disable_qemu_gpu("DMA buffer copy unavailable");
++            }
+             if self.qemu_display.as_ref().is_some_and(|q| !q.alive()) {
+                 self.qemu_display = None;
+             }
+             if self.qemu_display.is_none() {
+                 let path = self.run_folder.join(DISPLAY_SOCKET);
+                 if path.exists() {
+-                    self.qemu_display = Some(DbusFrames::connect(path, qemu_wake));
++                    self.qemu_display = Some(match qemu_gpu.filter(|_| !self.qemu_gpu_disabled) {
++                        Some(node) => {
++                            self.qemu_gpu_active = true;
++                            DbusFrames::connect_gpu(path, qemu_wake, node.to_owned())
++                        }
++                        None => {
++                            self.qemu_gpu_active = false;
++                            DbusFrames::connect(path, qemu_wake)
++                        }
++                    });
+                 }
+             }
+         }
+     }
+ 
++    pub fn disable_qemu_gpu(&mut self, reason: &str) {
++        if self.qemu_gpu_active {
++            self.log(&format!("QEMU display: {reason}; switching to shared memory"));
++            self.qemu_display = None;
++            self.qemu_gpu_active = false;
++            self.qemu_gpu_disabled = true;
++        }
++    }
++
+     /// Attempts to connect `SocketFrames` if `route == FrameSocket` and not yet connected.
+     /// Returns `true` if a new connection was just established (caller should register its fd on calloop).
+     #[allow(clippy::too_many_arguments)]
+diff --git a/linux/screen/src/wayland/dispatch.rs b/linux/screen/src/wayland/dispatch.rs
+index 85ce19c..d692425 100644
+--- a/linux/screen/src/wayland/dispatch.rs
++++ b/linux/screen/src/wayland/dispatch.rs
+@@ -737,9 +737,15 @@ impl Dispatch<ZwpLinuxBufferParamsV1, BufferParamTag> for WaylandScreen {
+         _: &Connection,
+         qh: &QueueHandle<Self>,
+     ) {
+-        if let Some(own) = &mut state.own_surface
++        if let (Some(own), Some(compositor)) = (&mut state.own_surface, &state.compositor)
+             && own.on_dmabuf_params_event(params, *tag, event)
+-            && own.commit_pending(state.presentation.as_ref(), &state.colour, state.active_output, qh)
++            && own.commit_pending(
++                compositor,
++                state.presentation.as_ref(),
++                &state.colour,
++                state.active_output,
++                qh,
++            )
+         {
+             if own.take_parent_commit()
+                 && let Some(surf) = &state.surface
+diff --git a/linux/screen/src/wayland/mod.rs b/linux/screen/src/wayland/mod.rs
+index df745a7..a83eb21 100644
+--- a/linux/screen/src/wayland/mod.rs
++++ b/linux/screen/src/wayland/mod.rs
+@@ -13,11 +13,11 @@ pub mod shm_pool;
+ 
+ use crate::bar_paint::Painter;
+ use crate::frames::screen_frame::{Placement, fit_picture};
+-use crate::frames::{CursorUpdate, FrameSource, SlotFrame};
++use crate::frames::{CursorUpdate, FrameRoute, FrameSource, SlotFrame};
+ use crate::gpu_reset;
+ use crate::session::ScreenSession;
+ use crate::session::files_worker::FileEvent;
+-use crate::vulkan::offload::is_cross_gpu;
++use crate::vulkan::offload::{drm_nodes_for_pci, is_cross_gpu};
+ use crate::vulkan::{PresentError, SurfaceTarget, VulkanPresenter};
+ use calloop::generic::Generic;
+ use calloop::signals::{Signal, Signals};
+@@ -34,6 +34,7 @@ use overlays::OverlayLayers;
+ use own_surface::{OwnSurface, OwnSurfaceGlobals};
+ use shm_pool::ShmPool;
+ use std::collections::HashMap;
++use std::path::PathBuf;
+ use std::time::{Duration, Instant};
+ use wayland_client::protocol::{
+     wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_data_device_manager::WlDataDeviceManager,
+@@ -529,6 +530,9 @@ impl WaylandScreen {
+             self.session.bar.menu_open = false;
+         }
+         self.painter.layout_bar(&mut self.session.bar, self.width as f32);
++        if let Some(window) = &self.xdg_surface {
++            window.set_window_geometry(0, 0, self.width, self.height);
++        }
+ 
+         if let (Some(surf), Some(buf)) = (&self.surface, &self.parent_black_buf)
+             && !self.use_vulkan
+@@ -605,7 +609,24 @@ impl WaylandScreen {
+     }
+ 
+     fn ensure_sources(&mut self) {
+-        self.session.follow_guest(Some(self.qemu_ping.clone()));
++        let render = if self.session.machine.android()
++            && self.session.route == FrameRoute::QemuDisplay
++            && self.dmabuf.is_some()
++            && self.session.qemu_display.as_ref().is_none_or(|q| !q.alive())
++            && !std::env::var_os("TAPSHIFT_QEMU_SHARED_MEMORY").is_some_and(|value| value == "1")
++        {
++            self.qemu_render_node()
++        } else {
++            None
++        };
++        let used_qemu_gpu = self.session.qemu_gpu_active;
++        self.session.follow_guest(Some(self.qemu_ping.clone()), render.as_deref());
++        if used_qemu_gpu
++            && !self.session.qemu_gpu_active
++            && let Some(own) = &mut self.own_surface
++        {
++            own.retire_qemu_buffers();
++        }
+         let peak = self.colour.peak_nits_for(self.active_output);
+         let offered = self
+             .own_surface
+@@ -635,6 +656,24 @@ impl WaylandScreen {
+         }
+     }
+ 
++    fn qemu_render_node(&self) -> Option<PathBuf> {
++        let pci = &self.session.guest_card_pci;
++        let compositor_device = self.own_surface.as_ref().and_then(|surface| surface.feedback_main_device);
++        if let Some((226, minor)) = drm_nodes_for_pci(pci).and_then(|nodes| nodes.render) {
++            if is_cross_gpu(pci, compositor_device) {
++                return None;
++            }
++            return Some(PathBuf::from(format!("/dev/dri/renderD{minor}")));
++        }
++        // QEMU and the compositor pick the same render device on a single-GPU system.
++        let mut nodes = std::fs::read_dir("/dev/dri")
++            .ok()?
++            .filter_map(Result::ok)
++            .filter(|entry| entry.file_name().to_string_lossy().starts_with("renderD"));
++        let node = nodes.next()?.path();
++        nodes.next().is_none().then_some(node)
++    }
++
+     fn register_socket_wake(&mut self) {
+         if let Some(tok) = self.socket_fd_token.take() {
+             self.loop_handle.remove(tok);
+@@ -738,7 +777,16 @@ impl WaylandScreen {
+         if let Some(sock) = self.session.gpu_socket.as_mut() {
+             sock.keep_up();
+         }
+-        // Handle dmabuf import failure automatically: tiles -> linear -> memory frames.
++        // QEMU can renegotiate its original Map transport when the compositor rejects a buffer.
++        if self.session.qemu_gpu_active && self.own_surface.as_ref().is_some_and(|o| o.dmabuf_failed) {
++            self.session.disable_qemu_gpu("compositor refused a DMA buffer");
++            if let Some(own) = &mut self.own_surface {
++                own.dmabuf_failed = false;
++                own.retire_qemu_buffers();
++            }
++            self.ensure_sources();
++        }
++        // Handle frame socket import failure automatically: tiles -> linear -> memory frames.
+         if self.own_surface.as_ref().is_some_and(|o| o.dmabuf_failed) {
+             if !self.vulkan_tried && !self.session.memory_frames {
+                 self.try_enable_vulkan_offload();
+@@ -798,6 +846,7 @@ impl WaylandScreen {
+                 .as_mut()
+                 .and_then(FrameSource::newest_slot)
+                 .or_else(|| self.session.forwarded_frames.as_mut().and_then(FrameSource::newest_slot))
++                .or_else(|| self.session.qemu_display.as_mut().and_then(FrameSource::newest_slot))
+         };
+ 
+         if let Some(slot) = slot {
+diff --git a/linux/screen/src/wayland/own_surface.rs b/linux/screen/src/wayland/own_surface.rs
+index cb66d70..6e0367b 100644
+--- a/linux/screen/src/wayland/own_surface.rs
++++ b/linux/screen/src/wayland/own_surface.rs
+@@ -98,6 +98,7 @@ pub struct ShownStats {
+ struct PendingSlot {
+     key: SlotKey,
+     slot: SlotFrame,
++    placement: Placement,
+     crop: Option<Crop>,
+     cut_rect: Option<Crop>,
+     sdr_nits: Option<u32>,
+@@ -334,7 +335,6 @@ impl OwnSurface {
+     {
+         let d = slot.descriptor;
+         let is_dma = is_dmabuf(&slot.file);
+-        self.place(placement, compositor, qh);
+ 
+         // Byte-offset cropping (`cut_rect`) is only valid for CPU `wl_shm` slots; dmabufs (both
+         // tiled and linear) must keep their GPU-aligned plane offset and crop via `wp_viewport`.
+@@ -357,13 +357,7 @@ impl OwnSurface {
+         if self.cached_buffers.keys().any(|k| k.generation != slot.generation) {
+             self.pending_buffers.retain(|k| k.generation == slot.generation);
+             self.pending_slot = None;
+-            let old: Vec<_> = self.cached_buffers.drain().collect();
+-            for (_, buf) in old {
+-                let id = buf.id();
+-                if let Some(dead) = self.holds.retire(id, buf) {
+-                    dead.destroy();
+-                }
+-            }
++            self.retire_cached_buffers();
+         }
+ 
+         let wl_buf = if let Some(buf) = self.cached_buffers.get(&key) {
+@@ -383,7 +377,8 @@ impl OwnSurface {
+             }
+             // Hold the newest pending slot so it commits immediately on `Event::Created` even on
+             // an idle static desktop where no second frame arrives.
+-            self.pending_slot = Some(PendingSlot { key, slot, crop, cut_rect, sdr_nits: guest_sdr_nits });
++            self.pending_slot =
++                Some(PendingSlot { key, slot, placement, crop, cut_rect, sdr_nits: guest_sdr_nits });
+             return Ok(false);
+         } else {
+             let shm = shm.ok_or("no wl_shm")?;
+@@ -393,6 +388,7 @@ impl OwnSurface {
+         };
+ 
+         self.pending_slot = None;
++        self.place(placement, compositor, qh);
+         self.commit_slot_buffer(
+             wl_buf,
+             slot,
+@@ -411,6 +407,7 @@ impl OwnSurface {
+     /// Commits a held `pending_slot` right after its async `zwp_linux_buffer_params_v1::Created`.
+     pub fn commit_pending<D>(
+         &mut self,
++        compositor: &WlCompositor,
+         presentation: Option<&WpPresentation>,
+         colour: &ColourTracker,
+         active_output: Option<u32>,
+@@ -422,6 +419,7 @@ impl OwnSurface {
+             + Dispatch<WpImageDescriptionCreatorParamsV1, ()>
+             + Dispatch<WpImageDescriptionV1, OutputDescTag>
+             + Dispatch<WpLinuxDrmSyncobjSurfaceV1, ()>
++            + Dispatch<wayland_client::protocol::wl_region::WlRegion, ()>
+             + 'static,
+     {
+         let Some(p) = self.pending_slot.take() else { return false };
+@@ -430,6 +428,8 @@ impl OwnSurface {
+             return false;
+         };
+         let is_dma = is_dmabuf(&p.slot.file);
++        // Move the subsurface with its new viewport and buffer, never with the old picture.
++        self.place(p.placement, compositor, qh);
+         self.commit_slot_buffer(
+             wl_buf,
+             p.slot,
+@@ -643,7 +643,11 @@ impl OwnSurface {
+     ) -> bool {
+         match event {
+             zwp_linux_buffer_params_v1::Event::Created { buffer } => {
+-                self.pending_buffers.remove(&tag.key);
++                if !self.pending_buffers.remove(&tag.key) {
++                    buffer.destroy();
++                    params.destroy();
++                    return false;
++                }
+                 if let Some(old) = self.cached_buffers.insert(tag.key, buffer) {
+                     let id = old.id();
+                     if let Some(dead) = self.holds.retire(id, old) {
+@@ -654,11 +658,11 @@ impl OwnSurface {
+                 self.pending_slot.as_ref().is_some_and(|p| p.key == tag.key)
+             }
+             zwp_linux_buffer_params_v1::Event::Failed => {
+-                self.pending_buffers.remove(&tag.key);
++                let current = self.pending_buffers.remove(&tag.key);
+                 if self.pending_slot.as_ref().is_some_and(|p| p.key == tag.key) {
+                     self.pending_slot = None;
+                 }
+-                self.dmabuf_failed = true;
++                self.dmabuf_failed |= current;
+                 params.destroy();
+                 false
+             }
+@@ -756,6 +760,20 @@ impl OwnSurface {
+         self.release_all();
+     }
+ 
++    fn retire_cached_buffers(&mut self) {
++        for (_, buffer) in self.cached_buffers.drain() {
++            if let Some(dead) = self.holds.retire(buffer.id(), buffer) {
++                dead.destroy();
++            }
++        }
++    }
++
++    pub(super) fn retire_qemu_buffers(&mut self) {
++        self.pending_buffers.clear();
++        self.pending_slot = None;
++        self.retire_cached_buffers();
++    }
++
+     pub fn release_all(&mut self) {
+         self.pending_buffers.clear();
+         self.pending_slot = None;
+diff --git a/linux/screen/src/x11/mod.rs b/linux/screen/src/x11/mod.rs
+index 40d3e19..29bacd6 100644
+--- a/linux/screen/src/x11/mod.rs
++++ b/linux/screen/src/x11/mod.rs
+@@ -758,7 +758,7 @@ impl X11Screen {
+     }
+ 
+     fn ensure_sources(&mut self) {
+-        self.session.follow_guest(Some(self.qemu_ping.clone()));
++        self.session.follow_guest(Some(self.qemu_ping.clone()), None);
+         let rate = self.monitors.first().map(|m| m.millihertz).unwrap_or(60_000);
+         if self.session.connect_frame_socket(
+             Vec::new(),

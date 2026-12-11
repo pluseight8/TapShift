@@ -10,3 +10,5 @@ CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_INCREMENTAL=0 \
 ```
 
 The viewer is `target/release/guesthouse-screen`.
+
+The Android Wayland viewer loads system EGL and GBM at runtime to copy QEMU DMA buffers on the GPU. Shared memory remains available when the GPU path is unavailable. Set `TAPSHIFT_QEMU_SHARED_MEMORY=1` to select shared memory for comparison.
