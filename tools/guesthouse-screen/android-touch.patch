@@ -298,8 +298,45 @@ index 76a87f3..2711919 100644
          assert_eq!(next(&commands)["arguments"]["events"][0]["data"]["key"]["data"], 0xC8);
          assert_eq!(next(&commands)["arguments"]["events"][0]["data"]["key"]["data"], 30);
      }
+diff --git a/linux/screen/src/frames/screen_frame.rs b/linux/screen/src/frames/screen_frame.rs
+index 9726cbc..f615ae5 100644
+--- a/linux/screen/src/frames/screen_frame.rs
++++ b/linux/screen/src/frames/screen_frame.rs
+@@ -13,6 +13,32 @@ pub struct Placement {
+     pub height: i32,
+ }
+ 
++pub(crate) fn picture_position(placement: Placement, x: f64, y: f64) -> Option<(f64, f64)> {
++    let x = x - f64::from(placement.x);
++    let y = y - f64::from(placement.y);
++    ((0.0..f64::from(placement.width)).contains(&x) && (0.0..f64::from(placement.height)).contains(&y))
++        .then_some((x, y))
++}
++
++#[cfg(test)]
++#[test]
++fn guest_picture_maps_local_position_and_rejects_letterbox() {
++    let placement = Placement { x: 16.5, y: 25.25, width: 800, height: 450 };
++
++    assert_eq!(picture_position(placement, 16.5, 25.25), Some((0.0, 0.0)));
++    assert_eq!(picture_position(placement, 816.25, 475.0), Some((799.75, 449.75)));
++    assert_eq!(picture_position(placement, 16.49, 30.0), None);
++    assert_eq!(picture_position(placement, 20.0, 25.24), None);
++    assert_eq!(picture_position(placement, 816.5, 30.0), None);
++    assert_eq!(picture_position(placement, 20.0, 475.25), None);
++    assert_eq!(picture_position(Placement { width: 0, ..placement }, 20.0, 30.0), None);
++    assert_eq!(picture_position(Placement { height: 0, ..placement }, 20.0, 30.0), None);
++    assert_eq!(
++        picture_position(Placement { x: 10.0, y: 20.0, width: 640, height: 360 }, 20.0, 30.0),
++        Some((10.0, 10.0))
++    );
++}
++
+ /// The room `width` by `height` logical pixels give the picture, in the screen's own pixels at `scale`.
+ pub fn room_pixels(width: i32, height: i32, scale: f64) -> (u32, u32) {
+     let side = |length: i32| (f64::from(length.max(0)) * scale).round() as u32;
 diff --git a/linux/screen/src/session/mod.rs b/linux/screen/src/session/mod.rs
-index d354d54..78c4f20 100644
+index d354d54..bf3f641 100644
 --- a/linux/screen/src/session/mod.rs
 +++ b/linux/screen/src/session/mod.rs
 @@ -24,7 +24,7 @@ use guesthouse_app_core::context::Context;
@@ -350,7 +387,20 @@ index d354d54..78c4f20 100644
              forwarded_input: None,
              keys_down: BTreeSet::new(),
              buttons_down: BTreeSet::new(),
-@@ -313,6 +325,8 @@ impl ScreenSession {
+@@ -308,11 +320,21 @@ impl ScreenSession {
+         shortcuts_go_to_guest(self.focused, self.shortcuts_on_focus(), self.capture.held())
+     }
+ 
++    pub fn native_touch(&self) -> bool {
++        self.android_touch && self.guest_input.as_ref().is_some_and(Guest::supports_touch)
++    }
++
++    pub fn dragging_pointer(&self) -> bool {
++        self.touch_down || !self.buttons_down.is_empty()
++    }
++
+     /// Connects or checks guest QMP input, forwarded input, and QEMU D-Bus display.
+     pub fn follow_guest(&mut self, qemu_wake: Option<calloop::ping::Ping>, qemu_gpu: Option<&Path>) {
          if self.guest_input.as_ref().is_some_and(|g| !g.alive()) {
              self.guest_input = None;
              self.guest_tablet_primed = false;
@@ -359,7 +409,7 @@ index d354d54..78c4f20 100644
          }
          if self.guest_input.is_none()
              && let Ok(guest) = Guest::connect(&self.run_folder.join(INPUT_SOCKET))
-@@ -320,6 +334,9 @@ impl ScreenSession {
+@@ -320,14 +342,24 @@ impl ScreenSession {
              self.guest_input = Some(guest);
              self.guest_tablet_primed = false;
          }
@@ -369,8 +419,12 @@ index d354d54..78c4f20 100644
          if !self.guest_tablet_primed
              && !self.capture.held()
              && let Some(guest) = self.guest_input.as_mut()
-@@ -328,6 +345,11 @@ impl ScreenSession {
-             guest.point_with(TABLET);
+             && guest.knows_mice()
+         {
+-            guest.point_with(TABLET);
++            if !self.android_touch || !guest.supports_touch() {
++                guest.point_with(TABLET);
++            }
              guest.flush();
              self.guest_tablet_primed = true;
 +            if self.android_touch && !guest.supports_touch() {
@@ -381,7 +435,7 @@ index d354d54..78c4f20 100644
          }
          if self.route == FrameRoute::Forwarded {
              if self.forwarded_input.as_ref().is_some_and(|f| !f.alive()) {
-@@ -466,7 +488,9 @@ impl ScreenSession {
+@@ -466,7 +498,9 @@ impl ScreenSession {
              self.bench.record_input_to_send(t0.elapsed());
              return;
          }
@@ -392,7 +446,7 @@ index d354d54..78c4f20 100644
              && (down || self.keys_down.contains(&evdev_code))
          {
              guest.key(evdev_code, down);
-@@ -533,7 +557,7 @@ impl ScreenSession {
+@@ -533,19 +567,35 @@ impl ScreenSession {
          let Some(guest) = self.guest_input.as_mut() else {
              return;
          };
@@ -401,7 +455,19 @@ index d354d54..78c4f20 100644
              return;
          }
          self.pending_abs = None;
-@@ -543,9 +567,16 @@ impl ScreenSession {
++        // Android can treat the USB tablet's hover as a stylus and suppress finger contacts.
++        // Keep hover coordinates on the host for the next physical button press.
++        let native_touch = self.android_touch && guest.supports_touch();
++        if native_touch && !self.touch_down {
++            self.last_pointer = Some(pos);
++            return;
++        }
+         if !self.guest_tablet_primed && !self.capture.held() {
+-            guest.point_with(TABLET);
++            if !native_touch {
++                guest.point_with(TABLET);
++            }
+             self.guest_tablet_primed = true;
          }
          if self.last_pointer != Some(pos) {
              let t0 = Instant::now();
@@ -419,7 +485,16 @@ index d354d54..78c4f20 100644
              guest.flush();
              self.bench.record_input_to_send(t0.elapsed());
          }
-@@ -576,6 +607,7 @@ impl ScreenSession {
+@@ -554,7 +604,7 @@ impl ScreenSession {
+     /// Losslessly coalesced relative pointer motion when captured (max 250 Hz to QEMU USB mouse,
+     /// flushed immediately before buttons/scroll so clicks land cleanly without QMP queue flooding).
+     pub fn send_rel_motion(&mut self, dx: i64, dy: i64) {
+-        if !self.capture.held() || (dx == 0 && dy == 0) {
++        if !self.capture.held() || self.native_touch() || (dx == 0 && dy == 0) {
+             return;
+         }
+         self.pending_rel.0 = self.pending_rel.0.saturating_add(dx);
+@@ -576,6 +626,7 @@ impl ScreenSession {
          let (dx, dy) = std::mem::take(&mut self.pending_rel);
          if (dx != 0 || dy != 0)
              && self.capture.held()
@@ -427,7 +502,7 @@ index d354d54..78c4f20 100644
              && let Some(guest) = self.guest_input.as_mut()
          {
              let t0 = Instant::now();
-@@ -597,14 +629,38 @@ impl ScreenSession {
+@@ -597,19 +648,46 @@ impl ScreenSession {
              self.bench.record_input_to_send(t0.elapsed());
              return;
          }
@@ -440,8 +515,15 @@ index d354d54..78c4f20 100644
 +            return;
 +        }
 +        if let Some(guest) = self.guest_input.as_mut().filter(|guest| guest.knows_mice()) {
-+            if name == "left" && self.touch_down {
-+                if !down {
++            if self.android_touch && guest.supports_touch() {
++                if name != "left" || down == self.touch_down {
++                    return;
++                }
++                if down {
++                    if let Some((x, y)) = self.last_pointer {
++                        self.touch_down = guest.touch(TouchPhase::Begin, x, y);
++                    }
++                } else {
 +                    let (x, y) = self.last_pointer.unwrap_or_default();
 +                    if guest.touch(TouchPhase::End, x, y) {
 +                        self.touch_down = false;
@@ -449,18 +531,11 @@ index d354d54..78c4f20 100644
 +                        self.input_release_pending = true;
 +                    }
 +                }
-+                return;
-+            }
-+            if down == self.buttons_down.contains(name) {
-+                return;
-+            }
-+            if name == "left" && down && self.android_touch && !self.capture.held() && guest.supports_touch()
-+            {
-+                if let Some((x, y)) = self.last_pointer {
-+                    self.touch_down = guest.touch(TouchPhase::Begin, x, y);
-+                }
              } else {
 -                self.buttons_down.remove(name);
++                if down == self.buttons_down.contains(name) {
++                    return;
++                }
 +                guest.button(name, down);
 +                if down {
 +                    self.buttons_down.insert(name);
@@ -472,7 +547,15 @@ index d354d54..78c4f20 100644
              self.bench.record_input_to_send(t0.elapsed());
          }
      }
-@@ -623,7 +679,9 @@ impl ScreenSession {
+ 
+     pub fn send_scroll(&mut self, delta: f64, in_pixels: bool) {
++        if self.native_touch() {
++            return;
++        }
+         if self.capture.held() {
+             self.flush_pending_rel_now();
+         } else {
+@@ -623,7 +701,9 @@ impl ScreenSession {
              fwd.scroll(steps);
              return;
          }
@@ -483,7 +566,7 @@ index d354d54..78c4f20 100644
              let name = if steps > 0 { "wheel-down" } else { "wheel-up" };
              for _ in 0..steps.unsigned_abs() {
                  guest.button(name, true);
-@@ -634,25 +692,45 @@ impl ScreenSession {
+@@ -634,25 +714,45 @@ impl ScreenSession {
      }
  
      pub fn release_all_input(&mut self) {
@@ -538,7 +621,7 @@ index d354d54..78c4f20 100644
                  if let Some(guest) = self.guest_input.as_mut() {
                      guest.point_with(MOUSE);
                  }
-@@ -660,8 +738,8 @@ impl ScreenSession {
+@@ -660,8 +760,8 @@ impl ScreenSession {
                  self.bar.hint = format!("Mouse captured · {CAPTURE_KEYS} releases");
              }
              Step::Leave { had_mouse } => {
@@ -550,14 +633,46 @@ index d354d54..78c4f20 100644
                      guest.point_with(TABLET);
                  }
 diff --git a/linux/screen/src/wayland/actions.rs b/linux/screen/src/wayland/actions.rs
-index cfbdcf6..55df57a 100644
+index cfbdcf6..515e139 100644
 --- a/linux/screen/src/wayland/actions.rs
 +++ b/linux/screen/src/wayland/actions.rs
-@@ -190,22 +190,35 @@ impl WaylandScreen {
+@@ -104,7 +104,7 @@ impl WaylandScreen {
+         }
+         // While dragging inside the guest (mouse button held), keep forwarding motion smoothly
+         // without summoning the hover bar or switching to host CSD resize cursors.
+-        let dragging_guest = !self.session.buttons_down.is_empty();
++        let dragging_guest = self.session.dragging_pointer();
+         if dragging_guest {
+             let px = x - f64::from(self.placement.x);
+             let py = y - f64::from(self.placement.y);
+@@ -158,7 +158,8 @@ impl WaylandScreen {
+             return;
+         }
+         if let (Some(comp), Some(shm)) = (&self.compositor, &self.shm) {
+-            self.seat.apply_guest_cursor(comp, shm, self.session.capture.held(), over_ui, qh);
++            let host_cursor = over_ui || self.session.native_touch();
++            self.seat.apply_guest_cursor(comp, shm, self.session.capture.held(), host_cursor, qh);
+         }
+ 
+         if !over_ui && !self.session.capture.held() {
+@@ -175,7 +176,8 @@ impl WaylandScreen {
+             let over_menu = self.session.bar.menu_open && self.session.bar.menu_rect.contains(xf, yf);
+             let over_ui = over_pill || over_menu || self.session.bar.confirm_force_off;
+             let qh = self.qh.clone();
+-            self.seat.apply_guest_cursor(comp, shm, self.session.capture.held(), over_ui, &qh);
++            let host_cursor = over_ui || self.session.native_touch();
++            self.seat.apply_guest_cursor(comp, shm, self.session.capture.held(), host_cursor, &qh);
+         }
+     }
+ 
+@@ -190,22 +192,38 @@ impl WaylandScreen {
          }
      }
  
 +    fn request_pointer_lock(&mut self, qh: &QueueHandle<Self>) -> Result<(), &'static str> {
++        if self.session.native_touch() {
++            return Err("Direct touch uses the uncaptured pointer.");
++        }
 +        let Some(guest) = self.session.guest_input.as_ref().filter(|g| g.alive() && g.knows_mice()) else {
 +            return Err("Guest input is starting. Try mouse capture again in a moment.");
 +        };
@@ -600,51 +715,18 @@ index cfbdcf6..55df57a 100644
              }
              Step::Enter => {
 diff --git a/linux/screen/src/wayland/dispatch.rs b/linux/screen/src/wayland/dispatch.rs
-index d692425..6479638 100644
+index d692425..9cb6214 100644
 --- a/linux/screen/src/wayland/dispatch.rs
 +++ b/linux/screen/src/wayland/dispatch.rs
 @@ -2,6 +2,7 @@
  //! Kept separate from `mod.rs` so both files stay compact and easy to navigate.
  
  use super::{WaylandScreen, resize_edge_at};
-+use crate::frames::screen_frame::Placement;
++use crate::frames::screen_frame::picture_position;
  use crate::session::evdev_button_name;
  use crate::wayland::clipboard::DataSourceKind;
  use crate::wayland::output_colours::{OutputDescTag, handle_cm_output_event, handle_desc_event};
-@@ -511,6 +512,32 @@ impl Dispatch<WlKeyboard, ()> for WaylandScreen {
-     }
- }
- 
-+fn picture_position(placement: Placement, x: f64, y: f64) -> Option<(f64, f64)> {
-+    let x = x - f64::from(placement.x);
-+    let y = y - f64::from(placement.y);
-+    ((0.0..f64::from(placement.width)).contains(&x) && (0.0..f64::from(placement.height)).contains(&y))
-+        .then_some((x, y))
-+}
-+
-+#[cfg(test)]
-+#[test]
-+fn guest_picture_maps_local_position_and_rejects_letterbox() {
-+    let placement = Placement { x: 16.5, y: 25.25, width: 800, height: 450 };
-+
-+    assert_eq!(picture_position(placement, 16.5, 25.25), Some((0.0, 0.0)));
-+    assert_eq!(picture_position(placement, 816.25, 475.0), Some((799.75, 449.75)));
-+    assert_eq!(picture_position(placement, 16.49, 30.0), None);
-+    assert_eq!(picture_position(placement, 20.0, 25.24), None);
-+    assert_eq!(picture_position(placement, 816.5, 30.0), None);
-+    assert_eq!(picture_position(placement, 20.0, 475.25), None);
-+    assert_eq!(picture_position(Placement { width: 0, ..placement }, 20.0, 30.0), None);
-+    assert_eq!(picture_position(Placement { height: 0, ..placement }, 20.0, 30.0), None);
-+    assert_eq!(
-+        picture_position(Placement { x: 10.0, y: 20.0, width: 640, height: 360 }, 20.0, 30.0),
-+        Some((10.0, 10.0))
-+    );
-+}
-+
- impl Dispatch<WlPointer, ()> for WaylandScreen {
-     fn event(
-         state: &mut Self,
-@@ -622,8 +649,18 @@ impl Dispatch<WlPointer, ()> for WaylandScreen {
+@@ -622,8 +623,18 @@ impl Dispatch<WlPointer, ()> for WaylandScreen {
                      }
                  }
  
@@ -664,7 +746,7 @@ index d692425..6479638 100644
                      state.session.send_button(name, down);
                  }
              }
-@@ -680,8 +717,8 @@ impl Dispatch<ZwpLockedPointerV1, ()> for WaylandScreen {
+@@ -680,8 +691,8 @@ impl Dispatch<ZwpLockedPointerV1, ()> for WaylandScreen {
      ) {
          match event {
              zwp_locked_pointer_v1::Event::Locked => {
@@ -709,3 +791,68 @@ index 5108f3b..0002049 100644
          self.locked_pointer = Some(locked);
          self.hide_pointer_cursor();
          true
+diff --git a/linux/screen/src/x11/input.rs b/linux/screen/src/x11/input.rs
+index 2915e81..3e9e581 100644
+--- a/linux/screen/src/x11/input.rs
++++ b/linux/screen/src/x11/input.rs
+@@ -18,7 +18,7 @@ pub struct X11Input {
+     pub pointer_grabbed: bool,
+     pub keyboard_grabbed: bool,
+     pub cursor_hidden: bool,
+-    custom_cursor: Option<Cursor>,
++    pub(super) custom_cursor: Option<Cursor>,
+     render_argb32: Option<u32>,
+     xkb_ctx: xkb::Context,
+     xkb_keymap: Option<xkb::Keymap>,
+diff --git a/linux/screen/src/x11/mod.rs b/linux/screen/src/x11/mod.rs
+index 29bacd6..82a7ddf 100644
+--- a/linux/screen/src/x11/mod.rs
++++ b/linux/screen/src/x11/mod.rs
+@@ -7,7 +7,7 @@ pub mod monitors;
+ 
+ use crate::bar_paint::Painter;
+ use crate::bar_state::MenuAction;
+-use crate::frames::screen_frame::{Placement, fit_picture};
++use crate::frames::screen_frame::{Placement, fit_picture, picture_position};
+ use crate::frames::{CursorUpdate, FrameSource, SlotFrame};
+ use crate::gpu_reset;
+ use crate::session::ScreenSession;
+@@ -433,6 +433,15 @@ impl X11Screen {
+                     self.bar_button_down = true;
+                     return;
+                 }
++                if b.detail == 1 && self.session.native_touch() {
++                    let p = self.placement;
++                    let Some((px, py)) = picture_position(p, f64::from(x), f64::from(y))
++                        .filter(|_| self.session.bar.has_picture)
++                    else {
++                        return;
++                    };
++                    self.session.send_abs_motion(px, py, p.width, p.height);
++                }
+                 if let Some(name) = x11_button_name(b.detail) {
+                     self.session.send_button(name, true);
+                 }
+@@ -644,7 +653,7 @@ impl X11Screen {
+     fn apply_capture(&mut self, step: Step) {
+         match step {
+             Step::Ask => {
+-                if self.input.grab_pointer(&self.conn, self.window) {
++                if !self.session.native_touch() && self.input.grab_pointer(&self.conn, self.window) {
+                     let alive = self.session.guest_input.as_ref().is_some_and(|g| g.alive());
+                     let (next, s2) = self.session.capture.followed(true, false, alive);
+                     self.session.capture = next;
+@@ -804,7 +813,12 @@ impl X11Screen {
+         } else {
+             None
+         };
+-        if let Some(upd) = cursor_upd {
++        if self.session.native_touch() {
++            self.input.set_cursor_hidden(&self.conn, self.window, false);
++            if self.input.custom_cursor.is_some() {
++                self.input.apply_guest_cursor(&self.conn, self.window, None);
++            }
++        } else if let Some(upd) = cursor_upd {
+             match upd {
+                 CursorUpdate::Hidden => self.input.set_cursor_hidden(&self.conn, self.window, true),
+                 CursorUpdate::Picture(pic) => {
