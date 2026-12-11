@@ -31,6 +31,8 @@ tapshift pc arm64 start    Запустить Android 17 и открыть ег�
 tapshift pc arm64 start --touch  Использовать левую кнопку мыши как касание Android
 tapshift pc arm64 start --headless  Дождаться загрузки Android 17 без окна
 tapshift pc arm64 status   Состояние отдельного профиля Android 17
+tapshift pc arm64 network  Показать настройку сети Android 17
+tapshift pc arm64 network on|off  Настроить исходящую сеть остановленного профиля
 tapshift pc arm64 stop     Остановить отдельный профиль Android 17
 tapshift pc arm64 stop PROFILE  Остановить указанный профиль Android 17
 tapshift pc arm64 update   Проверить версию образа и подготовить обновление
@@ -70,6 +72,7 @@ fn main() -> ExitCode {
                 && arm64 == "arm64"
                 && (action == "restore"
                     || action == "stop"
+                    || (action == "network" && (detail == "on" || detail == "off"))
                     || (action == "start" && (detail == "--headless" || detail == "--touch"))) =>
         {
             detail

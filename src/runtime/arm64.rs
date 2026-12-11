@@ -71,15 +71,31 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
             Ok("Профиль готов. Запуск через tapshift pc arm64 start.".into())
         }
         (Some("update"), Some(profile)) => {
-            inspect_disks(&profile)?;
+            let network = inspect_disks(&profile)?;
             if image_hash(&profile)? == image::REVISION {
                 return Ok("Уже установлен образ из этой версии TapShift.".into());
             }
-            replace_profile(&root, &host_runtime, Some(&profile))
+            replace_profile(&root, &host_runtime, Some(&profile), network)
         }
         (Some("update"), None) => Err("Подготовьте профиль командой tapshift pc arm64 prepare.".into()),
-        (Some("repair"), profile) => replace_profile(&root, &host_runtime, profile.as_deref()),
+        (Some("repair"), profile) => {
+            replace_profile(&root, &host_runtime, profile.as_deref(), Network::Off)
+        }
         (Some("status"), None) => Ok("Профиль Android 17 не подготовлен.".into()),
+        (Some("network"), None) => Err("Подготовьте профиль командой tapshift pc arm64 prepare.".into()),
+        (Some("network"), Some(profile)) => {
+            let current = inspect_disks(&profile)?;
+            let network = match detail {
+                None => current,
+                Some("on") => Network::Nat,
+                Some("off") => Network::Off,
+                _ => return Err("Настройка сети Android 17 принимает on или off.".into()),
+            };
+            if network != current {
+                set_network(&profile, &host_runtime, network)?;
+            }
+            Ok(network.message().into())
+        }
         (Some("start"), Some(profile)) => {
             inspect_disks(&profile)?;
             let headless = detail == Some("--headless");
@@ -128,7 +144,7 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
         (Some("start"), None) => {
             Err("Подготовьте профиль командой tapshift pc arm64 prepare.".into())
         }
-        _ => Err("Действия ARM64-среды: prepare, start, status, stop, update, repair, profiles, rollback, restore.".into()),
+        _ => Err("Действия ARM64-среды: prepare, start, status, network, stop, update, repair, profiles, rollback, restore.".into()),
     }
 }
 
@@ -263,7 +279,29 @@ fn set_profile_disk_permissions(profile: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn inspect_disks(profile: &Path) -> Result<(), String> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Network {
+    Off,
+    Nat,
+}
+
+impl Network {
+    fn setting(self) -> &'static str {
+        match self {
+            Self::Off => "none",
+            Self::Nat => "nat",
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::Off => "Доступ к внешней сети для Android 17 выключен.",
+            Self::Nat => "Для Android 17 настроена исходящая сеть через NAT Guesthouse.",
+        }
+    }
+}
+
+fn inspect_disks(profile: &Path) -> Result<Network, String> {
     let directory = machine_folder(profile);
     let relative = directory
         .strip_prefix(profile)
@@ -320,17 +358,33 @@ fn inspect_disks(profile: &Path) -> Result<(), String> {
             }
         }
     }
-    if settings["network_mode"].as_str() != Some("none")
-        || !matches!(
-            settings.get("android_play"),
+    let restricted_settings = ["android_play", "start_without_jail", "passt"];
+    if restricted_settings.iter().any(|key| {
+        !matches!(
+            settings.get(key),
             None | Some(serde_json::Value::Bool(false))
         )
-    {
-        return Err(
-            "Параметры профиля изменились. TapShift ожидает профиль без сети и microG.".into(),
-        );
+    }) {
+        return Err("TapShift ожидает профиль с изоляцией Guesthouse, без microG и passt.".into());
     }
-    Ok(())
+    match settings["network_mode"].as_str() {
+        Some("none") => Ok(Network::Off),
+        Some("nat") if nat_settings(&settings) => Ok(Network::Nat),
+        _ => Err("TapShift поддерживает отключённую сеть и исходящий NAT Guesthouse.".into()),
+    }
+}
+
+fn nat_settings(settings: &serde_json::Value) -> bool {
+    let forwards = match settings.get("forwards") {
+        None => true,
+        Some(value) => value.as_array().is_some_and(Vec::is_empty),
+    };
+    forwards
+        && ["share", "only_through"].iter().all(|key| {
+            settings
+                .get(key)
+                .is_none_or(|value| value.as_str() == Some(""))
+        })
 }
 
 fn image_hash(profile: &Path) -> Result<String, String> {
@@ -382,8 +436,8 @@ fn list_profiles(root: &Path, active: Option<&Path>) -> Result<String, String> {
                 .to_string_lossy();
             let state = match (inspect_disks(&profile), active == Some(profile.as_path())) {
                 (Err(error), _) => error,
-                (Ok(()), true) => "активный профиль".into(),
-                (Ok(()), false) => "доступен для восстановления".into(),
+                (Ok(_), true) => "активный профиль".into(),
+                (Ok(_), false) => "доступен для восстановления".into(),
             };
             format!("{name} · {state}")
         })
@@ -551,10 +605,38 @@ fn activate_when_stopped(root: &Path, host_runtime: &Path, path: &Path) -> Resul
     activate(root, path)
 }
 
+fn set_network(profile: &Path, host_runtime: &Path, network: Network) -> Result<(), String> {
+    let machine = machine_id(profile);
+    if running_qmp(&profile_runtime(profile, host_runtime))?
+        || !stopped_status(&vm(profile, host_runtime, &["status", &machine])?)
+    {
+        return Err("Перед настройкой сети выполните tapshift pc arm64 stop.".into());
+    }
+    let settings = machine_folder(profile).join("machine.json");
+    let text = read_regular(&settings, 128 * 1024).map_err(storage_error)?;
+    let config = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+    if network == Network::Nat && !nat_settings(&config) {
+        return Err(
+            "Для исходящего NAT нужен профиль Guesthouse без проброса портов и общих каталогов."
+                .into(),
+        );
+    }
+    vm(
+        profile,
+        host_runtime,
+        &["set", &machine, "network", network.setting()],
+    )?;
+    if inspect_disks(profile)? != network {
+        return Err("Guesthouse не подтвердил новую настройку сети.".into());
+    }
+    Ok(())
+}
+
 fn replace_profile(
     root: &Path,
     host_runtime: &Path,
     previous: Option<&Path>,
+    network: Network,
 ) -> Result<String, String> {
     check_stopped_profiles(host_runtime)?;
     // Keep the staging directory even if Guesthouse starts and then fails to stop.
@@ -591,6 +673,9 @@ fn replace_profile(
             "Новый профиль не активирован после аварийного выключения. {}.\n{shutdown}",
             replacement.display()
         ));
+    }
+    if network == Network::Nat {
+        set_network(&replacement, host_runtime, network)?;
     }
     activate_when_stopped(root, host_runtime, &replacement)?;
     Ok(previous.map_or_else(
@@ -1205,8 +1290,26 @@ mod tests {
         for file in ["disk.qcow2", "data.qcow2", "OVMF_VARS.fd"] {
             fs::write(directory.join(file), b"QFI\xfb").unwrap();
         }
-        assert!(inspect_disks(&profile).is_ok());
+        assert_eq!(inspect_disks(&profile).unwrap(), Network::Off);
         settings["network_mode"] = "nat".into();
+        fs::write(&config_path, settings.to_string()).unwrap();
+        assert_eq!(inspect_disks(&profile).unwrap(), Network::Nat);
+        for (key, value) in [
+            (
+                "forwards",
+                serde_json::json!([{"host": 5555, "guest": 5555}]),
+            ),
+            ("share", "shared".into()),
+            ("only_through", "wg0".into()),
+            ("passt", true.into()),
+            ("start_without_jail", true.into()),
+        ] {
+            settings[key] = value;
+            fs::write(&config_path, settings.to_string()).unwrap();
+            assert!(inspect_disks(&profile).is_err(), "accepted {key}");
+            settings.as_object_mut().unwrap().remove(key);
+        }
+        settings["network_mode"] = "bridged".into();
         fs::write(&config_path, settings.to_string()).unwrap();
         assert!(inspect_disks(&profile).is_err());
         settings["network_mode"] = "none".into();
