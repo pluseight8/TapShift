@@ -1,6 +1,7 @@
 //! An isolated Android 17 profile using the upstream Guesthouse VM tools.
 mod bootstrap;
 mod download;
+mod image;
 mod qemu;
 
 use super::{command::clean_command, lifecycle};
@@ -22,7 +23,6 @@ const IMAGE: &str = "guesthouse-android-17-2026-11-23.qcow2";
 const IMAGE_HASH: &str = "d547bda57a11624e201bd6c4ea50f3e8da3f63997d5a2ffb575220050ec10917";
 const IMAGE_SIZE: u64 = 1_375_578_112;
 const IMAGE_CHUNK_BYTES: u64 = 32 * 1024 * 1024;
-const LEGACY_IMAGE_HASH: &str = "d547bda57a11624e201bd6c4ea50f3e8da3f63997d5a2ffb575220050ec10917";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> {
@@ -64,7 +64,7 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
         }
         (Some("update"), Some(profile)) => {
             inspect_disks(&profile)?;
-            if image_hash(&profile)? == IMAGE_HASH {
+            if image_hash(&profile)? == image::REVISION {
                 return Ok("Уже установлен образ из этой версии TapShift.".into());
             }
             replace_profile(&root, &host_runtime, Some(&profile))
@@ -327,7 +327,7 @@ fn image_hash(profile: &Path) -> Result<String, String> {
     let hash = match read_regular(&profile.join("image-sha256"), 128) {
         Ok(hash) => hash.trim().to_owned(),
         // The first TapShift release supporting Guesthouse used a single pinned image.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => LEGACY_IMAGE_HASH.into(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => IMAGE_HASH.into(),
         Err(error) => return Err(storage_error(error)),
     };
     if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -466,8 +466,9 @@ fn create_profile(root: &Path, host_runtime: &Path) -> Result<tempfile::TempDir,
     tools.check_vm()?;
     tools.check_qemu_img()?;
     qemu::launcher(root, &tools.program)?;
-    let image = get_image(root)?;
-    let image = image
+    let base = get_image(root)?;
+    let (_staging, system_disk) = image::stage(root, &base, &tools.qemu_img())?;
+    let image = system_disk
         .to_str()
         .ok_or("Guesthouse требует путь к образу в UTF-8.")?;
     let profile = tempfile::Builder::new()
@@ -489,7 +490,7 @@ fn create_profile(root: &Path, host_runtime: &Path) -> Result<tempfile::TempDir,
     vm(path, host_runtime, &["set", &machine, "network", "none"])?;
     inspect_disks(path)?;
     set_profile_disk_permissions(path)?;
-    fs::write(path.join("image-sha256"), IMAGE_HASH).map_err(storage_error)?;
+    fs::write(path.join("image-sha256"), image::REVISION).map_err(storage_error)?;
     Ok(profile)
 }
 
@@ -767,14 +768,16 @@ impl Guesthouse {
         Ok(())
     }
 
-    fn check_qemu_img(&self) -> Result<(), String> {
-        let program = self
-            .bin
+    fn qemu_img(&self) -> PathBuf {
+        self.bin
             .as_ref()
-            .map_or_else(|| PathBuf::from("qemu-img"), |bin| bin.join("qemu-img"));
+            .map_or_else(|| PathBuf::from("qemu-img"), |bin| bin.join("qemu-img"))
+    }
+
+    fn check_qemu_img(&self) -> Result<(), String> {
         let output = clean_command("timeout")
             .args(["--signal=KILL", "3s"])
-            .arg(program)
+            .arg(self.qemu_img())
             .arg("--version")
             .output()
             .map_err(storage_error)?;
