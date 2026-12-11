@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <project path="device/mainline/common" name="LineageOS/android_device_mainline_common" revision="e237088ec3475c6b93e7148bdcc32218e36f782f" upstream="refs/heads/lineage-24.0" />
+  <project path="device/virt/virt-common" name="LineageOS/android_device_virt_virt-common" revision="5da818292d9a66cf282e909287fdab14eb80711b" upstream="refs/heads/lineage-24.0" />
+  <project path="device/virt/virtio-common" name="LineageOS/android_device_virt_virtio-common" revision="9d5c9307434bba31d19030fcc61086efcd248997" upstream="refs/heads/lineage-24.0" />
+  <project path="device/virt/virtio_x86_64" name="LineageOS/android_device_virt_virtio_x86_64" revision="0e8571a0d7fce749856e9dea72e99a8a83f8f9b4" upstream="refs/heads/lineage-24.0" />
+  <project path="external/alsa-lib" name="LineageOS/android_external_alsa-lib" revision="533b21f75eb2bd3fe46e9259dccf1628e318f859" upstream="refs/heads/lineage-24.0" />
+  <project path="external/alsa-ucm-conf" name="LineageOS/android_external_alsa-ucm-conf" revision="b695e87520201d31a9207a1108648c3f83f71e11" upstream="refs/heads/lineage-24.0" />
+  <project path="external/drm_hwcomposer-upstream" name="LineageOS/android_external_drm_hwcomposer-upstream" revision="75c1e12adac7c5f2f5949afca98651fa7b42b19f" upstream="refs/heads/lineage-24.0" />
+  <project path="external/libdisplay-info-upstream" name="LineageOS/android_external_libdisplay-info-upstream" revision="dffa9dee319f956c94a2cb4a853f9d55ff84a560" upstream="refs/heads/lineage-24.0" />
+  <project path="external/linux-firmware-mainline" name="LineageOS/android_external_linux-firmware-mainline" revision="c70600233fdf5acb9e2363f4242e46da7edd874a" upstream="refs/heads/lineage-24.0" />
+  <project path="external/mesa" name="LineageOS/android_external_mesa" revision="400e673cf8ba515d3aace56ed3acc3bb300869a5" upstream="refs/heads/lineage-24.0" />
+  <project path="external/minigbm-upstream" name="LineageOS/android_external_minigbm-upstream" revision="0111c9e1033106dc85899eea1076e4579200d75b" upstream="refs/heads/lineage-24.0" />
+  <project path="hardware/mainline/common" name="LineageOS/android_hardware_mainline_common" revision="ab6e8ae1f850ce190497e31261402516fff861d6" upstream="refs/heads/lineage-24.0" />
+  <project path="kernel/mainline/configs" name="LineageOS/android_kernel_mainline_configs" revision="dc05b10df0b9efee05dc68f0d8166d4f2713e48f" upstream="refs/heads/lineage-24.0" />
+  <project path="kernel/virt/virtio" name="LineageOS/android_kernel_virt_virtio" revision="604b22fb250fa279c516eb3329bb74d191e5a14e" upstream="refs/heads/lineage-24.0" />
+  <project path="prebuilts/bootmgr" name="LineageOS/android_prebuilts_bootmgr" revision="811ba971e891b1f3e7412dfcaac633af5517892f" upstream="refs/heads/lineage-24.0" />
+  <project path="prebuilts/mesa-build-dep" name="LineageOS/android_prebuilts_mesa-build-dep" revision="d68b27515a9298010c945f44353d5aec6c53eedd" upstream="refs/heads/lineage-24.0" />
+  <project path="vendor/mainline" name="LineageOS/android_vendor_mainline" revision="a3baa61e40ab74294ca0063b81155f259c855e6b" upstream="refs/heads/lineage-24.0" />
+</manifest>
