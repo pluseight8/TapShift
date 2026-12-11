@@ -42,7 +42,7 @@ chmod 755 -- "$archive/upstream/ruxn/packaging/build-release.sh"
 copy_verified_sources libraries "$recipe/ubuntu-library-sources.sha256"
 
 cp "$sources/LIBRARIES.txt" "$archive/"
-cp "$recipe/"{Containerfile,build-release.sh,pack-release.sh,fixed-refresh-rate.patch,drm-render-node.patch,gbm-shared-resource.patch,README.md,SOURCES.md,edid-check.c} "$archive/recipe/"
+cp "$recipe/"{Containerfile,build-release.sh,pack-release.sh,fixed-refresh-rate.patch,drm-render-node.patch,gbm-shared-resource.patch,arc-linear-nv12.patch,README.md,SOURCES.md,edid-check.c} "$archive/recipe/"
 cp "$recipe/"{upstream,ubuntu-indices,ubuntu-library-sources}.sha256 "$archive/recipe/"
 cp "$pins/"{qemu-120,virglrenderer}.sha256 "$archive/recipe/"
 cp "$recipe/SOURCES.md" "$archive/README.md"

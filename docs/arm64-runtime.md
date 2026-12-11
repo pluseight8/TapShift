@@ -14,6 +14,8 @@ TapShift поддерживает отдельный профиль Guesthouse �
 
 На Bazzite 45 с Intel Arc B390 и Mesa 26.3.1 Iris иногда аварийно завершал QEMU при создании EGL-контекста. TapShift выбирает аппаратный Zink для Android, если выбранный Guesthouse render node относится к `8086:b080` с драйвером `xe`, а на хосте доступны эта версия Mesa, Zink и Intel Vulkan ICD. Эти параметры применяются к процессу QEMU и его дочерним процессам. Обе готовые сборки прошли фоновый запуск, Vulkan-тест с пересозданием поверхности, проверку OpenGL ES и штатное выключение. [Параметры запуска QEMU](../src/runtime/arm64/qemu.sh)
 
+В этом режиме VirGL импортирует двухплоскостные NV12-текстуры из линейной общей памяти через `/dev/udmabuf`. В фоновом тесте ARM64 CPU записал серые и цветные поля в Android YUV-буфер. OpenGL ES на Arc B390 прочитал оба поля до и после их перестановки. Для частого чтения RGBA minigbm запрашивает расширенный формат метаданных ChromiumOS. Штатный драйвер VirtIO в ядре Android 17 возвращает по тому же номеру `ioctl` базовый формат. Частое чтение RGBA всё ещё требует исправления гостевой связки. [Исходники рендерера](../tools/qemu-fixed-refresh/SOURCES.md) · [Интерфейс ядра Android 17](https://android.googlesource.com/kernel/common/+/refs/heads/android17-6.18/include/uapi/drm/virtgpu_drm.h#126)
+
 ```sh
 tapshift pc arm64 prepare
 tapshift pc arm64 start --headless

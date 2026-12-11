@@ -13,6 +13,7 @@ select_android_gl() {
         [[ "$vendor:$device" = 0x8086:0xb080 ]]; then
         export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink mesa_glthread=false
         export VK_DRIVER_FILES="$icd"
+        export VIRGL_ARC_LINEAR_NV12=1
     fi
 }
 

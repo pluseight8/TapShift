@@ -58,7 +58,7 @@ if [[ -n "$renderer_bundle" ]]; then
     (cd -- "$bundle" && sha256sum --strict --check "$assets/qemu-120-source.sha256")
     # Different zstd versions can encode the same reproducible source tar differently.
     archive_hash=$(zstd -dc -- "$bundle/$qemu_source" | sha256sum)
-    if [[ ${archive_hash%% *} != be8105a43e317963655b01823ab71f7a56e8723c8c26acbbc3e500c5cd96e296 ]]; then
+    if [[ ${archive_hash%% *} != 0d9ea9c7d2ca0d65e411ff72271490c9d9dac3060614ecc94b0ae9231fe9e05f ]]; then
         printf 'The QEMU and renderer source tar failed its SHA-256 check.\n' >&2
         exit 1
     fi

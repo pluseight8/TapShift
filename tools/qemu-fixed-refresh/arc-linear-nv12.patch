@@ -1,0 +1,244 @@
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -8595,10 +8595,12 @@
+    if (vrend_winsys_different_gpu())
+       gbm_flags |= GBM_BO_USE_LINEAR;
+
++   const bool has_gbm_flags = gbm_flags != 0;
++
+    if (gr->base.depth0 != 1 || gr->base.last_level != 0 || gr->base.nr_samples > 1)
+       return;
+
+-   if (!gbm || !gbm->device || !gbm_format || !gbm_flags)
++   if (!gbm || !gbm->device || !gbm_format)
+       return;
+
+    if (!virgl_gbm_external_allocation_preferred(gr->base.bind))
+@@ -8622,20 +8624,36 @@
+       gbm_flags |= GBM_BO_USE_LINEAR;
+ #endif
+
+-   if (!gbm_device_is_format_supported(gbm->device, gbm_format, gbm_flags))
+-      return;
++   struct gbm_bo *bo = NULL;
++#if defined(__linux__) && !defined(MINIGBM)
++   const uint32_t shared_sampler = VIRGL_BIND_SHARED | VIRGL_BIND_SAMPLER_VIEW;
++   const uint32_t allowed = shared_sampler | VIRGL_BIND_LINEAR |
++      VIRGL_BIND_MINIGBM_SW_READ_RARELY | VIRGL_BIND_MINIGBM_SW_WRITE_RARELY |
++      VIRGL_BIND_MINIGBM_SW_READ_OFTEN | VIRGL_BIND_MINIGBM_SW_WRITE_OFTEN;
++   if (format == VIRGL_FORMAT_NV12 && has_bits(gr->base.bind, shared_sampler) &&
++       !(gr->base.bind & ~allowed) && !has_bits(gr->base.bind, VIRGL_BIND_MINIGBM_PROTECTED) &&
++       debug_get_bool_option("VIRGL_ARC_LINEAR_NV12", false)) {
++      const char *renderer = (const char *)glGetString(GL_RENDERER);
++      if (renderer && strstr(renderer, "zink ") && strstr(renderer, "B390 (PTL)"))
++         bo = virgl_gbm_create_linear_nv12(gbm->device, gr->base.width0, gr->base.height0);
++   }
++#endif
++
++   if (!bo) {
++      if (!has_gbm_flags || !gbm_device_is_format_supported(gbm->device, gbm_format, gbm_flags))
++         return;
+
+-   struct gbm_bo *bo;
+ #if !defined(MINIGBM)
+-   if ((gr->base.bind & VIRGL_BIND_SHARED) && (gbm_flags & GBM_BO_USE_LINEAR)) {
+-      const uint64_t modifier = 0; /* DRM_FORMAT_MOD_LINEAR */
+-      bo = gbm_bo_create_with_modifiers2(gbm->device, gr->base.width0, gr->base.height0,
+-                                         gbm_format, &modifier, 1, gbm_flags & ~GBM_BO_USE_LINEAR);
+-   } else
++      if ((gr->base.bind & VIRGL_BIND_SHARED) && (gbm_flags & GBM_BO_USE_LINEAR)) {
++         const uint64_t modifier = 0; /* DRM_FORMAT_MOD_LINEAR */
++         bo = gbm_bo_create_with_modifiers2(gbm->device, gr->base.width0, gr->base.height0,
++                                            gbm_format, &modifier, 1, gbm_flags & ~GBM_BO_USE_LINEAR);
++      } else
+ #endif
+-   {
+-      bo = gbm_bo_create(gbm->device, gr->base.width0, gr->base.height0,
+-                        gbm_format, gbm_flags);
++      {
++         bo = gbm_bo_create(gbm->device, gr->base.width0, gr->base.height0,
++                           gbm_format, gbm_flags);
++      }
+    }
+    if (!bo)
+       return;
+--- a/src/vrend/vrend_winsys_gbm.c
++++ b/src/vrend/vrend_winsys_gbm.c
+@@ -34,6 +34,10 @@
+ #include <xf86drm.h>
+ #include <unistd.h>
+ #include <sys/mman.h>
++#if defined(__linux__) && !defined(MINIGBM)
++#include <linux/udmabuf.h>
++#include <sys/ioctl.h>
++#endif
+
+ #include "util/u_math.h"
+ #include "util/u_memory.h"
+@@ -339,6 +343,91 @@
+ }
+
+ #ifdef ENABLE_GBM_ALLOCATION
++#if defined(__linux__) && !defined(MINIGBM)
++struct virgl_mapped_bo {
++   void *addr;
++   size_t length;
++};
++
++static void virgl_gbm_destroy_mapping(UNUSED struct gbm_bo *bo, void *data)
++{
++   struct virgl_mapped_bo *mapping = data;
++   munmap(mapping->addr, mapping->length);
++   free(mapping);
++}
++
++struct gbm_bo *virgl_gbm_create_linear_nv12(struct gbm_device *device,
++                                            uint32_t width, uint32_t height)
++{
++   const long page = sysconf(_SC_PAGESIZE);
++   if (!width || !height || ((width | height) & 1u) || page <= 0 ||
++       width > INT32_MAX - 63u || height > INT32_MAX)
++      return NULL;
++
++   const uint32_t pitch = ALIGN_POT(width, 64u);
++   const uint64_t uv_offset = (uint64_t)pitch * height;
++   const uint64_t bytes = uv_offset + uv_offset / 2;
++   if (uv_offset > INT32_MAX || bytes > SIZE_MAX - (size_t)page || bytes > (uint64_t)INT64_MAX - (uint64_t)page)
++      return NULL;
++
++   const size_t length = ALIGN_POT((size_t)bytes, (size_t)page);
++   struct virgl_mapped_bo *mapping = calloc(1, sizeof(*mapping));
++   if (!mapping)
++      return NULL;
++
++   int mem = memfd_create("virgl-linear-nv12", MFD_CLOEXEC | MFD_ALLOW_SEALING);
++   if (mem < 0)
++      goto fail;
++   if (ftruncate(mem, length) ||
++       fcntl(mem, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) < 0)
++      goto close_mem;
++
++   mapping->addr = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, mem, 0);
++   if (mapping->addr == MAP_FAILED)
++      goto close_mem;
++   mapping->length = length;
++
++   int udmabuf = open("/dev/udmabuf", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
++   if (udmabuf < 0)
++      goto unmap;
++   struct udmabuf_create args = { .memfd = mem, .flags = UDMABUF_FLAGS_CLOEXEC, .size = length };
++   int dma = ioctl(udmabuf, UDMABUF_CREATE, &args);
++   close(udmabuf);
++   if (dma < 0)
++      goto unmap;
++
++   struct gbm_import_fd_modifier_data layout = {
++      .width = width, .height = height, .format = GBM_FORMAT_NV12, .num_fds = 2,
++      .fds = { dma, dma }, .strides = { pitch, pitch }, .offsets = { 0, (int)uv_offset },
++      .modifier = 0, /* DRM_FORMAT_MOD_LINEAR */
++   };
++   struct gbm_bo *bo = gbm_bo_import(device, GBM_BO_IMPORT_FD_MODIFIER, &layout, 0);
++   close(dma);
++   if (!bo)
++      goto unmap;
++   if (gbm_bo_get_plane_count(bo) != 2 || gbm_bo_get_modifier(bo) != 0 ||
++       gbm_bo_get_offset(bo, 0) != 0 || gbm_bo_get_offset(bo, 1) != uv_offset ||
++       gbm_bo_get_stride_for_plane(bo, 0) != pitch || gbm_bo_get_stride_for_plane(bo, 1) != pitch) {
++      gbm_bo_destroy(bo);
++      goto unmap;
++   }
++
++   /* Mesa GBM cannot map the multiplanar import. Copy both planes through
++    * the original linear backing while the GEM object is alive. */
++   gbm_bo_set_user_data(bo, mapping, virgl_gbm_destroy_mapping);
++   close(mem);
++   return bo;
++
++unmap:
++   munmap(mapping->addr, length);
++close_mem:
++   close(mem);
++fail:
++   free(mapping);
++   return NULL;
++}
++#endif
++
+ int virgl_gbm_transfer(struct gbm_bo *bo, uint32_t direction, const struct iovec *iovecs,
+                        uint32_t num_iovecs, const struct vrend_transfer_info *info)
+ {
+@@ -362,10 +451,27 @@
+          info->box->width == (int)width && info->box->height == (int)height))
+       map_flags |= GBM_BO_TRANSFER_READ;
+
+-   void *addr = gbm_bo_map(bo, 0, 0, width, height, map_flags, &host_map_stride0, &map_data);
+-   if (!addr || addr == MAP_FAILED)
+-      return -1;
++   void *addr = NULL;
++   bool needs_unmap = false;
++#if defined(__linux__) && !defined(MINIGBM)
++   const struct virgl_mapped_bo *mapping = gbm_bo_get_user_data(bo);
++   if (mapping) {
++      if (info->box->x < 0 || info->box->y < 0 || info->box->width < 0 || info->box->height < 0 ||
++          (uint64_t)info->box->x + info->box->width > width ||
++          (uint64_t)info->box->y + info->box->height > height)
++         return -1;
++      addr = mapping->addr;
++      host_map_stride0 = gbm_bo_get_stride_for_plane(bo, 0);
++   } else
++#endif
++   {
++      addr = gbm_bo_map(bo, 0, 0, width, height, map_flags, &host_map_stride0, &map_data);
++      if (!addr || addr == MAP_FAILED)
++         return -1;
++      needs_unmap = true;
++   }
+
++   int result = -1;
+    guest_plane_offset = info->offset;
+    guest_stride0 = 0;
+
+@@ -377,13 +483,13 @@
+    if (info->stride || info->level) {
+       guest_stride0 = info->stride ? info->stride : info->level;
+       if (guest_stride0 < (uint32_t)info->box->width * layout->bytes_per_pixel[0])
+-         return -1;
++         goto unmap;
+    } else {
+       guest_stride0 = width * layout->bytes_per_pixel[0];
+    }
+
+    if (guest_stride0 > host_map_stride0)
+-      return -1;
++      goto unmap;
+
+    for (int plane = 0; plane < plane_count; plane++) {
+       uint32_t host_plane_offset = gbm_bo_get_offset(bo, plane);
+@@ -427,8 +533,11 @@
+       }
+    }
+
+-   gbm_bo_unmap(bo, map_data);
+-   return 0;
++   result = 0;
++unmap:
++   if (needs_unmap)
++      gbm_bo_unmap(bo, map_data);
++   return result;
+ }
+
+ uint32_t virgl_gbm_convert_flags(uint32_t virgl_bind_flags)
+--- a/src/vrend/vrend_winsys_gbm.h
++++ b/src/vrend/vrend_winsys_gbm.h
+@@ -127,6 +127,11 @@
+
+ void virgl_gbm_fini(struct virgl_gbm *gbm);
+
++#if defined(ENABLE_GBM_ALLOCATION) && defined(__linux__) && !defined(MINIGBM)
++struct gbm_bo *virgl_gbm_create_linear_nv12(struct gbm_device *device,
++                                            uint32_t width, uint32_t height);
++#endif
++
+ int virgl_gbm_convert_format(uint32_t *virgl_format, uint32_t *gbm_format);
+
+ int virgl_gbm_transfer(struct gbm_bo *bo, uint32_t direction, const struct iovec *iovecs,
