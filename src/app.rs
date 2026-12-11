@@ -600,17 +600,21 @@ impl App {
                 Notice::Info(message).show(ui, colors);
             }
             ui.horizontal_wrapped(|ui| {
+                let open_local = cfg!(target_os = "linux")
+                    && self.target == Target::Desktop
+                    && self
+                        .status
+                        .as_ref()
+                        .is_some_and(|status| status.store == Store::Open);
                 if let Some(label) = launch {
                     if primary(ui, !busy, label, colors) {
                         self.request(Action::LaunchGame, ui.ctx());
                     }
+                    if open_local && secondary(ui, !busy, "Открыть Google Play") {
+                        self.switch_page(Page::Play, ui.ctx());
+                        self.request(Action::OpenStore, ui.ctx());
+                    }
                 } else if !busy {
-                    let open_local = cfg!(target_os = "linux")
-                        && self.target == Target::Desktop
-                        && self
-                            .status
-                            .as_ref()
-                            .is_some_and(|status| status.store == Store::Open);
                     let label = if open_local {
                         "Открыть Google Play"
                     } else {

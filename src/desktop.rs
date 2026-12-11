@@ -95,16 +95,21 @@ fn inspect_phone() -> Result<Status, String> {
 
 #[cfg(target_os = "linux")]
 pub fn inspect() -> Result<Status, String> {
+    runtime::availability().map(waydroid_status)
+}
+
+#[cfg(target_os = "linux")]
+fn waydroid_status(availability: runtime::Availability) -> Status {
     use runtime::{Availability, GameState};
-    Ok(match runtime::availability()? {
+    match availability {
         Availability::Uninitialized => Status {
             game: "Установите Android с Google Apps в разделе Google Play.".into(),
             launch_label: None,
             store: Store::PreparePc,
         },
         Availability::Stopped | Availability::Frozen => Status {
-            game: "Откройте Google Play, чтобы запустить Android и найти игру.".into(),
-            launch_label: None,
+            game: "TapShift запустит или возобновит Android и проверит установку игры.".into(),
+            launch_label: Some("Проверить и запустить"),
             store: Store::Open,
         },
         Availability::Running {
@@ -147,7 +152,7 @@ pub fn inspect() -> Result<Status, String> {
                 },
             }
         }
-    })
+    }
 }
 
 #[cfg(windows)]
@@ -216,3 +221,38 @@ pub fn open_web() -> Result<(), String> {
 
 #[cfg(windows)]
 pub use official::open_windows_store;
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use runtime::{Availability, GameState};
+
+    #[test]
+    fn offers_a_checked_game_launch_when_android_is_inactive() {
+        for availability in [Availability::Stopped, Availability::Frozen] {
+            let status = waydroid_status(availability);
+            assert_eq!(status.launch_label, Some("Проверить и запустить"));
+            assert!(matches!(status.store, Store::Open));
+        }
+        assert!(
+            waydroid_status(Availability::Uninitialized)
+                .launch_label
+                .is_none()
+        );
+        for game in [
+            GameState::Missing,
+            GameState::OtherInstaller,
+            GameState::Unverified,
+        ] {
+            assert!(
+                waydroid_status(Availability::Running {
+                    store: true,
+                    game,
+                    windows: true,
+                })
+                .launch_label
+                .is_none()
+            );
+        }
+    }
+}
