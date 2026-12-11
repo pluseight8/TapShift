@@ -39,7 +39,7 @@ cargo build --release --locked
 ./target/release/tapshift
 ```
 
-Для Linux-адаптера нужны Wayland, Waydroid, GNU `timeout` и `gdbus` (в Debian/Ubuntu входит в `libglib2.0-bin`). Команда `tapshift pc setup` запускает установку штатного Android-образа с Google Apps через службу Waydroid. `tapshift store` открывает локальный Google Play. `tapshift doctor` показывает версию Android, заявленные ABI и графические свойства. На подготовленной тестовой среде с авторизованным локальным ADB `tapshift pc check-arm64` проверяет выполнение ARM64-кода. [Подготовка Bazzite](docs/install-linux.md#google-play-в-нативном-waydroid-на-bazzite) · [Проверка ARM64](tools/arm64-probe/README.md)
+Для Linux-адаптера нужны Wayland, Waydroid, GNU `timeout` и `gdbus` (в Debian/Ubuntu входит в `libglib2.0-bin`). Команда `tapshift pc setup` запускает установку штатного Android-образа с Google Apps через службу Waydroid, дожидается загрузки Android и проверяет наличие Google Play. `tapshift store` открывает локальный Google Play. `tapshift doctor` показывает версию Android, заявленные ABI и графические свойства. На подготовленной тестовой среде с авторизованным локальным ADB `tapshift pc check-arm64` проверяет выполнение ARM64-кода. [Подготовка Bazzite](docs/install-linux.md#google-play-в-нативном-waydroid-на-bazzite) · [Проверка ARM64](tools/arm64-probe/README.md)
 
 **Windows.** Для обычной сборки используйте Rust для Windows и инструменты C++ из Visual Studio Build Tools. В PowerShell выполните
 

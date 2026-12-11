@@ -26,7 +26,8 @@ mod linux {
         abi, adb,
         command::{UNINITIALIZED_STATUS, run},
         lifecycle::{
-            Startup, lock_launcher, pause, require_wayland, session_manager_present, thaw, uid,
+            Startup, lock_launcher, pause, require_wayland, session_manager_owner,
+            session_manager_present, stop_owned_session, thaw, uid,
         },
         presentation::{MULTI_WINDOWS, WindowSetup},
         setup,
@@ -42,6 +43,8 @@ mod linux {
     const CLOCK: &str = "com.android.deskclock";
     const STORE: &str = "com.android.vending";
     const ARM64_PROBE: &str = "io.github.pluseight8.tapshiftarm64/.Arm64Probe";
+    const LAUNCHER_INTENT: &str =
+        "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER";
     const READY_TIMEOUT: Duration = Duration::from_secs(90);
     const INSPECT_TIMEOUT: Duration = Duration::from_secs(12);
     const SOURCE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -86,6 +89,14 @@ mod linux {
         startup: Option<Startup>,
     }
 
+    impl ReadyApps {
+        fn owned_session(&self, deadline: Instant) -> Option<String> {
+            self.startup
+                .as_ref()
+                .and_then(|startup| startup.owned_session(deadline))
+        }
+    }
+
     struct AndroidUser {
         transport: String,
         id: u32,
@@ -128,6 +139,19 @@ mod linux {
             Ok(())
         }
 
+        fn launcher(&self, package: &str, deadline: Instant) -> Result<Option<String>, String> {
+            // Launcher activities need not declare CATEGORY_DEFAULT. Resolve
+            // with Package Manager, then start the exact scoped component.
+            let command = format!(
+                "cmd package resolve-activity --brief --user {} {LAUNCHER_INTENT} -p {package}",
+                self.id
+            );
+            let deadline = deadline.min(Instant::now() + SOURCE_TIMEOUT);
+            let output = adb::shell(&self.transport, &command, deadline)
+                .map_err(|error| format!("Не удалось найти активность {package}. {error}"))?;
+            Ok(launcher_component(&output, package).map(str::to_owned))
+        }
+
         fn start_activity(
             &self,
             package: &str,
@@ -138,20 +162,10 @@ mod linux {
             let intent = if let Some(link) = listing {
                 format!("-a android.intent.action.VIEW -d '{link}' -p {package}")
             } else {
-                let filter = "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER";
-                // Launcher activities need not declare CATEGORY_DEFAULT. Resolve
-                // with Package Manager, then start the exact scoped component.
-                let command = format!(
-                    "cmd package resolve-activity --brief --user {} {filter} -p {package}",
-                    self.id
-                );
-                let lookup_deadline = deadline.min(Instant::now() + SOURCE_TIMEOUT);
-                let output = adb::shell(&self.transport, &command, lookup_deadline)
-                    .map_err(|error| format!("Не удалось найти активность {package}. {error}"))?;
-                let Some(component) = launcher_component(&output, package) else {
+                let Some(component) = self.launcher(package, deadline)? else {
                     return Ok(false);
                 };
-                format!("{filter} -n '{component}'")
+                format!("{LAUNCHER_INTENT} -n '{component}'")
             };
             select_window(self, package, serial, deadline)?;
             self.require_current(deadline)?;
@@ -654,14 +668,30 @@ mod linux {
         Ok((deadline, lock))
     }
 
+    fn ready_store(
+        apps: &ReadyApps,
+        user: Option<&AndroidUser>,
+        deadline: Instant,
+    ) -> Result<bool, String> {
+        if !store_available(&apps.list, user, deadline)? {
+            return Ok(false);
+        }
+        if let Some(user) = user {
+            let launchable = user.launcher(STORE, deadline)?.is_some();
+            user.require_current(deadline)?;
+            return Ok(launchable);
+        }
+        Ok(true)
+    }
+
     pub fn start_pc() -> Result<String, String> {
         let (deadline, _lock) = action()?;
         let apps = ready_apps(deadline)?;
         let user = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline)?;
-        Ok(if store_available(&apps.list, user.as_ref(), deadline)? {
-            "Android загрузился. В системе найден пакет Google Play."
+        Ok(if ready_store(&apps, user.as_ref(), deadline)? {
+            "Android загрузился. Google Play найден."
         } else {
-            "Android загрузился. В этой среде отсутствует Google Play."
+            "Android загрузился. В этой среде нет запускаемого Google Play."
         }
         .into())
     }
@@ -671,21 +701,60 @@ mod linux {
         let deadline = Instant::now() + INSPECT_TIMEOUT;
         let _lock = lock_launcher(deadline)?;
         if !matches!(session(deadline)?, Session::Uninitialized) {
-            return Err("Waydroid уже подготовлен. Откройте Google Play.".into());
+            return Err(
+                "Waydroid уже инициализирован. Откройте Google Play через TapShift.".into(),
+            );
         }
         setup::initialize_or_attach()?;
-        if matches!(
-            session(Instant::now() + INSPECT_TIMEOUT)?,
-            Session::Uninitialized
-        ) {
-            return Err("Waydroid не подтвердил готовность образа Android.".into());
+        let deadline = Instant::now() + READY_TIMEOUT;
+        let apps = ready_apps(deadline)?;
+        let owner = apps.owned_session(deadline);
+        let check = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline)
+            .and_then(|user| {
+                if ready_store(&apps, user.as_ref(), deadline)? {
+                    Ok(user)
+                } else {
+                    Err("Android загрузился, но в этой среде нет запускаемого Google Play.".into())
+                }
+            });
+        let user = match check {
+            Ok(user) => user,
+            Err(error) => {
+                if let Some(owner) = owner {
+                    let _ = stop_owned_session(&owner, deadline);
+                }
+                return Err(error);
+            }
+        };
+        if let Some(owner) = owner {
+            let setup = WindowSetup::inspect(deadline)?;
+            if !setup.is_ready() {
+                let (apps, user) =
+                    restart_store_session(setup, user.as_ref(), Some(&owner), deadline)?;
+                if !ready_store(&apps, user.as_ref(), deadline)? {
+                    return Err("После перезапуска Waydroid не нашёл Google Play.".into());
+                }
+            }
         }
         Ok(())
     }
 
-    fn restart_for_windows(setup: WindowSetup, deadline: Instant) -> Result<ReadyApps, String> {
+    fn restart_for_windows(
+        setup: WindowSetup,
+        owner: Option<&str>,
+        deadline: Instant,
+    ) -> Result<ReadyApps, String> {
+        if let Some(owner) = owner
+            && session_manager_owner(deadline).as_deref() != Some(owner)
+        {
+            return Err("Сессия Waydroid изменилась во время настройки окна.".into());
+        }
         setup.apply(deadline)?;
-        run("waydroid", &["session", "stop"], deadline)?;
+        if let Some(owner) = owner {
+            stop_owned_session(owner, deadline)?;
+        } else {
+            run("waydroid", &["session", "stop"], deadline)?;
+        }
         while Instant::now() < deadline {
             if matches!(session(deadline)?, Session::Stopped) && !session_manager_present(deadline)?
             {
@@ -700,6 +769,22 @@ mod linux {
         Err("Waydroid не завершил предыдущую сессию.".into())
     }
 
+    fn restart_store_session(
+        setup: WindowSetup,
+        previous: Option<&AndroidUser>,
+        owner: Option<&str>,
+        deadline: Instant,
+    ) -> Result<(ReadyApps, Option<AndroidUser>), String> {
+        let apps = restart_for_windows(setup, owner, deadline)?;
+        let user = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline)?;
+        if let Some(previous) = previous
+            && user.as_ref().map(|user| user.id) != Some(previous.id)
+        {
+            return Err("Активный профиль Android изменился после перезапуска Waydroid.".into());
+        }
+        Ok((apps, user))
+    }
+
     pub fn open_store(enable_windows: bool) -> Result<PlayOpen, String> {
         let (deadline, _lock) = action()?;
         let mut apps = ready_apps(deadline)?;
@@ -709,21 +794,11 @@ mod linux {
         }
         let setup = WindowSetup::inspect(deadline)?;
         if !setup.is_ready() {
-            let started_here = apps
-                .startup
-                .as_ref()
-                .is_some_and(|startup| startup.owns_session(deadline));
-            if !enable_windows && !started_here {
+            let owner = apps.owned_session(deadline);
+            if !enable_windows && owner.is_none() {
                 return Ok(PlayOpen::NeedsWindows);
             }
-            let previous_user = user.as_ref().map(|user| user.id);
-            apps = restart_for_windows(setup, deadline)?;
-            user = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline)?;
-            if previous_user.is_some() && user.as_ref().map(|user| user.id) != previous_user {
-                return Err(
-                    "Активный профиль Android изменился после перезапуска Waydroid.".into(),
-                );
-            }
+            (apps, user) = restart_store_session(setup, user.as_ref(), owner.as_deref(), deadline)?;
             if !store_available(&apps.list, user.as_ref(), deadline)? {
                 return Err("После перезапуска Waydroid не нашёл Google Play.".into());
             }

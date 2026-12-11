@@ -218,8 +218,7 @@ fn open_pc_store(enable_windows: bool) -> Result<&'static str, String> {
 
 #[cfg(target_os = "linux")]
 pub fn prepare_pc() -> Result<&'static str, String> {
-    runtime::open_setup()
-        .map(|()| "Waydroid установил образ Android с Google Apps. Откройте Google Play.")
+    runtime::open_setup().map(|()| "Android загрузился. Google Play найден.")
 }
 
 #[cfg(target_os = "linux")]

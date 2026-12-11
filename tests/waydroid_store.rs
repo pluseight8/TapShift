@@ -1,6 +1,11 @@
 #![cfg(target_os = "linux")]
 
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+use std::{
+    fs,
+    os::unix::{fs::PermissionsExt, net::UnixListener},
+    path::Path,
+    process::{Command, Output},
+};
 
 const TAPSHIFT: &str = env!("CARGO_BIN_EXE_tapshift");
 const PLAY: &str = "com.android.vending";
@@ -43,6 +48,191 @@ fn without_adb_store_opens_google_play_directly() {
         .filter(|line| line.starts_with("app ") && *line != "app list")
         .collect();
     assert_eq!(dispatches, ["app launch com.android.vending"]);
+}
+
+fn run_setup(event: &str, package: &str, session: &str) -> (Output, String) {
+    let temp = waydroid_fixture();
+    let path = temp.path();
+    let waydroid = path.join("waydroid");
+    fs::write(&waydroid, include_str!("fixtures/waydroid_setup.sh")).unwrap();
+    fs::hard_link(waydroid, path.join("gdbus")).unwrap();
+    let _wayland = UnixListener::bind(path.join("wayland-test")).unwrap();
+    let mut cli = Command::new("timeout");
+    fixture_env(&mut cli, path);
+    let output = cli
+        .args(["15", TAPSHIFT, "pc", "setup"])
+        .env("WAYLAND_DISPLAY", "wayland-test")
+        .env(
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            format!("unix:path={}/no-bus", path.display()),
+        )
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}/no-bus", path.display()),
+        )
+        .env("TEST_INIT_EVENT", event)
+        .env("TEST_LAUNCHABLE_PACKAGE", package)
+        .env("TEST_SESSION", session)
+        .output()
+        .unwrap();
+    let calls = fs::read_to_string(path.join("calls")).unwrap();
+    let attaches = Path::new("/var/lib/waydroid/waydroid.cfg")
+        .try_exists()
+        .unwrap();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|c| c.contains("id.waydro.Initializer.Init "))
+            .count(),
+        usize::from(!attaches),
+        "{output:?}\n{calls}"
+    );
+    (output, calls)
+}
+
+#[test]
+fn setup_confirms_google_play_after_the_initializer_finishes() {
+    for (event, package, success) in [
+        ("Finished", PLAY, true),
+        ("Finished", "com.android.deskclock", false),
+        ("Finished", "com.android.vending.extra", false),
+        ("Interrupted", PLAY, false),
+    ] {
+        let (output, calls) = run_setup(event, package, "running");
+        let evidence = format!("{event} {package}: {output:?}\n{calls}");
+        assert_ne!(output.status.code(), Some(124), "{evidence}");
+        assert_eq!(output.status.success(), success, "{evidence}");
+        assert!(
+            calls.lines().any(|c| c.starts_with("gdbus monitor ")),
+            "{evidence}"
+        );
+        assert!(
+            !calls.contains("waydroid session ")
+                && !calls.contains("Manager.Stop")
+                && !calls.contains("waydroid prop set "),
+            "{evidence}"
+        );
+        let apps: Vec<_> = calls
+            .lines()
+            .filter(|c| c.starts_with("waydroid app "))
+            .collect();
+        if event == "Finished" {
+            assert_eq!(apps, ["waydroid app list"], "{evidence}");
+            let before_list = calls.split_once("waydroid app list").unwrap().0;
+            assert!(
+                before_list
+                    .lines()
+                    .filter(|c| *c == "waydroid prop get sys.boot_completed")
+                    .count()
+                    >= 2,
+                "{evidence}"
+            );
+            if success {
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout).trim(),
+                    "Android загрузился. Google Play найден.",
+                    "{evidence}"
+                );
+            } else {
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("Google Play"),
+                    "{evidence}"
+                );
+            }
+        } else {
+            assert!(
+                apps.is_empty() && !calls.contains("sys.boot_completed"),
+                "{evidence}"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("прервал"),
+                "{evidence}"
+            );
+        }
+    }
+}
+
+const STOP_OWNED: &str = "gdbus call --session --dest :1.42 --object-path /SessionManager --method id.waydro.SessionManager.Stop";
+
+fn setup_session_calls(calls: &str) -> Vec<&str> {
+    let dbus = "gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus --method org.freedesktop.DBus.";
+    calls
+        .lines()
+        .map(|c| c.strip_prefix(dbus).unwrap_or(c))
+        .filter(|c| {
+            c.starts_with("waydroid session ")
+                || c.starts_with("waydroid container ")
+                || c.starts_with("waydroid prop set ")
+                || c.starts_with("waydroid app ")
+                || c.starts_with("GetNameOwner ")
+                || c.starts_with("GetConnectionUnixProcessID ")
+                || c.contains("Manager.Stop")
+        })
+        .collect()
+}
+
+#[test]
+fn setup_applies_window_settings_and_rechecks_play_after_one_owned_restart() {
+    let (output, calls) = run_setup("Finished", PLAY, "stopped");
+    assert!(output.status.success(), "{output:?}\n{calls}");
+    assert_eq!(
+        setup_session_calls(&calls),
+        [
+            "waydroid session start",
+            "waydroid app list",
+            "GetNameOwner id.waydro.Session",
+            "GetConnectionUnixProcessID :1.42",
+            "GetNameOwner id.waydro.Session",
+            "waydroid prop set persist.waydroid.multi_windows true",
+            STOP_OWNED,
+            "waydroid session start",
+            "waydroid app list",
+        ],
+        "{calls}"
+    );
+}
+
+#[test]
+fn setup_stops_its_own_session_if_google_play_is_missing() {
+    let (output, calls) = run_setup("Finished", "com.android.deskclock", "stopped");
+    assert!(
+        !output.status.success() && String::from_utf8_lossy(&output.stderr).contains("Google Play"),
+        "{output:?}\n{calls}"
+    );
+    assert_eq!(
+        setup_session_calls(&calls),
+        [
+            "waydroid session start",
+            "waydroid app list",
+            "GetNameOwner id.waydro.Session",
+            "GetConnectionUnixProcessID :1.42",
+            STOP_OWNED,
+        ],
+        "{calls}"
+    );
+}
+
+#[test]
+fn setup_does_not_stop_the_replacement_session_when_ownership_changes() {
+    let (output, calls) = run_setup("Finished", PLAY, "replaced");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("NameHasNoOwner"),
+        "{output:?}\n{calls}"
+    );
+    assert_eq!(
+        setup_session_calls(&calls),
+        [
+            "waydroid session start",
+            "waydroid app list",
+            "GetNameOwner id.waydro.Session",
+            "GetConnectionUnixProcessID :1.42",
+            "GetNameOwner id.waydro.Session",
+            "waydroid prop set persist.waydroid.multi_windows true",
+            STOP_OWNED,
+        ],
+        "{calls}"
+    );
 }
 
 #[test]

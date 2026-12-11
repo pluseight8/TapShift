@@ -18,6 +18,7 @@ use std::{
 };
 
 const RECHECK: Duration = Duration::from_millis(450);
+const SESSION_SERVICE: &str = "id.waydro.Session";
 
 pub(super) fn uid() -> Result<u32, String> {
     fs::metadata("/proc/self")
@@ -168,26 +169,16 @@ impl Startup {
         }
     }
 
-    pub(super) fn owns_session(&self, deadline: Instant) -> bool {
-        let Some(child) = &self.child else {
-            return false;
-        };
-        let value = run(
-            "gdbus",
-            &[
-                "call",
-                "--session",
-                "--dest",
-                "org.freedesktop.DBus",
-                "--object-path",
-                "/org/freedesktop/DBus",
-                "--method",
-                "org.freedesktop.DBus.GetConnectionUnixProcessID",
-                "id.waydro.Session",
-            ],
+    pub(super) fn owned_session(&self, deadline: Instant) -> Option<String> {
+        let child = self.child.as_ref()?;
+        let owner = session_manager_owner(deadline)?;
+        let pid = session_lookup(
+            "org.freedesktop.DBus.GetConnectionUnixProcessID",
+            &owner,
             deadline,
-        );
-        value.is_ok_and(|value| value == format!("(uint32 {},)", child.id()))
+        )
+        .ok()?;
+        (pid == format!("(uint32 {},)", child.id())).then_some(owner)
     }
 }
 
@@ -201,8 +192,8 @@ impl Drop for Startup {
     }
 }
 
-pub(super) fn session_manager_present(deadline: Instant) -> Result<bool, String> {
-    let state = run(
+fn session_lookup(method: &str, name: &str, deadline: Instant) -> Result<String, String> {
+    run(
         "gdbus",
         &[
             "call",
@@ -212,12 +203,54 @@ pub(super) fn session_manager_present(deadline: Instant) -> Result<bool, String>
             "--object-path",
             "/org/freedesktop/DBus",
             "--method",
-            "org.freedesktop.DBus.NameHasOwner",
-            "id.waydro.Session",
+            method,
+            name,
+        ],
+        deadline,
+    )
+}
+
+pub(super) fn session_manager_present(deadline: Instant) -> Result<bool, String> {
+    session_lookup(
+        "org.freedesktop.DBus.NameHasOwner",
+        SESSION_SERVICE,
+        deadline,
+    )
+    .map(|state| state == "(true,)")
+}
+
+pub(super) fn session_manager_owner(deadline: Instant) -> Option<String> {
+    let response = session_lookup(
+        "org.freedesktop.DBus.GetNameOwner",
+        SESSION_SERVICE,
+        deadline,
+    )
+    .ok()?;
+    let owner = response.strip_prefix("(':")?.strip_suffix("',)")?;
+    let (connection, serial) = owner.split_once('.')?;
+    connection.parse::<u32>().ok()?;
+    serial.parse::<u64>().ok()?;
+    Some(format!(":{owner}"))
+}
+
+pub(super) fn stop_owned_session(owner: &str, deadline: Instant) -> Result<(), String> {
+    // Address the connection we identified. The Waydroid CLI falls back to
+    // stopping the container globally when the session manager disappears.
+    run(
+        "gdbus",
+        &[
+            "call",
+            "--session",
+            "--dest",
+            owner,
+            "--object-path",
+            "/SessionManager",
+            "--method",
+            "id.waydro.SessionManager.Stop",
         ],
         deadline,
     )?;
-    Ok(state.trim() == "(true,)")
+    Ok(())
 }
 
 pub(super) fn thaw(deadline: Instant) -> Result<(), String> {

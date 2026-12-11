@@ -20,7 +20,7 @@
 
 Запустите TapShift в обычной графической сессии Bazzite. Для этого сценария нужен системный пакет Waydroid.
 
-1. Если Waydroid ещё не подготовлен, выберите **Google Play → Установить Android с Google Apps**. Системная служба Waydroid загрузит штатный образ для личного использования. Если система запросит права администратора, подтвердите запрос в системном диалоге, затем дождитесь завершения загрузки и установки. Если у вас уже есть подготовленный контейнер с Google Play, переходите к следующему шагу. [Bazzite](https://docs.bazzite.gg/Installing_and_Managing_Software/Waydroid_Setup_Guide/) · [Лицензирование Waydroid](https://waydro.id/licensing.html)
+1. Если Waydroid ещё не подготовлен, выберите **Google Play → Установить Android с Google Apps**. Системная служба Waydroid загрузит штатный образ для личного использования. Если система запросит права администратора, подтвердите запрос в системном диалоге. TapShift дождётся загрузки Android и проверит наличие Google Play. Если у вас уже есть подготовленный контейнер с Google Play, переходите к следующему шагу. [Bazzite](https://docs.bazzite.gg/Installing_and_Managing_Software/Waydroid_Setup_Guide/) · [Лицензирование Waydroid](https://waydro.id/licensing.html)
 2. Выберите **Открыть Google Play**. Для запуска Android в GNOME TapShift применяет компактный профиль с одним окном. Размер по умолчанию — 1280×800, заданные размеры Waydroid сохраняются. Если сессия уже работает и для применения профиля нужен перезапуск, сохраните данные открытых Android-приложений и нажмите **Настроить окно Waydroid и открыть Play**.
 3. Войдите в Google в окне магазина. При поиске вручную выберите **Brawl Stars** от **Supercell**. Если доступна кнопка **Установить**, нажмите её и после установки нажмите **Играть**. [Сквозная проверка](play-validation.md#linux-без-телефона)
 
@@ -32,7 +32,7 @@
 
 Те же действия доступны из терминала.
 
-- `./TapShift-x86_64.AppImage pc setup` запускает штатную установку Android с Google Apps через службу Waydroid.
+- `./TapShift-x86_64.AppImage pc setup` запускает штатную установку Android с Google Apps через службу Waydroid и проверяет наличие магазина после загрузки Android.
 - `./TapShift-x86_64.AppImage store` открывает Play в готовой среде.
 - `./TapShift-x86_64.AppImage store --enable-windows` разрешает перезапуск Waydroid, если настройки окна нужно применить к работающей сессии. Сначала сохраните данные открытых Android-приложений.
 - `./TapShift-x86_64.AppImage doctor` показывает состояние Android, ABI и графические свойства.

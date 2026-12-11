@@ -1,0 +1,79 @@
+#!/bin/sh
+set -eu
+program=${0##*/}
+manager="$XDG_DATA_HOME/manager.pid"
+owner="$XDG_DATA_HOME/manager.owner"
+windows="$XDG_DATA_HOME/multi_windows"
+printf '%s %s\n' "$program" "$*" >> "$XDG_DATA_HOME/calls"
+case "$program $1" in
+    "gdbus introspect") echo 'interface id.waydro.Initializer {' ;;
+    "gdbus monitor")
+        echo 'The name id.waydro.Container is owned by :1.42'
+        echo "/Initializer: id.waydro.Initializer.ProgressChanged ('Preparing image',)"
+        if [ "$TEST_INIT_EVENT" = Finished ]; then
+            touch "$XDG_DATA_HOME/prepared"
+        fi
+        printf '/Initializer: id.waydro.Initializer.%s ()\n' "$TEST_INIT_EVENT" ;;
+    "gdbus call")
+        # A fresh host requests the GAPPS initializer. An existing configuration
+        # makes TapShift observe the same signals from the running installer.
+        case "$*" in
+            *"id.waydro.Initializer.Init "*"GAPPS"*) echo '()' ;;
+            *"NameHasOwner id.waydro.Session")
+                if [ -f "$manager" ]; then echo '(true,)'; else echo '(false,)'; fi ;;
+            *"GetNameOwner id.waydro.Session") printf "('%s',)\n" "$(cat "$owner")" ;;
+            *"GetConnectionUnixProcessID :1.42") printf '(uint32 %s,)\n' "$(cat "$manager")" ;;
+            "call --session --dest :1.42 --object-path /SessionManager --method id.waydro.SessionManager.Stop")
+                if [ "$(cat "$owner")" != :1.42 ]; then
+                    echo 'org.freedesktop.DBus.Error.NameHasNoOwner' >&2
+                    exit 1
+                fi
+                rm "$manager" "$owner" "$XDG_DATA_HOME/booting"
+                echo '()' ;;
+            *) exit 64 ;;
+        esac ;;
+    "waydroid status")
+        if [ ! -f "$XDG_DATA_HOME/prepared" ]; then
+            echo 'Waydroid is not initialized, run "waydroid init"'
+        elif [ "$TEST_SESSION" != running ] && [ ! -f "$manager" ]; then
+            echo 'Session: STOPPED'
+        else
+            printf 'Session: RUNNING\nContainer: RUNNING\nSession user: test(%s)\nIP address: UNKNOWN\n' "$(id -u)"
+        fi ;;
+    "waydroid session")
+        [ "$TEST_SESSION" != running ]
+        case "$2" in
+            start)
+                launcher_pid=$PPID
+                if [ -f "$windows" ]; then echo ':1.43'; else echo ':1.42'; fi > "$owner"
+                echo "$$" > "$manager"
+                while [ -d "/proc/$launcher_pid" ] && [ "$(cat "$manager" 2>/dev/null)" = "$$" ]; do
+                    sleep 0.05
+                done ;;
+            *) exit 64 ;;
+        esac ;;
+    "waydroid prop")
+        case "$*" in
+            'prop get sys.boot_completed')
+                if [ -f "$XDG_DATA_HOME/booting" ]; then
+                    echo 1
+                else
+                    touch "$XDG_DATA_HOME/booting"
+                    echo 0
+                fi ;;
+            'prop get persist.waydroid.multi_windows')
+                if [ -f "$windows" ]; then echo true; else echo false; fi ;;
+            'prop set persist.waydroid.multi_windows true')
+                touch "$windows"
+                if [ "$TEST_SESSION" = replaced ]; then
+                    echo ':1.99' > "$owner"
+                    # The original child leaves when it loses its session.
+                    echo 'replaced' > "$manager"
+                fi ;;
+            *) exit 64 ;;
+        esac ;;
+    "waydroid app")
+        [ "$*" = "app list" ]
+        printf 'packageName: %s\n' "$TEST_LAUNCHABLE_PACKAGE" ;;
+    *) exit 64 ;;
+esac
