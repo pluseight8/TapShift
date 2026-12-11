@@ -69,7 +69,6 @@ mod linux {
     pub enum PlayOpen {
         Store,
         Listing,
-        ListingRequested,
         NeedsWindows,
     }
 
@@ -93,26 +92,75 @@ mod linux {
     }
 
     impl AndroidUser {
-        fn from_existing_transport(serial: Option<&str>, deadline: Instant) -> Option<Self> {
+        fn from_existing_transport(
+            serial: Option<&str>,
+            deadline: Instant,
+        ) -> Result<Option<Self>, String> {
             let deadline = deadline.min(Instant::now() + SOURCE_TIMEOUT);
-            let transport = adb::connected_transport(serial?, deadline)?;
-            let id = adb::active_user(&transport, deadline)?;
-            Some(Self { transport, id })
+            let Some(transport) =
+                serial.and_then(|serial| adb::connected_transport(serial, deadline))
+            else {
+                return Ok(None);
+            };
+            let id = adb::active_user(&transport, deadline)
+                .ok_or("Не удалось определить активный профиль Android.")?;
+            Ok(Some(Self { transport, id }))
         }
 
-        fn game_installer(&self, deadline: Instant) -> Option<String> {
-            adb::installer(&self.transport, self.id, BRAWL_STARS.package, deadline)
+        fn package(
+            &self,
+            package: &str,
+            deadline: Instant,
+        ) -> Result<Option<adb::InstalledPackage>, String> {
+            adb::package(&self.transport, self.id, package, deadline).map_err(|error| {
+                format!("Не удалось проверить пакет {package} в активном профиле Android. {error}")
+            })
         }
 
-        fn open_play_listing(&self, deadline: Instant) -> bool {
-            let deadline = deadline.min(Instant::now() + Duration::from_secs(3));
-            let command = format!(
-                "am start -W --user {} -a android.intent.action.VIEW -d '{}' -p {STORE}",
-                self.id,
-                BRAWL_STARS.market_url(),
-            );
-            adb::shell(&self.transport, &command, deadline)
-                .is_ok_and(|output| activity_started(&output, STORE))
+        fn require_current(&self, deadline: Instant) -> Result<(), String> {
+            let deadline = deadline.min(Instant::now() + SOURCE_TIMEOUT);
+            if adb::active_user(&self.transport, deadline) != Some(self.id) {
+                return Err(
+                    "Активный профиль Android изменился или стал недоступен. Повторите запуск."
+                        .into(),
+                );
+            }
+            Ok(())
+        }
+
+        fn start_activity(
+            &self,
+            package: &str,
+            listing: Option<&str>,
+            serial: Option<&str>,
+            deadline: Instant,
+        ) -> Result<bool, String> {
+            let intent = if let Some(link) = listing {
+                format!("-a android.intent.action.VIEW -d '{link}' -p {package}")
+            } else {
+                let filter = "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER";
+                // Launcher activities need not declare CATEGORY_DEFAULT. Resolve
+                // with Package Manager, then start the exact scoped component.
+                let command = format!(
+                    "cmd package resolve-activity --brief --user {} {filter} -p {package}",
+                    self.id
+                );
+                let lookup_deadline = deadline.min(Instant::now() + SOURCE_TIMEOUT);
+                let output = adb::shell(&self.transport, &command, lookup_deadline)
+                    .map_err(|error| format!("Не удалось найти активность {package}. {error}"))?;
+                let Some(component) = launcher_component(&output, package) else {
+                    return Ok(false);
+                };
+                format!("{filter} -n '{component}'")
+            };
+            select_window(self, package, serial, deadline)?;
+            self.require_current(deadline)?;
+            let launch_deadline = deadline.min(Instant::now() + Duration::from_secs(12));
+            let command = format!("am start -W --user {} {intent}", self.id);
+            let output = adb::shell(&self.transport, &command, launch_deadline)
+                .map_err(|error| format!("Android не подтвердил запуск {package}. {error}"))?;
+            self.require_current(deadline)?;
+            Ok(activity_started(&output, package))
         }
 
         fn wait_for_activity(&self, package: &str, deadline: Instant) -> Result<(), String> {
@@ -122,7 +170,7 @@ mod linux {
                         format!("Запрос запуска передан. Не удалось проверить активность Android: {error}")
                     })?;
                 if adb::resumed(&dump, self.id, package) {
-                    return Ok(());
+                    return self.require_current(deadline);
                 }
                 pause(deadline);
             }
@@ -142,6 +190,17 @@ mod linux {
             && field(output, "Activity")
                 .and_then(|component| component.split_once('/'))
                 .is_some_and(|(name, activity)| name == package && !activity.is_empty())
+    }
+
+    fn launcher_component<'a>(output: &'a str, package: &str) -> Option<&'a str> {
+        let component = output.trim().lines().last()?.trim();
+        let (owner, class) = component.split_once('/')?;
+        (owner == package
+            && !class.is_empty()
+            && class
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'.' | b'_' | b'$')))
+        .then_some(component)
     }
 
     fn parse_session(status: &str, uid: u32) -> Result<Session, String> {
@@ -201,23 +260,39 @@ mod linux {
         }
     }
 
+    fn store_available(
+        apps: &str,
+        user: Option<&AndroidUser>,
+        deadline: Instant,
+    ) -> Result<bool, String> {
+        match user {
+            Some(user) => Ok(user.package(STORE, deadline)?.is_some()),
+            None => Ok(listed(apps, STORE)),
+        }
+    }
+
     fn inventory(
         apps: &str,
         serial: Option<&str>,
         deadline: Instant,
     ) -> Result<Availability, String> {
-        let store = listed(apps, STORE);
+        let user = AndroidUser::from_existing_transport(serial, deadline)?;
+        let store = store_available(apps, user.as_ref(), deadline)?;
         let windows = store && WindowSetup::inspect(deadline)?.is_ready();
-        let game = listed(apps, BRAWL_STARS.package);
-        let installer = if game {
-            AndroidUser::from_existing_transport(serial, deadline)
-                .and_then(|user| user.game_installer(deadline))
-        } else {
-            None
+        let game = match user {
+            Some(user) => {
+                let package = user.package(BRAWL_STARS.package, deadline)?;
+                user.require_current(deadline)?;
+                game_state(
+                    package.is_some(),
+                    package.as_ref().and_then(|p| p.installer.as_deref()),
+                )
+            }
+            None => game_state(listed(apps, BRAWL_STARS.package), None),
         };
         Ok(Availability::Running {
             store,
-            game: game_state(game, installer.as_deref()),
+            game,
             windows,
         })
     }
@@ -421,7 +496,7 @@ mod linux {
         {
             return Err("Android заявляет arm64-v8a, но Native Bridge на x86-64 отключён.".into());
         }
-        let user = AndroidUser::from_existing_transport(serial.as_deref(), deadline).ok_or(
+        let user = AndroidUser::from_existing_transport(serial.as_deref(), deadline)?.ok_or(
             "Для проверки выполнения ARM64 нужен уже авторизованный локальный ADB этой сессии.",
         )?;
         let rounds = 200_000;
@@ -547,31 +622,30 @@ mod linux {
     ) -> Result<(), String> {
         ready_session(expected_serial, deadline)?;
         run("waydroid", &["app", "launch", package], deadline)?;
+        confirm_window(package, deadline)
+    }
+
+    fn select_window(
+        user: &AndroidUser,
+        package: &str,
+        expected_serial: Option<&str>,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        ready_session(expected_serial, deadline)?;
+        user.require_current(deadline)?;
+        run(
+            "waydroid",
+            &["prop", "set", "waydroid.active_apps", package],
+            deadline,
+        )?;
+        confirm_window(package, deadline)
+    }
+
+    fn confirm_window(package: &str, deadline: Instant) -> Result<(), String> {
         if property("waydroid.active_apps", deadline)? != package {
             return Err(format!("Waydroid не подтвердил выбор окна {package}."));
         }
         Ok(())
-    }
-
-    fn request_play_listing(
-        expected_serial: Option<&str>,
-        deadline: Instant,
-    ) -> Result<bool, String> {
-        ready_session(expected_serial, deadline)?;
-        let link = BRAWL_STARS.market_url();
-        if run(
-            "waydroid",
-            &["app", "intent", "android.intent.action.VIEW", &link],
-            deadline,
-        )
-        .is_err()
-        {
-            return Ok(false);
-        }
-        ready_session(expected_serial, deadline)?;
-        // The resolver and active-app property can identify the selected window,
-        // but the Waydroid CLI does not acknowledge the listing that was shown.
-        Ok(property("waydroid.active_apps", deadline).as_deref() == Ok(STORE))
     }
 
     fn action() -> Result<(Instant, File), String> {
@@ -583,7 +657,8 @@ mod linux {
     pub fn start_pc() -> Result<String, String> {
         let (deadline, _lock) = action()?;
         let apps = ready_apps(deadline)?;
-        Ok(if listed(&apps.list, STORE) {
+        let user = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline)?;
+        Ok(if store_available(&apps.list, user.as_ref(), deadline)? {
             "Android загрузился. В системе найден пакет Google Play."
         } else {
             "Android загрузился. В этой среде отсутствует Google Play."
@@ -628,7 +703,8 @@ mod linux {
     pub fn open_store(enable_windows: bool) -> Result<PlayOpen, String> {
         let (deadline, _lock) = action()?;
         let mut apps = ready_apps(deadline)?;
-        if !listed(&apps.list, STORE) {
+        let mut user = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline)?;
+        if !store_available(&apps.list, user.as_ref(), deadline)? {
             return Err("В этой среде Waydroid нет запускаемого Google Play.".into());
         }
         let setup = WindowSetup::inspect(deadline)?;
@@ -640,60 +716,65 @@ mod linux {
             if !enable_windows && !started_here {
                 return Ok(PlayOpen::NeedsWindows);
             }
+            let previous_user = user.as_ref().map(|user| user.id);
             apps = restart_for_windows(setup, deadline)?;
-            if !listed(&apps.list, STORE) {
+            user = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline)?;
+            if previous_user.is_some() && user.as_ref().map(|user| user.id) != previous_user {
+                return Err(
+                    "Активный профиль Android изменился после перезапуска Waydroid.".into(),
+                );
+            }
+            if !store_available(&apps.list, user.as_ref(), deadline)? {
                 return Err("После перезапуска Waydroid не нашёл Google Play.".into());
             }
         }
         let serial = apps.serial.as_deref();
-        if let Some(user) = AndroidUser::from_existing_transport(serial, deadline) {
+        if let Some(user) = user {
+            if user.start_activity(STORE, Some(&BRAWL_STARS.market_url()), serial, deadline)? {
+                return Ok(PlayOpen::Listing);
+            }
+            if !user.start_activity(STORE, None, serial, deadline)? {
+                return Err("Android не подтвердил открытие Google Play.".into());
+            }
+        } else {
             launch_package(STORE, serial, deadline)?;
-            return Ok(if user.open_play_listing(deadline) {
-                PlayOpen::Listing
-            } else {
-                PlayOpen::Store
-            });
         }
-        if request_play_listing(serial, deadline)? {
-            return Ok(PlayOpen::ListingRequested);
-        }
-        launch_package(STORE, serial, deadline)?;
         Ok(PlayOpen::Store)
     }
 
     pub fn launch_game() -> Result<(), String> {
         let (deadline, _lock) = action()?;
         let apps = ready_apps(deadline)?;
-        if !listed(&apps.list, STORE) {
+        let serial = apps.serial.as_deref();
+        let user = AndroidUser::from_existing_transport(serial, deadline)?;
+        if !store_available(&apps.list, user.as_ref(), deadline)? {
             return Err("В этой среде Waydroid нет запускаемого Google Play.".into());
         }
-        if !listed(&apps.list, BRAWL_STARS.package) {
-            return Err("Brawl Stars отсутствует. Установите игру через Google Play.".into());
-        }
+        let missing = "Brawl Stars отсутствует. Установите игру через Google Play.";
+        let Some(user) = user else {
+            return Err(if listed(&apps.list, BRAWL_STARS.package) {
+                "Активный профиль Waydroid недоступен через локальный ADB. Откройте Brawl Stars в Google Play."
+            } else {
+                missing
+            }.into());
+        };
+        let game = user
+            .package(BRAWL_STARS.package, deadline)?
+            .ok_or(missing)?;
         if !WindowSetup::inspect(deadline)?.is_ready() {
             return Err("Настройте окно Waydroid в разделе Google Play.".into());
         }
-        let unverified =
-            "TapShift не смог подтвердить источник установки. Откройте Brawl Stars в Google Play.";
-        let user = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline).ok_or(
-            "Активный профиль Waydroid недоступен через локальный ADB. Откройте Brawl Stars в Google Play.",
+        let installer = game.installer.as_deref().ok_or(
+            "TapShift не смог подтвердить источник установки. Откройте Brawl Stars в Google Play.",
         )?;
-        let installer = user.game_installer(deadline).ok_or(unverified)?;
         if installer != STORE {
             return Err(
                 "Android указал другого установщика Brawl Stars. Откройте Google Play.".into(),
             );
         }
-        if adb::active_user(
-            &user.transport,
-            deadline.min(Instant::now() + SOURCE_TIMEOUT),
-        ) != Some(user.id)
-        {
-            return Err(
-                "Активный профиль Android изменился или стал недоступен. Повторите запуск.".into(),
-            );
+        if !user.start_activity(BRAWL_STARS.package, None, serial, deadline)? {
+            return Err("Android не подтвердил запрос запуска Brawl Stars.".into());
         }
-        launch_package(BRAWL_STARS.package, apps.serial.as_deref(), deadline)?;
         user.wait_for_activity(
             BRAWL_STARS.package,
             deadline.min(Instant::now() + Duration::from_secs(15)),
@@ -723,7 +804,8 @@ mod linux {
             return Err("Для пробы требуется режим отдельных окон Waydroid".into());
         }
         launch_package(CLOCK, apps.serial.as_deref(), deadline)?;
-        if let Some(user) = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline) {
+        if let Some(user) = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline)?
+        {
             user.wait_for_activity(CLOCK, deadline.min(Instant::now() + Duration::from_secs(4)))?;
             return Ok("Android подтвердил активность системных часов.".into());
         }
@@ -770,6 +852,18 @@ mod linux {
                 STORE
             ));
             assert!(!activity_started("Status: ok\n", STORE));
+        }
+
+        #[test]
+        fn launcher_resolution_requires_a_component_in_the_requested_package() {
+            let component = "com.android.vending/.Main$Splash";
+            let response = format!("priority=0 isDefault=false\n{component}\r\n");
+            assert_eq!(launcher_component(&response, STORE), Some(component));
+            assert_eq!(launcher_component("android/.ResolverActivity", STORE), None);
+            assert_eq!(
+                launcher_component("com.android.vending/.Main extra", STORE),
+                None
+            );
         }
 
         #[test]

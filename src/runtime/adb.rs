@@ -89,12 +89,17 @@ pub(super) fn active_user(transport: &str, deadline: Instant) -> Option<u32> {
         .ok()
 }
 
-pub(super) fn installer(
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct InstalledPackage {
+    pub installer: Option<String>,
+}
+
+pub(super) fn package(
     transport: &str,
     user: u32,
     package: &str,
     deadline: Instant,
-) -> Option<String> {
+) -> io::Result<Option<InstalledPackage>> {
     // The package name comes from the project catalog. Both reads use the
     // same transport ID so a reconnect cannot redirect the second query.
     let deadline = deadline.min(Instant::now() + Duration::from_secs(2));
@@ -102,9 +107,8 @@ pub(super) fn installer(
         transport,
         &format!("pm list packages -i --user {user} {package}"),
         deadline,
-    )
-    .ok()?;
-    parse_installer(&text, package).map(str::to_owned)
+    )?;
+    parse_package(&text, package)
 }
 
 pub(super) fn shell(transport: &str, command: &str, deadline: Instant) -> io::Result<String> {
@@ -142,16 +146,33 @@ pub(super) fn resumed(text: &str, user: u32, package: &str) -> bool {
     })
 }
 
-fn parse_installer<'a>(text: &'a str, package: &str) -> Option<&'a str> {
-    text.lines().find_map(|line| {
+fn parse_package(text: &str, package: &str) -> io::Result<Option<InstalledPackage>> {
+    let mut installed = None;
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         let mut fields = line.split_whitespace();
-        if fields.next()?.strip_prefix("package:")? != package {
-            return None;
+        let invalid = || io::Error::other("Неверный ответ Android о пакете");
+        let name = fields
+            .next()
+            .and_then(|field| field.strip_prefix("package:"))
+            .ok_or_else(invalid)?;
+        let installer = fields
+            .next()
+            .and_then(|field| field.strip_prefix("installer="))
+            .ok_or_else(invalid)?;
+        if fields.next().is_some() {
+            return Err(invalid());
         }
-        let installer = fields.next()?.strip_prefix("installer=")?;
-        (!installer.is_empty() && installer != "null" && fields.next().is_none())
-            .then_some(installer)
-    })
+        if name == package {
+            if installed.is_some() {
+                return Err(invalid());
+            }
+            installed = Some(InstalledPackage {
+                installer: (!installer.is_empty() && installer != "null")
+                    .then(|| installer.to_owned()),
+            });
+        }
+    }
+    Ok(installed)
 }
 
 #[cfg(test)]
@@ -166,20 +187,27 @@ mod tests {
     }
 
     #[test]
-    fn reads_only_the_exact_package_installer() {
+    fn distinguishes_an_absent_package_from_an_unknown_installer() {
         let text = "package:com.game.extra installer=com.store\r\npackage:com.game  installer=com.android.vending\r\n";
         assert_eq!(
-            parse_installer(text, "com.game"),
-            Some("com.android.vending")
+            parse_package(text, "com.game").unwrap(),
+            Some(InstalledPackage {
+                installer: Some("com.android.vending".into())
+            })
         );
         assert_eq!(
-            parse_installer("package:com.game installer=null", "com.game"),
+            parse_package("package:com.game installer=null", "com.game").unwrap(),
+            Some(InstalledPackage { installer: None })
+        );
+        assert_eq!(
+            parse_package(
+                "package:com.game.extra installer=com.android.shell",
+                "com.game"
+            )
+            .unwrap(),
             None
         );
-        assert_eq!(
-            parse_installer("package:com.game installer=com.android.shell", "com.game"),
-            Some("com.android.shell")
-        );
+        assert!(parse_package("Error: unknown user", "com.game").is_err());
     }
 
     #[test]

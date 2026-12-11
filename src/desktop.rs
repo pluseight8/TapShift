@@ -209,9 +209,6 @@ fn open_pc_store(enable_windows: bool) -> Result<&'static str, String> {
         runtime::PlayOpen::Listing => {
             Ok("Запрос на открытие карточки Brawl Stars передан Google Play.")
         }
-        runtime::PlayOpen::ListingRequested => Ok(
-            "Ссылка на Brawl Stars отправлена в Waydroid. Проверьте карточку в окне Google Play.",
-        ),
         runtime::PlayOpen::Store => {
             Ok("Запрос на открытие Google Play передан. В магазине найдите Brawl Stars.")
         }

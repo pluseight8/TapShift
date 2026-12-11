@@ -1,0 +1,163 @@
+"""Private ADB smart-socket fixture, invoked by the Linux CLI integration test."""
+
+import os
+from pathlib import Path
+import socketserver
+import subprocess
+import sys
+import threading
+
+STORE = "com.android.vending"
+GAME = "com.supercell.brawlstars"
+CURRENT = "am get-current-user"
+PACKAGES = "pm list packages -i --user 10 "
+LAUNCHER = "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER"
+RESOLVE = f"cmd package resolve-activity --brief --user 10 {LAUNCHER} -p "
+LISTING = f"am start -W --user 10 -a android.intent.action.VIEW -d 'market://details?id={GAME}' -p {STORE}"
+ACTIVITIES = "dumpsys activity activities"
+ADDRESS = "192.0.2.50"
+DEVICES = f"phone device transport_id:5\n{ADDRESS}:5555 device transport_id:17\n".encode()
+
+
+def start_main(package):
+    return f"am start -W --user 10 {LAUNCHER} -n '{package}/.Main'"
+
+
+class Case:
+    def __init__(self, mode):
+        self.mode = mode
+        self.shell = []
+        self.errors = []
+        self.transport_lost = False
+
+    def respond(self, command):
+        self.shell.append(command)
+        if command == CURRENT:
+            if self.mode == "switch" and PACKAGES + GAME in self.shell:
+                return "11\n"
+            return "10\n"
+        if command == PACKAGES + STORE:
+            return f"package:{STORE} installer=null\n"
+        if command == PACKAGES + GAME:
+            installer = "com.android.shell" if self.mode == "other-installer" else STORE
+            return f"package:{GAME} installer={installer}\n"
+        if command in (RESOLVE + GAME, RESOLVE + STORE):
+            package = command.rsplit(" ", 1)[1]
+            component = "android/.ResolverActivity" if self.mode == "resolver" else f"{package}/.Main"
+            return f"priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false\n{component}\n"
+        if command in (LISTING, start_main(GAME), start_main(STORE)):
+            if self.mode == "listing-fallback" and command == LISTING:
+                return "Error: Activity not started, unable to resolve Intent\n"
+            package = GAME if command == start_main(GAME) else STORE
+            return f"Status: ok\nActivity: {package}/.Main\nComplete\n"
+        if command == ACTIVITIES:
+            package = GAME if self.mode == "game" else STORE
+            return f"topResumedActivity=ActivityRecord{{a1 u10 {package}/.Main t12}}\n"
+        raise ValueError(f"Unexpected shell command: {command}")
+
+
+class AdbRequest(socketserver.StreamRequestHandler):
+    def service(self):
+        length = int(self.rfile.read(4), 16)
+        request = self.rfile.read(length)
+        if len(request) != length:
+            raise ValueError("Incomplete ADB request")
+        return request.decode()
+
+    def handle(self):
+        self.connection.settimeout(3)
+        case = self.server.case
+        try:
+            request = self.service()
+            if request == "host:devices-l":
+                self.wfile.write(b"OKAY" + f"{len(DEVICES):04x}".encode() + DEVICES)
+                return
+            if request != "host:transport-id:17":
+                raise ValueError(f"Unexpected ADB transport: {request}")
+            if case.mode == "disconnect" and PACKAGES + GAME in case.shell:
+                case.transport_lost = True
+                reason = b"transport no longer available"
+                self.wfile.write(b"FAIL" + f"{len(reason):04x}".encode() + reason)
+                return
+            self.wfile.write(b"OKAY")
+            request = self.service()
+            if not request.startswith("shell:"):
+                raise ValueError(f"Unexpected ADB service: {request}")
+            self.wfile.write(b"OKAY" + case.respond(request[6:]).encode())
+        except (ValueError, OSError) as exc:
+            case.errors.append(str(exc))
+
+
+def run_case(server, binary, root, mode, action, expected):
+    case = Case(mode)
+    server.case = case
+    home = root / mode
+    home.mkdir(mode=0o700)
+    env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(home),
+               XDG_RUNTIME_DIR=str(home), TEST_WAYDROID_IP=ADDRESS)
+    result = subprocess.run([binary, action], env=env, capture_output=True,
+                            text=True, timeout=24)
+    calls = (home / "calls").read_text().splitlines()
+    evidence = f"{mode}: {result.stdout}{result.stderr}\nWaydroid: {calls}\nADB: {case.shell}"
+    assert not case.errors, (case.errors, evidence)
+    assert (result.returncode == 0) == bool(expected), evidence
+    assert "app list" in calls, evidence
+    assert not any(c.startswith(("app intent ", "app launch ")) for c in calls), evidence
+    assert PACKAGES + STORE in case.shell, evidence
+    if action == "launch":
+        assert PACKAGES + GAME in case.shell, evidence
+    starts = [c for c in case.shell if c.startswith("am start ")]
+    assert starts == expected, evidence
+    package = GAME if action == "launch" else STORE
+    resolutions = [c for c in case.shell if c.startswith("cmd package resolve-activity ")]
+    if start_main(package) in expected or mode == "resolver":
+        assert resolutions == [RESOLVE + package], evidence
+        if start_main(package) in expected:
+            assert case.shell.index(RESOLVE + package) < case.shell.index(start_main(package)), evidence
+    elif mode == "switch":
+        # A client can resolve within u10 before checking for a profile switch.
+        assert all(c == RESOLVE + package for c in resolutions), evidence
+    else:
+        assert not resolutions, evidence
+    if expected:
+        # A profile recheck must follow inventory and precede every dispatch.
+        start_at = case.shell.index(PACKAGES + (GAME if action == "launch" else STORE))
+        for command in starts:
+            index = case.shell.index(command)
+            assert CURRENT in case.shell[start_at + 1:index], evidence
+            start_at = index
+        index = calls.index("prop set waydroid.active_apps " + package)
+        assert "prop get waydroid.active_apps" in calls[index + 1:], evidence
+        if action == "launch":
+            assert ACTIVITIES in case.shell[case.shell.index(start_main(GAME)) + 1:], evidence
+    elif mode == "switch":
+        assert CURRENT in case.shell[case.shell.index(PACKAGES + GAME) + 1:], evidence
+    elif mode == "disconnect":
+        assert case.transport_lost, evidence
+
+
+def main():
+    binary, root, host_namespace = sys.argv[1:]
+    if os.readlink("/proc/self/ns/net") == host_namespace:
+        raise RuntimeError("The ADB fixture requires a separate network namespace")
+    with socketserver.TCPServer(("127.0.0.1", 5037), AdbRequest) as server:
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            for mode, action, expected in [
+                ("game", "launch", [start_main(GAME)]),
+                ("listing", "store", [LISTING]),
+                ("listing-fallback", "store", [LISTING, start_main(STORE)]),
+                ("switch", "launch", []),
+                ("other-installer", "launch", []),
+                ("resolver", "launch", []),
+                ("disconnect", "launch", []),
+            ]:
+                run_case(server, binary, Path(root), mode, action, expected)
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+if __name__ == "__main__":
+    main()
