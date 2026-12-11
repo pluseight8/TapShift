@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shlex
 import socketserver
 import subprocess
 import sys
@@ -52,10 +53,31 @@ class Case:
                 return "Error: Activity not started, unable to resolve Intent\n"
             package = GAME if command == start_main(GAME) else STORE
             return f"Status: ok\nActivity: {package}/.Main\nComplete\n"
-        if command == ACTIVITIES:
-            package = GAME if self.mode == "game" else STORE
-            return f"topResumedActivity=ActivityRecord{{a1 u10 {package}/.Main t12}}\n"
+        if command == ACTIVITIES or command.startswith(ACTIVITIES + " | "):
+            return self.activities(command)
         raise ValueError(f"Unexpected shell command: {command}")
+
+    def activities(self, command):
+        if self.mode == "long-history":
+            dump = "".join(f"      Hist #{i}: ActivityRecord{{b0 u10 {GAME}/.Main t23}}\n"
+                           for i in range(6000))
+            dump += (f"    mLastPausedActivity: ActivityRecord{{c1 u10 {GAME}/.Main t23}}\n"
+                     f"    mResumedActivity: ActivityRecord{{d2 u0 {GAME}/.Main t24}}\n"
+                     f"    mResumedActivity: ActivityRecord{{e3 u10 {GAME}.extra/.Main t25}}\n")
+            if self.shell.count(command) >= 2:
+                dump += f"    mResumedActivity: ActivityRecord{{f4 u10 {GAME}/.Main t23}}\n"
+            assert len(dump) > 262_144
+        else:
+            package = GAME if self.mode == "game" else STORE
+            dump = f"    topResumedActivity=ActivityRecord{{a1 u10 {package}/.Main t12}}\n"
+        if command == ACTIVITIES:
+            return dump
+        # Execute the guest-side filter from the actual CLI against the full dump.
+        args = shlex.split(command.removeprefix(ACTIVITIES + " | "))
+        if len(args) != 3 or args[:2] != ["grep", "-E"]:
+            raise ValueError(f"Unexpected activity filter: {args}")
+        return subprocess.run(args, input=dump, text=True, capture_output=True,
+                              check=True).stdout
 
 
 class AdbRequest(socketserver.StreamRequestHandler):
@@ -86,7 +108,7 @@ class AdbRequest(socketserver.StreamRequestHandler):
             if not request.startswith("shell:"):
                 raise ValueError(f"Unexpected ADB service: {request}")
             self.wfile.write(b"OKAY" + case.respond(request[6:]).encode())
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
             case.errors.append(str(exc))
 
 
@@ -131,7 +153,9 @@ def run_case(server, binary, root, mode, action, expected):
         index = calls.index("prop set waydroid.active_apps " + package)
         assert "prop get waydroid.active_apps" in calls[index + 1:], evidence
         if action == "launch":
-            assert ACTIVITIES in case.shell[case.shell.index(start_main(GAME)) + 1:], evidence
+            after_start = case.shell[case.shell.index(start_main(GAME)) + 1:]
+            queries = [c for c in after_start if c.startswith(ACTIVITIES)]
+            assert len(queries) == (2 if mode == "long-history" else 1), evidence
     elif mode == "switch":
         assert CURRENT in case.shell[case.shell.index(PACKAGES + GAME) + 1:], evidence
     elif mode == "disconnect":
@@ -148,6 +172,7 @@ def main():
         try:
             for mode, action, expected in [
                 ("game", "launch", [start_main(GAME)]),
+                ("long-history", "launch", [start_main(GAME)]),
                 ("listing", "store", [LISTING]),
                 ("listing-fallback", "store", [LISTING, start_main(STORE)]),
                 ("switch", "launch", []),

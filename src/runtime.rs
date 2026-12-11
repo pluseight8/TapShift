@@ -45,6 +45,9 @@ mod linux {
     const ARM64_PROBE: &str = "io.github.pluseight8.tapshiftarm64/.Arm64Probe";
     const LAUNCHER_INTENT: &str =
         "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER";
+    // Keep task history off the ADB socket. Android 11 and 13 name the resumed record differently.
+    const RESUMED_ACTIVITIES: &str = "dumpsys activity activities | grep -E \
+        '^[[:space:]]*(topResumedActivity=|mResumedActivity[:=])[[:space:]]*ActivityRecord[{]'";
     const READY_TIMEOUT: Duration = Duration::from_secs(90);
     const INSPECT_TIMEOUT: Duration = Duration::from_secs(12);
     const SOURCE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -179,10 +182,9 @@ mod linux {
 
         fn wait_for_activity(&self, package: &str, deadline: Instant) -> Result<(), String> {
             while Instant::now() < deadline {
-                let dump = adb::shell(&self.transport, "dumpsys activity activities", deadline)
-                    .map_err(|error| {
-                        format!("Запрос запуска передан. Не удалось проверить активность Android: {error}")
-                    })?;
+                let dump = adb::shell(&self.transport, RESUMED_ACTIVITIES, deadline).map_err(|error| {
+                    format!("Запрос запуска передан. Не удалось проверить активность Android: {error}")
+                })?;
                 if adb::resumed(&dump, self.id, package) {
                     return self.require_current(deadline);
                 }
