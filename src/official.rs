@@ -36,7 +36,7 @@ pub fn open_play() -> Result<(), String> {
 }
 
 #[cfg(windows)]
-pub use win::{game_shortcut_available, launch_game, open_play, windows_store};
+pub use win::{game_shortcut_available, launch_game, open_play, windows_report, windows_store};
 
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,14 +47,6 @@ pub enum WindowsStore {
 
 #[cfg(any(windows, test))]
 impl WindowsStore {
-    fn for_services(installed: bool) -> Self {
-        if installed {
-            Self::Client
-        } else {
-            Self::Download
-        }
-    }
-
     fn address(self) -> String {
         match self {
             Self::Client => format!(
@@ -69,7 +61,7 @@ impl WindowsStore {
         match self {
             Self::Client => Ok(()),
             Self::Download => Err(
-                "Установите Google Play Игры для ПК через раздел Google Play или команду tapshift store."
+                "Установите или восстановите Google Play Игры для ПК через раздел Google Play или команду tapshift store."
                     .into(),
             ),
         }
@@ -77,14 +69,78 @@ impl WindowsStore {
 
     #[cfg(windows)]
     pub fn open(self) -> Result<&'static str, String> {
-        win::open(&self.address())?;
-        Ok(match self {
+        // The last UI inspection may predate a client repair or uninstall.
+        let route = match self {
+            Self::Client => win::windows_store()?,
+            Self::Download => Self::Download,
+        };
+        win::open(&route.address())?;
+        Ok(match route {
             Self::Client => {
                 "Windows приняла запрос на открытие карточки Brawl Stars. Если карточка не открылась, найдите игру в клиенте Google Play Игры для ПК."
             }
             Self::Download => "Запрос на открытие официальной страницы загрузки передан браузеру.",
         })
     }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy)]
+enum WindowsClient {
+    Ready,
+    MissingServices,
+    MissingProtocol,
+}
+
+#[cfg(any(windows, test))]
+impl WindowsClient {
+    fn from_checks(services: bool, protocol: bool) -> Self {
+        match (services, protocol) {
+            (false, _) => Self::MissingServices,
+            (true, false) => Self::MissingProtocol,
+            (true, true) => Self::Ready,
+        }
+    }
+
+    fn store(self) -> WindowsStore {
+        match self {
+            Self::Ready => WindowsStore::Client,
+            Self::MissingServices | Self::MissingProtocol => WindowsStore::Download,
+        }
+    }
+
+    fn require_launch(self) -> Result<(), String> {
+        match self {
+            Self::Ready => Ok(()),
+            Self::MissingServices => Err(
+                "Службы Google Play Игр для ПК не найдены. Откройте раздел Google Play или выполните tapshift store для установки."
+                    .into(),
+            ),
+            Self::MissingProtocol => Err(
+                "Службы Google Play Игр для ПК найдены. Windows не нашла обработчик googleplaygames. Откройте раздел Google Play или выполните tapshift store и восстановите клиент через официальный установщик."
+                    .into(),
+            ),
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn format_windows_report(
+    services: Result<bool, String>,
+    protocol: Result<bool, String>,
+    shortcut: Result<bool, String>,
+) -> String {
+    let status = |checked| match checked {
+        Ok(true) => "есть",
+        Ok(false) => "отсутствует",
+        Err(_) => "не удалось проверить",
+    };
+    format!(
+        "Запись о службах Google Play Игр для ПК: {}\nОбработчик googleplaygames: {}\nПроверенный ярлык Brawl Stars: {}",
+        status(services),
+        status(protocol),
+        status(shortcut)
+    )
 }
 
 #[cfg(any(windows, test))]
@@ -143,7 +199,10 @@ fn internet_shortcut(bytes: &[u8]) -> Option<String> {
 
 #[cfg(windows)]
 mod win {
-    use super::{BRAWL_STARS, WindowsStore, game_uri, internet_shortcut};
+    use super::{
+        BRAWL_STARS, WindowsClient, WindowsStore, format_windows_report, game_uri,
+        internet_shortcut,
+    };
     use std::{
         ffi::OsString,
         fs::{self, File},
@@ -154,7 +213,8 @@ mod win {
     use windows::{
         Win32::{
             Foundation::{
-                ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, RPC_E_CHANGED_MODE,
+                ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+                RPC_E_CHANGED_MODE, S_FALSE,
             },
             System::{
                 Com::*,
@@ -165,7 +225,7 @@ mod win {
             },
             UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL},
         },
-        core::{GUID, HSTRING, Interface, PCWSTR, PWSTR, w},
+        core::{GUID, HRESULT, HSTRING, Interface, PCWSTR, PWSTR, w},
     };
 
     struct Apartment(bool);
@@ -229,7 +289,7 @@ mod win {
         open(&BRAWL_STARS.play_url())
     }
 
-    pub fn windows_store() -> Result<WindowsStore, String> {
+    fn services_installed() -> Result<bool, String> {
         // Google documents this marker as an installation check for Play Games Services.
         let mut first_error = None;
         for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
@@ -246,7 +306,7 @@ mod win {
             match status {
                 ERROR_SUCCESS => {
                     let _ = unsafe { RegCloseKey(key) };
-                    return Ok(WindowsStore::for_services(true));
+                    return Ok(true);
                 }
                 ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => {}
                 _ => {
@@ -260,7 +320,49 @@ mod win {
                 io::Error::from_raw_os_error(error.0 as i32)
             ));
         }
-        Ok(WindowsStore::for_services(false))
+        Ok(false)
+    }
+
+    fn protocol_registered(scheme: PCWSTR) -> Result<bool, String> {
+        // For a size-only request, S_FALSE with space for a nonempty string
+        // confirms Shell resolved the verb without retrieving the executable.
+        let mut length = 0;
+        let result = unsafe {
+            AssocQueryStringW(
+                ASSOCF_IS_PROTOCOL | ASSOCF_INIT_IGNOREUNKNOWN | ASSOCF_NOFIXUPS,
+                ASSOCSTR_EXECUTABLE,
+                scheme,
+                w!("open"),
+                None,
+                &mut length,
+            )
+        };
+        if result == S_FALSE {
+            return Ok(length > 1);
+        }
+        if [
+            ERROR_NO_ASSOCIATION,
+            ERROR_FILE_NOT_FOUND,
+            ERROR_PATH_NOT_FOUND,
+        ]
+        .into_iter()
+        .any(|error| result == HRESULT::from_win32(error.0))
+        {
+            return Ok(false);
+        }
+        Err(format!(
+            "Не удалось проверить обработчик googleplaygames ({result})."
+        ))
+    }
+
+    fn client() -> Result<WindowsClient, String> {
+        let services = services_installed()?;
+        let protocol = services && protocol_registered(w!("googleplaygames"))?;
+        Ok(WindowsClient::from_checks(services, protocol))
+    }
+
+    pub fn windows_store() -> Result<WindowsStore, String> {
+        client().map(WindowsClient::store)
     }
 
     fn read_link(path: &Path) -> Option<String> {
@@ -415,11 +517,28 @@ mod win {
         Ok(find_game()?.is_some())
     }
 
+    pub fn windows_report() -> String {
+        format_windows_report(
+            services_installed(),
+            protocol_registered(w!("googleplaygames")),
+            game_shortcut_available(),
+        )
+    }
+
     pub fn launch_game() -> Result<(), String> {
-        windows_store()?.require_client()?;
+        client()?.require_launch()?;
         let uri = find_game()?
             .ok_or("Поддерживаемый ярлык Brawl Stars из Google Play Games не найден.")?;
         open(&uri)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn resolves_an_unregistered_protocol_without_opening_it() {
+        assert_eq!(
+            protocol_registered(w!("tapshift-unregistered-protocol-712d89d4")),
+            Ok(false)
+        );
     }
 }
 
@@ -430,21 +549,44 @@ mod tests {
     const EXAMPLE: &str = "googleplaygames://launch/?pid=2&id=com.supercell.brawlstars";
 
     #[test]
-    fn routes_the_windows_store_by_services_presence() {
-        let client = WindowsStore::for_services(true);
-        let download = WindowsStore::for_services(false);
-        let details = client.address();
+    fn needs_both_services_and_protocol_for_windows_store_and_launch() {
+        let client = WindowsClient::from_checks(true, true);
+        let missing_services = WindowsClient::from_checks(false, true);
+        let missing_protocol = WindowsClient::from_checks(true, false);
+        let details = client.store().address();
         assert_eq!(
             details,
             "googleplaygames://deeplink/details?id=com.supercell.brawlstars"
         );
         assert_eq!(game_uri(&details), None);
-        assert_eq!(
-            download.address(),
-            "https://play.google.com/googleplaygames"
+        for unavailable in [missing_services, missing_protocol] {
+            assert_eq!(
+                unavailable.store().address(),
+                "https://play.google.com/googleplaygames"
+            );
+            assert!(unavailable.store().require_client().is_err());
+        }
+        assert!(client.require_launch().is_ok());
+        assert!(
+            missing_services
+                .require_launch()
+                .unwrap_err()
+                .contains("Службы Google Play Игр для ПК не найдены")
         );
-        assert!(client.require_client().is_ok());
-        assert!(download.require_client().is_err());
+        assert!(
+            missing_protocol
+                .require_launch()
+                .unwrap_err()
+                .contains("Windows не нашла обработчик googleplaygames")
+        );
+    }
+
+    #[test]
+    fn windows_report_keeps_the_three_local_checks_independent() {
+        assert_eq!(
+            format_windows_report(Ok(false), Err("private path".into()), Ok(true)),
+            "Запись о службах Google Play Игр для ПК: отсутствует\nОбработчик googleplaygames: не удалось проверить\nПроверенный ярлык Brawl Stars: есть"
+        );
     }
 
     #[test]

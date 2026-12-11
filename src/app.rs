@@ -206,7 +206,7 @@ impl App {
             #[cfg(target_os = "linux")]
             Action::PreparePc | Action::EnablePlayWindows => true,
             #[cfg(windows)]
-            Action::OpenWindowsStore(WindowsStore::Client) => result.is_err(),
+            Action::OpenWindowsStore(_) => true,
             _ => false,
         };
         let refresh = std::mem::take(&mut self.inspect_when_idle)
@@ -543,11 +543,11 @@ impl App {
                 Some(("Открыть карточку Brawl Stars", WindowsStore::Client))
             }
             Some(Store::Windows(WindowsStore::Download)) => {
-                ui.label("Установите Google Play Игры для ПК, чтобы проверить доступность Brawl Stars на этом компьютере.");
+                ui.label("Установите или восстановите Google Play Игры для ПК, чтобы проверить доступность Brawl Stars на этом компьютере.");
                 Some(("Скачать Google Play Игры для ПК", WindowsStore::Download))
             }
             Some(Store::Unavailable) => {
-                ui.label("Не удалось проверить наличие служб Google Play Игр для ПК.");
+                ui.label("Не удалось проверить готовность Google Play Игр для ПК.");
                 None
             }
             _ => None,

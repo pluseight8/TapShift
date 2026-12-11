@@ -36,9 +36,18 @@
 
 ## Windows через Google Play Игры для ПК
 
-1. В разделе **Google Play** TapShift нажмите **Скачать Google Play Игры для ПК**, если клиент ещё отсутствует. Установите его с официальной страницы и войдите в свой Google-аккаунт прямо в клиенте. ПК и страна аккаунта должны поддерживаться сервисом. [Установка и вход](https://support.google.com/googleplay/answer/11358888?hl=en) · [Требования и страны](https://support.google.com/googleplay/answer/11358071?hl=en)
-2. Выберите **Открыть Brawl Stars в Google Play Играх для ПК**. Если клиент не показывает карточку по ссылке, найдите игру по точному названию **Brawl Stars** в самом клиенте. Запишите, есть ли карточка, какой бейдж совместимости отображается и активна ли кнопка **Установить**. [Ссылки клиента Google](https://developer.android.com/games/playgames/native-pc/faq#testing) · [Метки совместимости](https://support.google.com/googleplay/answer/15809091?hl=en)
+1. Если в TapShift доступна кнопка **Скачать Google Play Игры для ПК**, откройте официальную страницу и установите клиент. Если клиент уже есть, но Windows не нашла обработчик его ссылок, воспользуйтесь тем же официальным установщиком для восстановления. Войдите в свой Google-аккаунт в клиенте. ПК и страна аккаунта должны поддерживаться сервисом. [Установка и вход](https://support.google.com/googleplay/answer/11358888?hl=en) · [Требования и страны](https://support.google.com/googleplay/answer/11358071?hl=en)
+2. Выберите **Открыть карточку Brawl Stars**. Если клиент не показывает карточку по ссылке, найдите игру по точному названию **Brawl Stars** в самом клиенте. Запишите, есть ли карточка, какой бейдж совместимости отображается и активна ли кнопка **Установить**. [Ссылки клиента Google](https://developer.android.com/games/playgames/native-pc/faq#testing) · [Метки совместимости](https://support.google.com/googleplay/answer/15809091?hl=en)
 3. При доступной установке нажмите **Установить**, запустите игру из клиента Google и проверьте первый интерактивный экран. Создайте игровой ярлык в клиенте Google и повторите запуск из раздела **Brawl Stars** TapShift в режиме **Среда ПК**.
 4. Проверьте штатные настройки клавиатуры, мыши и геймпада, которые реально предлагает клиент для этой игры, затем проведите учебную либо добровольную игру. Для диагностики достаточно версии Windows и версии клиента Google вместе с наблюдениями.
+
+`tapshift doctor` на Windows отдельно проверяет запись о службах Google Play Игр для ПК, обработчик ссылок `googleplaygames` и игровой ярлык Brawl Stars. Команда выполняет локальную диагностику без открытия окон и без входа в аккаунт. Доступность игры проверяйте в клиенте Google. Для стандартного пути установки сохраните вывод через PowerShell.
+
+```powershell
+$tapshift = Join-Path $env:LOCALAPPDATA 'Programs\TapShift\tapshift.exe'
+$report = Join-Path $env:TEMP 'tapshift-doctor.txt'
+Start-Process -FilePath $tapshift -ArgumentList doctor -NoNewWindow -Wait -RedirectStandardOutput $report
+Get-Content -LiteralPath $report -Encoding UTF8
+```
 
 Проверка Brawl Stars через клиент Google Play Игры для ПК остаётся открытой. Результаты проверок Android, графики и ввода доступны в отчёте. [Результаты испытаний](testing.md)

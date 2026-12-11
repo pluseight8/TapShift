@@ -794,17 +794,27 @@ pub use linux::{
     open_store, report, run_probe, start_pc,
 };
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
 pub fn report() -> String {
-    format!(
-        "Проба Waydroid доступна на Linux. Текущая ОС — {}.",
-        std::env::consts::OS
-    )
+    crate::official::windows_report()
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+pub fn report() -> String {
+    unsupported_probe()
 }
 
 #[cfg(not(target_os = "linux"))]
 pub fn run_probe() -> Result<String, String> {
-    Err(report())
+    Err(unsupported_probe())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unsupported_probe() -> String {
+    format!(
+        "Проба Waydroid доступна на Linux. Текущая ОС — {}.",
+        std::env::consts::OS
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
