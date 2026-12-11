@@ -1,6 +1,6 @@
 //! Install the signed Linux Android runtime under TapShift's private data directory.
 
-use super::{clean_command, lifecycle};
+use super::{check_stopped_profiles, clean_command, download, lifecycle};
 use sha2::{Digest, Sha256};
 use std::{
     env,
@@ -10,16 +10,17 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const INSTALLATION: &str = "guesthouse-0.19.1-fedora45-qemu-11.1.3";
 const PROGRAM: &str = "usr/libexec/guesthouse";
 const BIN: &str = "usr/bin";
+const VM: &str = "usr/libexec/guesthouse/guesthouse-vm";
 const DOWNLOAD_PART_BYTES: u64 = 8 * 1024 * 1024;
 const EXECUTABLES: &[&str] = &[
     "usr/bin/qemu-img",
-    "usr/libexec/guesthouse/guesthouse-vm",
+    VM,
     "usr/libexec/guesthouse/guesthouse-jail",
     "usr/libexec/guesthouse/guesthouse-task",
     "usr/libexec/guesthouse/guesthouse-screen",
@@ -83,15 +84,23 @@ pub(super) struct ManagedTools {
 }
 
 pub(super) fn installed(root: &Path) -> Result<Option<ManagedTools>, String> {
+    installation(root, true)
+}
+
+pub(super) fn installed_for_control(root: &Path) -> Result<Option<ManagedTools>, String> {
+    installation(root, false)
+}
+
+fn installation(root: &Path, complete: bool) -> Result<Option<ManagedTools>, String> {
     let path = root.join(INSTALLATION);
     match path.symlink_metadata() {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(storage(error)),
-        Ok(_) => inspect(&path).map(Some),
+        Ok(_) => inspect(&path, complete).map(Some),
     }
 }
 
-fn inspect(path: &Path) -> Result<ManagedTools, String> {
+fn private_installation(path: &Path) -> Result<u32, String> {
     let metadata = path.symlink_metadata().map_err(storage)?;
     if !metadata.is_dir() || metadata.uid() != lifecycle::uid()? || metadata.mode() & 0o077 != 0 {
         return Err(format!(
@@ -99,16 +108,24 @@ fn inspect(path: &Path) -> Result<ManagedTools, String> {
             path.display()
         ));
     }
+    Ok(metadata.uid())
+}
+
+fn inspect(path: &Path, complete: bool) -> Result<ManagedTools, String> {
+    let uid = private_installation(path)?;
     let path = path.canonicalize().map_err(storage)?;
     for (name, execute) in EXECUTABLES
         .iter()
         .map(|&name| (name, true))
         .chain(REQUIRED_FILES.iter().map(|&name| (name, false)))
     {
+        if !complete && name != VM {
+            continue;
+        }
         let file = path.join(name);
         if !file.symlink_metadata().is_ok_and(|meta| {
             meta.is_file()
-                && meta.uid() == metadata.uid()
+                && meta.uid() == uid
                 && meta.len() != 0
                 && meta.mode() & 0o6022 == 0
                 && (!execute || meta.mode() & 0o111 != 0)
@@ -126,10 +143,17 @@ fn inspect(path: &Path) -> Result<ManagedTools, String> {
     })
 }
 
-pub(super) fn install(root: &Path) -> Result<ManagedTools, String> {
-    if let Some(tools) = installed(root)? {
-        return Ok(tools);
-    }
+pub(super) fn install(root: &Path, host_runtime: &Path) -> Result<ManagedTools, String> {
+    let target = root.join(INSTALLATION);
+    let replacing = match installed(root) {
+        Ok(Some(tools)) => return Ok(tools),
+        Ok(None) => false,
+        Err(_) => {
+            private_installation(&target)?;
+            check_stopped_profiles(host_runtime)?;
+            true
+        }
+    };
     preflight()?;
     DirBuilder::new()
         .recursive(true)
@@ -158,7 +182,7 @@ pub(super) fn install(root: &Path) -> Result<ManagedTools, String> {
         verify_signature(rpm, &package, staging.path())?;
         extract(rpm, &package, &payload)?;
     }
-    let tools = inspect(&payload)?;
+    let tools = inspect(&payload, true)?;
     checked(
         bounded(tools.bin.join("qemu-img")).arg("--version"),
         "Проверка qemu-img",
@@ -167,11 +191,25 @@ pub(super) fn install(root: &Path) -> Result<ManagedTools, String> {
         bounded(tools.program.join("guesthouse-vm")).arg("--help"),
         "Проверка Guesthouse",
     )?;
-    let target = root.join(INSTALLATION);
-    if let Err(error) = fs::rename(&payload, &target) {
+    if replacing {
+        check_stopped_profiles(host_runtime)?;
+        exchange(&payload, &target)?;
+    } else if let Err(error) = fs::rename(&payload, &target) {
         return installed(root)?.ok_or_else(|| storage(error));
     }
-    inspect(&target)
+    inspect(&target, true)
+}
+
+fn exchange(payload: &Path, target: &Path) -> Result<(), String> {
+    private_installation(target)?;
+    // Both paths are in the same private data directory. With --no-copy
+    // GNU mv either atomically exchanges their directory entries or fails.
+    checked(
+        clean_command("mv")
+            .args(["--exchange", "--no-copy", "-T", "--"])
+            .args([payload, target]),
+        "Замена повреждённого комплекта Android",
+    )
 }
 
 fn supports_distribution(os_release: &str) -> bool {
@@ -187,7 +225,7 @@ fn supports_distribution(os_release: &str) -> bool {
 fn preflight() -> Result<(), String> {
     let release = fs::read_to_string("/etc/os-release").map_err(storage)?;
     if !supports_distribution(&release) {
-        return Err("Автоустановка Android доступна на Bazzite и Fedora 45 x86-64. В другом дистрибутиве установите Guesthouse и qemu-img штатным способом.".into());
+        return Err("Автоустановка Android доступна на Bazzite 45 и Fedora 45 x86-64. В другом дистрибутиве установите Guesthouse и qemu-img штатным способом.".into());
     }
     OpenOptions::new()
         .read(true)
@@ -219,60 +257,16 @@ fn preflight() -> Result<(), String> {
 
 fn fetch(rpm: &Rpm, temporary: &Path) -> Result<PathBuf, String> {
     let package = temporary.join(format!("{}.rpm", rpm.name));
-    let part = temporary.join("download.part");
     let mut assembled = File::create_new(&package).map_err(storage)?;
-    let deadline = Instant::now() + Duration::from_secs(600);
-    // Both repositories support HTTP range requests. Bound each transfer so
-    // retrying a connection never needs to repeat the whole archive.
-    for offset in (0..rpm.bytes).step_by(DOWNLOAD_PART_BYTES as usize) {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(format!("Время загрузки {} истекло.", rpm.name));
-        }
-        let length = (rpm.bytes - offset).min(DOWNLOAD_PART_BYTES);
-        let range = format!("{offset}-{}", offset + length - 1);
-        checked(
-            clean_command("curl")
-                .args([
-                    "--disable",
-                    "--fail",
-                    "--silent",
-                    "--show-error",
-                    "--location",
-                    "--http1.1",
-                    "--proto",
-                    "=https",
-                    "--proto-redir",
-                    "=https",
-                    "--connect-timeout",
-                    "10",
-                    "--max-time",
-                    &remaining.as_secs().clamp(1, 30).to_string(),
-                    "--retry",
-                    "2",
-                    "--retry-all-errors",
-                    "--retry-max-time",
-                    &remaining.as_secs().clamp(1, 75).to_string(),
-                    "--max-filesize",
-                    &length.to_string(),
-                    "--range",
-                    &range,
-                    "--output",
-                ])
-                .arg(&part)
-                .arg(rpm.url),
-            &format!("Загрузка {}", rpm.name),
-        )?;
-        let part = File::open(&part).map_err(storage)?;
-        if part.metadata().map_err(storage)?.len() != length
-            || io::copy(&mut part.take(length + 1), &mut assembled).map_err(storage)? != length
-        {
-            return Err(format!(
-                "Неверный размер части {range} пакета {}.",
-                rpm.name
-            ));
-        }
-    }
+    download::ranges(
+        rpm.url,
+        rpm.bytes,
+        DOWNLOAD_PART_BYTES,
+        Duration::from_secs(600),
+        temporary,
+        &mut assembled,
+    )
+    .map_err(|error| format!("Пакет {}. {error}", rpm.name))?;
     verify_digest(rpm, &package)?;
     Ok(package)
 }
@@ -393,12 +387,18 @@ mod tests {
     #[test]
     fn missing_or_incomplete_installation_is_never_used() {
         let root = tempfile::tempdir().unwrap();
+        let installation = root.path().join(INSTALLATION);
         assert!(installed(root.path()).unwrap().is_none());
-        DirBuilder::new()
-            .mode(0o700)
-            .create(root.path().join(INSTALLATION))
-            .unwrap();
+        DirBuilder::new().mode(0o700).create(&installation).unwrap();
         assert!(installed(root.path()).is_err());
+        assert!(installed_for_control(root.path()).is_err());
+
+        let vm = installation.join(VM);
+        fs::create_dir_all(vm.parent().unwrap()).unwrap();
+        fs::write(&vm, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(vm, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(installed(root.path()).is_err());
+        assert!(installed_for_control(root.path()).unwrap().is_some());
     }
 
     #[test]

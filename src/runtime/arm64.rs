@@ -1,5 +1,6 @@
 //! An isolated Android 17 profile using the upstream Guesthouse VM tools.
 mod bootstrap;
+mod download;
 mod qemu;
 
 use super::{command::clean_command, lifecycle};
@@ -7,9 +8,9 @@ use sha2::{Digest, Sha256};
 use std::{
     env,
     ffi::OsStr,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -20,6 +21,7 @@ use std::{
 const IMAGE: &str = "guesthouse-android-17-2026-11-23.qcow2";
 const IMAGE_HASH: &str = "d547bda57a11624e201bd6c4ea50f3e8da3f63997d5a2ffb575220050ec10917";
 const IMAGE_SIZE: u64 = 1_375_578_112;
+const IMAGE_CHUNK_BYTES: u64 = 32 * 1024 * 1024;
 const LEGACY_IMAGE_HASH: &str = "d547bda57a11624e201bd6c4ea50f3e8da3f63997d5a2ffb575220050ec10917";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -28,12 +30,15 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
         return Err("Этот профиль Android 17 предназначен для Linux x86-64 с KVM.".into());
     }
     let host_runtime = lifecycle::runtime_dir()?;
-    let _lock = lifecycle::lock_file(
-        &host_runtime.join("tapshift-arm64.lock"),
-        Instant::now() + Duration::from_secs(2),
-    )?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let _lock = lifecycle::lock_file(&host_runtime.join("tapshift-arm64.lock"), deadline)?;
     let root = data_root()?;
     let action = action.to_str();
+    let _data_lock = lock_data_root(
+        &root,
+        matches!(action, Some("prepare" | "repair")),
+        deadline,
+    )?;
     if action == Some("stop")
         && let Some(name) = detail
     {
@@ -50,7 +55,7 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
         (Some("prepare"), None) => prepare(&root, &host_runtime),
         (Some("prepare"), Some(profile)) => {
             inspect_disks(&profile)?;
-            let tools = Guesthouse::prepare(&root)?;
+            let tools = Guesthouse::prepare(&root, &host_runtime)?;
             qemu::launcher(&root, &tools.program)?;
             if !running_qmp(&profile_runtime(&profile, &host_runtime))? {
                 set_profile_disk_permissions(&profile)?;
@@ -73,7 +78,7 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
             if !headless {
                 lifecycle::require_wayland()?;
             }
-            Guesthouse::prepare(&root)?;
+            Guesthouse::prepare(&root, &host_runtime)?;
             vm(&profile, &host_runtime, &["start", &machine_id(&profile)])?;
             if headless {
                 wait_for_boot(&profile, &host_runtime, BOOT_TIMEOUT)?;
@@ -102,7 +107,7 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
             let name = detail.ok_or("Укажите имя сохранённого каталога profile-XXXXXX.")?;
             let profile = saved_profile(&root, name)?;
             inspect_disks(&profile)?;
-            Guesthouse::prepare(&root)?;
+            Guesthouse::prepare(&root, &host_runtime)?;
             vm(&profile, &host_runtime, &["status", &machine_id(&profile)])?;
             activate_when_stopped(&root, &host_runtime, &profile)?;
             Ok(format!("Профиль {name} восстановлен."))
@@ -127,6 +132,28 @@ fn data_root() -> Result<PathBuf, String> {
         .or_else(|| absolute("HOME").map(|home| home.join(".local/share")))
         .map(|path| path.join("TapShift/arm64"))
         .ok_or_else(|| "Каталог данных текущего пользователя недоступен.".into())
+}
+
+fn lock_data_root(root: &Path, create: bool, deadline: Instant) -> Result<Option<File>, String> {
+    if create {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(root)
+            .map_err(storage_error)?;
+    }
+    let metadata = match root.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !create => return Ok(None),
+        Err(error) => return Err(storage_error(error)),
+    };
+    if !metadata.is_dir() || metadata.uid() != lifecycle::uid()? || metadata.mode() & 0o022 != 0 {
+        return Err(format!(
+            "Небезопасный каталог данных Android. {}",
+            root.display()
+        ));
+    }
+    lifecycle::lock_file(&root.join(".tapshift-arm64.lock"), deadline).map(Some)
 }
 
 fn storage_error(error: io::Error) -> String {
@@ -359,8 +386,13 @@ fn verified_image(path: &Path) -> io::Result<bool> {
     if !metadata.is_file() || metadata.len() != IMAGE_SIZE {
         return Ok(false);
     }
+    verified_image_contents(&mut File::open(path)?)
+}
+
+fn verified_image_contents(image: &mut File) -> io::Result<bool> {
+    image.seek(SeekFrom::Start(0))?;
     let mut hash = Sha256::new();
-    let size = io::copy(&mut File::open(path)?.take(IMAGE_SIZE + 1), &mut hash)?;
+    let size = io::copy(&mut image.take(IMAGE_SIZE + 1), &mut hash)?;
     Ok(size == IMAGE_SIZE && format!("{:x}", hash.finalize()) == IMAGE_HASH)
 }
 
@@ -369,40 +401,56 @@ fn get_image(root: &Path) -> Result<PathBuf, String> {
     if verified_image(&destination).unwrap_or(false) {
         return Ok(destination);
     }
-    let image = tempfile::NamedTempFile::new_in(root).map_err(storage_error)?;
-    let result = clean_command("curl")
-        .args([
-            "--disable",
-            "--fail",
-            "--location",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--connect-timeout",
-            "15",
-            "--retry",
-            "2",
-            "--retry-max-time",
-            "600",
-            "--max-time",
-            "580",
-            "--max-filesize",
-            &IMAGE_SIZE.to_string(),
-            "--output",
-        ])
-        .arg(image.path())
-        .arg(format!("https://files.ruxn.com/p/guesthouse/{IMAGE}"))
-        .status()
-        .map_err(|error| format!("Не удалось запустить curl: {error}"))?;
-    if !result.success() || !verified_image(image.path()).map_err(storage_error)? {
-        return Err("Образ Android 17 не загрузился или не прошёл проверку SHA-256.".into());
+    let partial = root.join(format!(".{IMAGE}.part"));
+    let mut image = open_image_download(&partial)?;
+    eprintln!("Загрузка образа Android 17. Размер 1,3 ГиБ.");
+    download::ranges(
+        &format!("https://files.ruxn.com/p/guesthouse/{IMAGE}"),
+        IMAGE_SIZE,
+        IMAGE_CHUNK_BYTES,
+        Duration::from_secs(30 * 60),
+        root,
+        &mut image,
+    )?;
+    if !verified_image_contents(&mut image).map_err(storage_error)? {
+        image.set_len(0).map_err(storage_error)?;
+        return Err("Образ Android 17 не прошёл проверку SHA-256. Повторите подготовку.".into());
     }
-    image.as_file().sync_all().map_err(storage_error)?;
-    image
-        .persist(&destination)
-        .map_err(|error| storage_error(error.error))?;
+    image.sync_all().map_err(storage_error)?;
+    let verified = image.metadata().map_err(storage_error)?;
+    let entry = partial.symlink_metadata().map_err(storage_error)?;
+    if (verified.dev(), verified.ino()) != (entry.dev(), entry.ino()) || entry.nlink() != 1 {
+        return Err("Файл загрузки Android заменён во время проверки.".into());
+    }
+    fs::rename(&partial, &destination).map_err(storage_error)?;
     Ok(destination)
+}
+
+fn open_image_download(path: &Path) -> Result<File, String> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    match options.clone().create_new(true).mode(0o600).open(path) {
+        Ok(image) => Ok(image),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let uid = lifecycle::uid()?;
+            let entry = path.symlink_metadata().map_err(storage_error)?;
+            let invalid = || format!("Небезопасный файл загрузки Android. {}", path.display());
+            if !entry.is_file()
+                || entry.nlink() != 1
+                || entry.uid() != uid
+                || entry.mode() & 0o077 != 0
+            {
+                return Err(invalid());
+            }
+            let image = options.open(path).map_err(storage_error)?;
+            let file = image.metadata().map_err(storage_error)?;
+            if (entry.dev(), entry.ino()) != (file.dev(), file.ino()) || file.nlink() != 1 {
+                return Err(invalid());
+            }
+            Ok(image)
+        }
+        Err(error) => Err(storage_error(error)),
+    }
 }
 
 fn prepare(root: &Path, host_runtime: &Path) -> Result<String, String> {
@@ -413,11 +461,15 @@ fn prepare(root: &Path, host_runtime: &Path) -> Result<String, String> {
 }
 
 fn create_profile(root: &Path, host_runtime: &Path) -> Result<tempfile::TempDir, String> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(root)
-        .map_err(storage_error)?;
+    // Do not leave an empty profile if the first download is interrupted.
+    let tools = Guesthouse::prepare(root, host_runtime)?;
+    tools.check_vm()?;
+    tools.check_qemu_img()?;
+    qemu::launcher(root, &tools.program)?;
+    let image = get_image(root)?;
+    let image = image
+        .to_str()
+        .ok_or("Guesthouse требует путь к образу в UTF-8.")?;
     let profile = tempfile::Builder::new()
         .prefix("profile-")
         .permissions(fs::Permissions::from_mode(0o700))
@@ -425,15 +477,7 @@ fn create_profile(root: &Path, host_runtime: &Path) -> Result<tempfile::TempDir,
         .map_err(storage_error)?;
     let path = profile.path();
     let machine = machine_id(path);
-    // Verify the hypervisor tools before fetching the system image.
-    let tools = Guesthouse::prepare(root)?;
     vm(path, host_runtime, &["list"])?;
-    tools.check_qemu_img()?;
-    qemu::launcher(root, &tools.program)?;
-    let image = get_image(root)?;
-    let image = image
-        .to_str()
-        .ok_or("Guesthouse требует путь к образу в UTF-8.")?;
     vm(
         path,
         host_runtime,
@@ -657,24 +701,32 @@ impl Guesthouse {
         }
     }
 
-    fn find(root: &Path) -> Result<Self, String> {
-        match bootstrap::installed(root)? {
+    fn find(root: &Path, complete: bool) -> Result<Self, String> {
+        let installed = if complete {
+            bootstrap::installed(root)
+        } else {
+            bootstrap::installed_for_control(root)
+        };
+        match installed? {
             Some(tools) => Ok(Self::managed(tools)),
             None => Self::system(),
         }
     }
 
-    fn prepare(root: &Path) -> Result<Self, String> {
-        if let Some(tools) = bootstrap::installed(root)? {
-            return Ok(Self::managed(tools));
+    fn prepare(root: &Path, host_runtime: &Path) -> Result<Self, String> {
+        match bootstrap::installed(root) {
+            Ok(Some(tools)) => return Ok(Self::managed(tools)),
+            Ok(None) => {
+                if let Ok(system) = Self::system()
+                    && command_path("qemu-img").is_some()
+                    && qemu::bundled(&system.program)
+                {
+                    return Ok(system);
+                }
+            }
+            Err(_) => {}
         }
-        if let Ok(system) = Self::system()
-            && command_path("qemu-img").is_some()
-            && qemu::bundled(&system.program)
-        {
-            return Ok(system);
-        }
-        bootstrap::install(root).map(Self::managed)
+        bootstrap::install(root, host_runtime).map(Self::managed)
     }
 
     fn apply(&self, command: &mut Command) -> Result<(), String> {
@@ -708,6 +760,22 @@ impl Guesthouse {
                 String::from_utf8_lossy(&output.stderr).trim()
             ))
         }
+    }
+
+    fn check_vm(&self) -> Result<(), String> {
+        let output = clean_command("timeout")
+            .args(["--signal=KILL", "3s"])
+            .arg(&self.vm)
+            .arg("--help")
+            .output()
+            .map_err(storage_error)?;
+        if !output.status.success() {
+            return Err(format!(
+                "Guesthouse не запускается. {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -761,7 +829,10 @@ fn vm(profile: &Path, host_runtime: &Path, args: &[&str]) -> Result<String, Stri
     let root = profile
         .parent()
         .expect("profile directory inside data root");
-    let tools = Guesthouse::find(root)?;
+    // Keep status and stop available if a dependency used only at startup
+    // has disappeared from the private tool installation.
+    let control = matches!(args.first(), Some(&("status" | "stop")));
+    let tools = Guesthouse::find(root, !control)?;
     let mut command = clean_command("timeout");
     command.arg("180s").arg(&tools.vm).args(args);
     environment(&mut command, profile, host_runtime)?;
@@ -797,7 +868,7 @@ fn open_screen(profile: &Path, host_runtime: &Path) -> Result<(), String> {
     let root = profile
         .parent()
         .expect("profile directory inside data root");
-    let tools = Guesthouse::find(root)?;
+    let tools = Guesthouse::find(root, true)?;
     let program = tools.program.join("guesthouse-screen");
     let program = if program.is_file() {
         program
