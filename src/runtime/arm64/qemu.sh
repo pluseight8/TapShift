@@ -22,7 +22,7 @@ launch() {
             shift
             original_count=$((original_count - 1))
             if [ "$vga" -eq 1 ] && [ "$argument" = virtio ]; then
-                set -- "$@" none -device virtio-vga-gl,id=tapshift-display
+                set -- "$@" none
                 touch=1
             else
                 set -- "$@" "$argument"
@@ -34,7 +34,10 @@ launch() {
             fi
         done
         if [ "$touch" -eq 1 ]; then
-            set -- "$@" -device virtio-multitouch-pci,id=tapshift-touch,display=tapshift-display,head=0
+            # Keep the display ahead of the disks. Android labels the early
+            # PCI slots as GPU devices, including the slot after its NIC.
+            set -- -device virtio-vga-gl,id=tapshift-display "$@" \
+                -device virtio-multitouch-pci,id=tapshift-touch,display=tapshift-display,head=0
         fi
     fi
     if [ -f "${0%/*}/fixed-refresh-120" ]; then
