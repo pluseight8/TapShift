@@ -521,15 +521,18 @@ fn running_qmp(runtime: &Path) -> Result<bool, String> {
         }
         match UnixStream::connect(entry.path().join("qmp.sock")) {
             Ok(_) => return Ok(true),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) => {}
+            Err(error) if qmp_disconnected(&error) => {}
             Err(error) => return Err(storage_error(error)),
         }
     }
     Ok(false)
+}
+
+fn qmp_disconnected(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    )
 }
 
 fn activate_when_stopped(root: &Path, host_runtime: &Path, path: &Path) -> Result<(), String> {
@@ -582,8 +585,8 @@ fn wait_for_boot(profile: &Path, host_runtime: &Path, timeout: Duration) -> Resu
     let name = profile.file_name().expect("profile directory name");
     let machine = machine_id(profile);
     let status = vm(profile, host_runtime, &["status", &machine])?;
-    let slot =
-        running_slot(&status).ok_or("Guesthouse не подтвердил запуск профиля Android 17.")?;
+    let slot = running_slot(&status)
+        .ok_or_else(|| format!("Guesthouse не подтвердил запуск профиля Android 17.\n{status}"))?;
     let run = if slot == 0 {
         "run".into()
     } else {
@@ -628,6 +631,20 @@ fn wait_for_boot(profile: &Path, host_runtime: &Path, timeout: Duration) -> Resu
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(storage_error(error)),
         }
+        if let Err(error) = UnixStream::connect(&qmp) {
+            if !qmp_disconnected(&error) {
+                return Err(storage_error(error));
+            }
+            // Guesthouse checks the process independently of its monitor socket.
+            if let Ok(status) = vm(profile, host_runtime, &["status", &machine])
+                && stopped_status(&status)
+            {
+                return Err(format!(
+                    "ВМ Android 17 завершилась до окончания загрузки.\n{status}\nЖурнал {}.",
+                    log.display()
+                ));
+            }
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(format!(
@@ -637,6 +654,10 @@ fn wait_for_boot(profile: &Path, host_runtime: &Path, timeout: Duration) -> Resu
         }
         std::thread::sleep(remaining.min(Duration::from_secs(2)));
     }
+}
+
+fn stopped_status(status: &str) -> bool {
+    status.lines().any(|line| line.trim() == "State: Off")
 }
 
 fn running_slot(status: &str) -> Option<u32> {
@@ -848,9 +869,7 @@ fn vm(profile: &Path, host_runtime: &Path, args: &[&str]) -> Result<String, Stri
         // A missing socket does not prove that the process is gone. Check
         // Guesthouse's process status with its original launcher identity.
         && (previous.is_none()
-            || vm(profile, host_runtime, &["status", &machine_id(profile)])?
-                .lines()
-                .any(|line| line.trim() == "State: Off"))
+            || stopped_status(&vm(profile, host_runtime, &["status", &machine_id(profile)])?))
     {
         Some(qemu::select_for_start(profile, &tools.program)?)
     } else {
