@@ -46,6 +46,8 @@ enum Action {
     PreparePhone,
     Inspect,
     LaunchGame,
+    #[cfg(target_os = "linux")]
+    OpenArm64Touch,
 }
 
 impl Action {
@@ -62,6 +64,10 @@ impl Action {
             Self::PreparePhone => phone::prepare().map(|()| Outcome::PhonePrepared),
             Self::Inspect => target.inspect().map(Outcome::Inspected),
             Self::LaunchGame => target.launch().map(|()| Outcome::LaunchRequested),
+            #[cfg(target_os = "linux")]
+            Self::OpenArm64Touch => {
+                crate::runtime::arm64::open_touch().map(|()| Outcome::Arm64TouchOpened)
+            }
         }
     }
 
@@ -81,6 +87,8 @@ enum Outcome {
     PhonePrepared,
     Inspected(desktop::Status),
     LaunchRequested,
+    #[cfg(target_os = "linux")]
+    Arm64TouchOpened,
 }
 
 struct Pending {
@@ -161,6 +169,8 @@ impl App {
         }
         match action {
             Action::LaunchGame => self.game_notice = None,
+            #[cfg(target_os = "linux")]
+            Action::OpenArm64Touch => self.game_notice = None,
             Action::Inspect => self.status_error = None,
             _ => self.store_notice = None,
         }
@@ -245,8 +255,14 @@ impl App {
                     Target::Desktop => desktop::launch_message(),
                 }));
             }
+            #[cfg(target_os = "linux")]
+            Ok(Outcome::Arm64TouchOpened) => {
+                self.game_notice = Some(Notice::Info("Запрос на открытие Android 17 передан."));
+            }
             Err(error) => match action {
                 Action::LaunchGame => self.game_notice = Some(Notice::Error(error)),
+                #[cfg(target_os = "linux")]
+                Action::OpenArm64Touch => self.game_notice = Some(Notice::Error(error)),
                 Action::Inspect => {
                     self.status = None;
                     self.status_error = Some(error);
@@ -281,6 +297,8 @@ impl App {
             } else {
                 "Отправляем запрос запуска…"
             }),
+            #[cfg(target_os = "linux")]
+            (Page::Game, Action::OpenArm64Touch) => Some("Готовим Android 17 и открываем окно…"),
             (_, Action::Inspect) => Some(if slow {
                 "Ждём ответа системы…"
             } else {
@@ -667,9 +685,9 @@ impl App {
         }
         ui.add_space(8.0);
         let label = if self.controls_open {
-            "Закрыть проверку управления"
+            "Закрыть настройки управления"
         } else {
-            "Проверить управление"
+            "Настроить управление"
         };
         if secondary(ui, true, label) {
             if self.controls_open {
@@ -680,11 +698,25 @@ impl App {
         }
         if self.controls_open {
             panel(ui, colors, |ui| {
+                #[cfg(windows)]
                 ui.label(
                     RichText::new("Раскладка применяется в этом поле проверки.")
                         .color(colors.muted),
                 );
-                self.controls.get_or_insert_with(Controls::default).ui(ui);
+                let controls = self.controls.get_or_insert_with(Controls::default);
+                controls.ui(ui);
+                #[cfg(target_os = "linux")]
+                {
+                    ui.separator();
+                    controls.edit_android_stick(ui);
+                    if secondary(
+                        ui,
+                        self.pending.is_none(),
+                        "Открыть Android 17 с сенсорным вводом",
+                    ) {
+                        self.request(Action::OpenArm64Touch, ui.ctx());
+                    }
+                }
             });
         }
     }

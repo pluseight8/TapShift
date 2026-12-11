@@ -32,6 +32,19 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(235);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const FORCED_SHUTDOWN: &str =
     "Note: The guest did not shut down in time, so the VM was turned off.";
+const TOUCH_VIEWER_REQUIRED: &str = "Для сенсорного ввода нужен просмотрщик из AppImage TapShift.";
+
+pub(crate) fn open_touch() -> Result<(), String> {
+    lifecycle::require_wayland()?;
+    if !packaged_screen_dir()?.is_some_and(|dir| dir.join("guesthouse-screen.sha256").is_file()) {
+        return Err(TOUCH_VIEWER_REQUIRED.into());
+    }
+    if read_profile(&data_root()?)?.is_none() {
+        crate::controls::android_stick_setting()?;
+        dispatch(OsStr::new("prepare"), None)?;
+    }
+    dispatch(OsStr::new("start"), Some("--touch")).map(|_| ())
+}
 
 pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> {
     if env::consts::ARCH != "x86_64" {
@@ -100,19 +113,24 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
             inspect_disks(&profile)?;
             let headless = detail == Some("--headless");
             let touch = detail == Some("--touch");
+            let stick = if touch {
+                crate::controls::android_stick_setting()?
+            } else {
+                None
+            };
             if !headless {
                 lifecycle::require_wayland()?;
             }
             let tools = Guesthouse::prepare(&root, &host_runtime)?;
             if touch && (tools.bin.is_none() || packaged_screen(&root)?.is_none()) {
-                return Err("Для сенсорного ввода нужен просмотрщик из AppImage TapShift.".into());
+                return Err(TOUCH_VIEWER_REQUIRED.into());
             }
             vm(&profile, &host_runtime, &["start", &machine_id(&profile)])?;
             if headless {
                 wait_for_boot(&profile, &host_runtime, BOOT_TIMEOUT)?;
                 return Ok("Android 17 загрузился в фоновом режиме.".into());
             }
-            open_screen(&profile, &host_runtime, touch)?;
+            open_screen(&profile, &host_runtime, touch, stick.as_deref())?;
             Ok("Guesthouse запустил профиль Android 17. Запрос на открытие окна передан.".into())
         }
         (Some("status"), Some(profile)) => {
@@ -1108,7 +1126,12 @@ fn vm_with_timeout(
     }
 }
 
-fn open_screen(profile: &Path, host_runtime: &Path, touch: bool) -> Result<(), String> {
+fn open_screen(
+    profile: &Path,
+    host_runtime: &Path,
+    touch: bool,
+    stick: Option<&str>,
+) -> Result<(), String> {
     let root = profile
         .parent()
         .expect("profile directory inside data root");
@@ -1130,7 +1153,11 @@ fn open_screen(profile: &Path, host_runtime: &Path, touch: bool) -> Result<(), S
     command
         .arg(machine_id(profile))
         .env("TAPSHIFT_ANDROID_TOUCH", if touch { "1" } else { "0" })
+        .env_remove("TAPSHIFT_ANDROID_STICK")
         .stdout(Stdio::null());
+    if let Some(stick) = stick {
+        command.env("TAPSHIFT_ANDROID_STICK", stick);
+    }
     environment(&mut command, profile, host_runtime)?;
     tools.apply(&mut command)?;
     if let Some(qemu) = qemu::selected(profile)? {
@@ -1159,12 +1186,18 @@ fn open_screen(profile: &Path, host_runtime: &Path, touch: bool) -> Result<(), S
     }
 }
 
-fn packaged_screen(root: &Path) -> Result<Option<PathBuf>, String> {
+fn packaged_screen_dir() -> Result<Option<PathBuf>, String> {
     let app = env::current_exe().map_err(storage_error)?;
-    let Some(prefix) = app.ancestors().nth(2) else {
+    Ok(app
+        .ancestors()
+        .nth(2)
+        .map(|prefix| prefix.join("lib/tapshift/screen")))
+}
+
+fn packaged_screen(root: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(directory) = packaged_screen_dir()? else {
         return Ok(None);
     };
-    let directory = prefix.join("lib/tapshift/screen");
     let program = directory.join("guesthouse-screen");
     let expected = match read_regular(&directory.join("guesthouse-screen.sha256"), 65) {
         Ok(expected) => expected,

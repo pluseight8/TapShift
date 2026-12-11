@@ -80,6 +80,113 @@ fn save_profile(profile: Profile) -> io::Result<()> {
     )
 }
 
+#[cfg(target_os = "linux")]
+const ANDROID_STICK_SETTINGS: &str = "android-touch-stick";
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AndroidStick {
+    enabled: bool,
+    x: u8,
+    y: u8,
+    radius: u8,
+}
+
+#[cfg(target_os = "linux")]
+impl Default for AndroidStick {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            x: 20,
+            y: 75,
+            radius: 10,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl AndroidStick {
+    fn parse(text: &str) -> Option<Self> {
+        let mut fields = text.split_whitespace();
+        let enabled = match fields.next()? {
+            "on" => true,
+            "off" => false,
+            _ => return None,
+        };
+        let x = fields.next()?.parse().ok()?;
+        let y = fields.next()?.parse().ok()?;
+        let radius = fields.next()?.parse().ok()?;
+        if !(3..=25).contains(&radius) || fields.next().is_some() {
+            return None;
+        }
+        let center = radius..=100 - radius;
+        (center.contains(&x) && center.contains(&y)).then_some(Self {
+            enabled,
+            x,
+            y,
+            radius,
+        })
+    }
+
+    fn load() -> io::Result<Self> {
+        match settings::read(ANDROID_STICK_SETTINGS) {
+            Ok(text) => Self::parse(&text).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "положение или радиус вне экрана",
+                )
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn save(self) -> io::Result<()> {
+        let enabled = if self.enabled { "on" } else { "off" };
+        settings::write(
+            ANDROID_STICK_SETTINGS,
+            &format!("{enabled} {} {} {}\n", self.x, self.y, self.radius),
+        )
+    }
+
+    fn viewer_setting(self, bindings: [Key; 4]) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        // The editor records physical keys. The bundled Linux viewer receives Linux evdev codes.
+        const LETTERS: [u8; 26] = [
+            30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47,
+            17, 45, 21, 44,
+        ];
+        let [up, left, down, right] = bindings.map(|key| match key {
+            Key::ArrowUp => 103,
+            Key::ArrowLeft => 105,
+            Key::ArrowDown => 108,
+            Key::ArrowRight => 106,
+            letter => LETTERS[usize::from(letter.name().as_bytes()[0] - b'A')],
+        });
+        Some(format!(
+            "{up} {left} {down} {right} {} {} {}",
+            self.x, self.y, self.radius,
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn android_stick_setting() -> Result<Option<String>, String> {
+    let stick = AndroidStick::load()
+        .map_err(|error| format!("Не удалось загрузить настройку сенсорного джойстика. {error}"))?;
+    if !stick.enabled {
+        return Ok(None);
+    }
+    let profile = match settings::read("controls") {
+        Ok(text) => parse_profile(&text).ok_or("Сохраните раскладку джойстика в TapShift.")?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => DEFAULT_PROFILE,
+        Err(error) => return Err(format!("Не удалось загрузить раскладку джойстика. {error}")),
+    };
+    Ok(stick.viewer_setting(profile.bindings))
+}
+
 /// Android screen coordinates and the preview both grow downwards on the Y axis.
 fn keyboard_vector(held: [bool; 4]) -> Vec2 {
     let [up, left, down, right] = held.map(|down| f32::from(u8::from(down)));
@@ -103,6 +210,10 @@ pub struct Controls {
     held: [bool; 4],
     capture: Option<usize>,
     notice: String,
+    #[cfg(target_os = "linux")]
+    android_stick: AndroidStick,
+    #[cfg(target_os = "linux")]
+    android_stick_error: Option<String>,
     pads: Option<Result<Gilrs, String>>,
     pad_id: Option<GamepadId>,
     pad_armed: bool,
@@ -124,10 +235,19 @@ impl Default for Controls {
                 format!("Не удалось прочитать профиль управления: {e}"),
             ),
         };
+        #[cfg(target_os = "linux")]
+        let (android_stick, android_stick_error) = match AndroidStick::load() {
+            Ok(stick) => (stick, None),
+            Err(error) => (AndroidStick::default(), Some(error.to_string())),
+        };
         Self {
             profile,
             stick_preview: profile.stick,
             notice,
+            #[cfg(target_os = "linux")]
+            android_stick,
+            #[cfg(target_os = "linux")]
+            android_stick_error,
             held: [false; 4],
             capture: None,
             pads: None,
@@ -157,10 +277,6 @@ impl Controls {
     }
 
     fn apply(&mut self, profile: Profile) {
-        if profile == self.profile {
-            self.notice.clear();
-            return;
-        }
         match save_profile(profile) {
             Ok(()) => {
                 self.profile = profile;
@@ -328,6 +444,41 @@ impl Controls {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn edit_android_stick(&mut self, ui: &mut Ui) {
+        use eframe::egui::Slider;
+
+        let stick = &mut self.android_stick;
+        let mut changed = ui
+            .checkbox(&mut stick.enabled, "Включить сенсорный джойстик Android 17")
+            .changed();
+        if stick.enabled {
+            let center = stick.radius..=100 - stick.radius;
+            let x = ui.add(Slider::new(&mut stick.x, center.clone()).text("Центр X, %"));
+            let y = ui.add(Slider::new(&mut stick.y, center).text("Центр Y, %"));
+            let max_radius = [25, stick.x, stick.y, 100 - stick.x, 100 - stick.y]
+                .into_iter()
+                .min()
+                .expect("nonempty radii");
+            let radius = ui.add(Slider::new(&mut stick.radius, 3..=max_radius).text("Радиус, %"));
+            changed |= [x, y, radius]
+                .into_iter()
+                .any(|slider| slider.drag_stopped() || (slider.changed() && !slider.dragged()));
+            ui.label("Радиус задан по короткой стороне экрана Android. Чтобы применить изменения, закройте окно Android и откройте его снова.");
+        }
+        if changed {
+            match stick.save() {
+                Ok(()) => {
+                    self.android_stick_error = None;
+                }
+                Err(error) => self.android_stick_error = Some(error.to_string()),
+            }
+        }
+        if let Some(error) = &self.android_stick_error {
+            ui.label(format!("Настройка сенсорного джойстика. {error}"));
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut Ui) {
         let focused = ui.input(|input| {
             for event in &input.events {
@@ -401,6 +552,30 @@ impl Controls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn android_stick_uses_physical_bindings_and_checks_its_geometry() {
+        let enabled = AndroidStick::parse("on 20 75 10\n").unwrap();
+        assert_eq!(
+            enabled.viewer_setting(WASD).as_deref(),
+            Some("17 30 31 32 20 75 10")
+        );
+        assert_eq!(
+            enabled.viewer_setting(ARROWS).as_deref(),
+            Some("103 105 108 106 20 75 10")
+        );
+        assert!(AndroidStick::default().viewer_setting(WASD).is_none());
+        for invalid in [
+            "on 7 75 10",
+            "on 20 92 10",
+            "on 20 75 2",
+            "on 50 50 26",
+            "on 20 75 10 extra",
+        ] {
+            assert!(AndroidStick::parse(invalid).is_none());
+        }
+    }
 
     #[test]
     fn profiles_accept_four_distinct_physical_keys() {

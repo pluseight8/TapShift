@@ -48,6 +48,7 @@ export CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_INCREMENTAL=0
     cargo test --locked --release --jobs 4 --target-dir "$work/target" -p guesthouse-app-core --lib -- input::tests
     cargo test --locked --release --jobs 4 --target-dir "$work/target" -p guesthouse-screen --lib -- wayland::input::tests
     cargo test --locked --release --jobs 4 --target-dir "$work/target" -p guesthouse-screen --lib -- guest_picture_maps_local_position_and_rejects_letterbox
+    cargo test --locked --release --jobs 4 --target-dir "$work/target" -p guesthouse-screen --lib -- session::touch_stick::tests
     cargo vendor --locked vendor-crates >> .cargo/config.toml
     cargo metadata --offline --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu >/dev/null
 )
