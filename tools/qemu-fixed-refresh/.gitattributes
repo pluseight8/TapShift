@@ -1,0 +1,2 @@
+# Preserve the mandatory blank-context marker in the verified upstream patch.
+fixed-refresh-rate.patch whitespace=-blank-at-eol

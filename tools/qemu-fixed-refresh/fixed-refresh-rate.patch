@@ -1,0 +1,142 @@
+diff --git a/hw/display/edid-generate.c b/hw/display/edid-generate.c
+index 2cb8196..0e1c06d 100644
+--- a/hw/display/edid-generate.c
++++ b/hw/display/edid-generate.c
+@@ -77,6 +77,18 @@ static void generate_timings(Timings *timings, uint32_t refresh_rate,
+                        (yres + timings->yblank)) / 10000000;
+ }
+ 
++bool qemu_edid_mode_fits_base(uint32_t refresh_rate, uint32_t xres, uint32_t yres)
++{
++    Timings timings;
++
++    if (!xres || !yres || xres >= 4096 || yres >= 4096) {
++        return false;
++    }
++
++    generate_timings(&timings, refresh_rate, xres, yres);
++    return timings.clock > 0 && timings.clock < 65536;
++}
++
+ static void edid_ext_dta(uint8_t *dta)
+ {
+     dta[0] = 0x02;
+@@ -421,7 +433,7 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+ 
+     /* =============== extensions  =============== */
+ 
+-    if (size >= 256) {
++    if (size >= 256 && !info->preferred_only) {
+         dta = edid + 128;
+         edid[126]++;
+         edid_ext_dta(dta);
+@@ -504,17 +516,18 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+         desc = edid_desc_next(edid, dta, desc);
+     }
+ 
+-    xtra3 = desc;
+-    edid_desc_xtra3_std(xtra3);
+-    desc = edid_desc_next(edid, dta, desc);
+-    edid_fill_modes(edid, xtra3, dta, info->maxx, info->maxy);
+-    /*
+-     * dta video data block is finished at thus point,
+-     * so dta descriptor offsets don't move any more.
+-     */
+-
+-    edid_desc_ranges(desc);
+-    desc = edid_desc_next(edid, dta, desc);
++    if (info->preferred_only) {
++        /* Mark all standard timings unused, and omit inferred modes. */
++        memset(edid + 38, 0x01, 16);
++    } else {
++        xtra3 = desc;
++        edid_desc_xtra3_std(xtra3);
++        desc = edid_desc_next(edid, dta, desc);
++        edid_fill_modes(edid, xtra3, dta, info->maxx, info->maxy);
++        /* The CTA video block is complete, fixing descriptor offsets. */
++        edid_desc_ranges(desc);
++        desc = edid_desc_next(edid, dta, desc);
++    }
+ 
+     if (desc && info->name) {
+         edid_desc_text(desc, 0xfc, info->name);
+diff --git a/hw/display/virtio-gpu-base.c b/hw/display/virtio-gpu-base.c
+index 270fbaa..79a6534 100644
+--- a/hw/display/virtio-gpu-base.c
++++ b/hw/display/virtio-gpu-base.c
+@@ -64,7 +64,9 @@ virtio_gpu_base_generate_edid(VirtIOGPUBase *g, int scanout,
+         .height_mm = g->req_state[scanout].height_mm,
+         .prefx = g->req_state[scanout].width,
+         .prefy = g->req_state[scanout].height,
+-        .refresh_rate = g->req_state[scanout].refresh_rate,
++        .refresh_rate = g->conf.fixed_refresh_rate ?
++                        g->conf.fixed_refresh_rate : g->req_state[scanout].refresh_rate,
++        .preferred_only = g->conf.fixed_refresh_rate != 0,
+     };
+ 
+     for (output_idx = 0, node = g->conf.outputs;
+@@ -102,7 +104,7 @@ static void virtio_gpu_ui_info(void *opaque, uint32_t idx, QemuUIInfo *info)
+ {
+     VirtIOGPUBase *g = opaque;
+ 
+-    if (idx >= g->conf.max_outputs) {
++    if (idx >= g->conf.max_outputs || g->conf.fixed_refresh_rate) {
+         return;
+     }
+ 
+@@ -225,6 +227,15 @@ virtio_gpu_base_device_realize(DeviceState *qdev,
+         }
+     }
+ 
++    if (g->conf.fixed_refresh_rate &&
++        (g->conf.max_outputs != 1 || !virtio_gpu_edid_enabled(g->conf) ||
++         !qemu_edid_mode_fits_base(g->conf.fixed_refresh_rate,
++                                  g->req_state[0].width, g->req_state[0].height))) {
++        error_setg(errp, "fixed-refresh-rate requires one EDID output and a "
++                         "mode that fits in a base EDID timing");
++        return false;
++    }
++
+     if (virtio_gpu_virgl_enabled(g->conf)) {
+         error_setg(&g->migration_blocker, "virgl is not yet migratable");
+         if (migrate_add_blocker(&g->migration_blocker, errp) < 0) {
+diff --git a/include/hw/display/edid.h b/include/hw/display/edid.h
+index 91c0a42..740f21e 100644
+--- a/include/hw/display/edid.h
++++ b/include/hw/display/edid.h
+@@ -14,11 +14,13 @@ typedef struct qemu_edid_info {
+     uint32_t    maxx;
+     uint32_t    maxy;
+     uint32_t    refresh_rate;
++    bool        preferred_only;
+ } qemu_edid_info;
+ 
+ void qemu_edid_generate(uint8_t *edid, size_t size,
+                         qemu_edid_info *info);
+ size_t qemu_edid_size(uint8_t *edid);
++bool qemu_edid_mode_fits_base(uint32_t refresh_rate, uint32_t xres, uint32_t yres);
+ void qemu_edid_region_io(MemoryRegion *region, Object *owner,
+                          uint8_t *edid, size_t size);
+ 
+diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+index 220231e..da4ca09 100644
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -131,6 +131,7 @@ struct virtio_gpu_base_conf {
+     uint32_t flags;
+     uint32_t xres;
+     uint32_t yres;
++    uint32_t fixed_refresh_rate;
+     uint64_t hostmem;
+     VirtIOGPUOutputList *outputs;
+ };
+@@ -176,7 +177,8 @@ struct VirtIOGPUBaseClass {
+     DEFINE_PROP_BIT("edid", _state, _conf.flags, \
+                     VIRTIO_GPU_FLAG_EDID_ENABLED, true), \
+     DEFINE_PROP_UINT32("xres", _state, _conf.xres, 1280), \
+-    DEFINE_PROP_UINT32("yres", _state, _conf.yres, 800)
++    DEFINE_PROP_UINT32("yres", _state, _conf.yres, 800), \
++    DEFINE_PROP_UINT32("fixed-refresh-rate", _state, _conf.fixed_refresh_rate, 0)
+ 
+ typedef struct VGPUDMABuf {
+     QemuDmaBuf *buf;

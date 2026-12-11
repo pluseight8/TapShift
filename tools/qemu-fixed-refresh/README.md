@@ -1,0 +1,80 @@
+# Фиксированный режим VirtIO-GPU для Android
+
+Патч добавляет параметр `fixed-refresh-rate` в миллигерцах. При ненулевом значении выбранный режим становится единственным в EDID. Требуется один выход и тайминг, который можно записать в базовый блок EDID. Нулевое значение сохраняет штатные режимы QEMU. Патч относится к исходному коду QEMU под GPL-2.0-or-later. [Исходники QEMU](https://gitlab.com/qemu-project/qemu/-/tree/v11.1.3) · [Патчи Guesthouse](https://github.com/ruxnlabs/guesthouse/tree/c1d158f97f0b7b0e8ee2971209e10a8e4b19e3d7/qemu)
+
+## Сборка для испытаний
+
+Рецепт рассчитан на окружение сборки Fedora 45 x86‑64. Для него нужны Bash, GCC, Git, Meson, Ninja, Python с wheel, pkg-config и заголовки GLib, pixman, zlib, libseccomp, libslirp, libfdt, libusb, liburing, libepoxy, libgbm, libdrm и PipeWire. `TAPSHIFT_FEDORA_SDK` может указывать на подготовленный префикс Fedora с каталогами `include` и `lib64`. По умолчанию используется `/usr`.
+
+```bash
+set -euo pipefail
+recipe="$(git rev-parse --show-toplevel)/tools/qemu-fixed-refresh"
+work="$(mktemp -d)"
+sdk="${TAPSHIFT_FEDORA_SDK:-/usr}"
+ruxn=c1d158f97f0b7b0e8ee2971209e10a8e4b19e3d7
+cd "$work"
+curl --disable -fLSs -o qemu.tar.xz https://download.qemu.org/qemu-11.1.3.tar.xz
+for patch in qemu-gpupv.patch qemu-host-loopback.patch; do
+    curl --disable -fLSs -o "$patch" "https://raw.githubusercontent.com/ruxnlabs/guesthouse/$ruxn/qemu/$patch"
+done
+sha256sum --check <<'EOF'
+5a8289c7940dc77d3873c81a6c29ba3afe1446fc9d36e77fa1658cdbecb84b22  qemu.tar.xz
+7e95bd7bdf1840752490fb0062fdc546c34f663bdbb12f09e679b8541384bbcb  qemu-gpupv.patch
+78594cebe637f6f3b5dfae9b54b3c54cd8d8693d345c7bd1c9c9559113d2302f  qemu-host-loopback.patch
+EOF
+tar -xJf qemu.tar.xz
+src="$work/qemu-11.1.3"
+git -C "$src" apply "$work/qemu-gpupv.patch" "$work/qemu-host-loopback.patch"
+mkdir -p "$work/control/include/hw/display"
+cp "$src/include/hw/display/edid.h" "$work/control/include/hw/display/"
+cp "$src/hw/display/edid-generate.c" "$work/control/"
+git -C "$src" apply --check "$recipe/fixed-refresh-rate.patch"
+git -C "$src" apply "$recipe/fixed-refresh-rate.patch"
+
+git clone --depth 1 --branch virglrenderer-1.3.0 \
+    https://gitlab.freedesktop.org/virgl/virglrenderer.git "$work/virglrenderer"
+test "$(git -C "$work/virglrenderer" rev-parse HEAD)" = ca50e008863837e094747a69974dde3ae148aeaa
+export PKG_CONFIG_PATH="$sdk/lib64/pkgconfig"
+meson setup "$work/virgl-build" "$work/virglrenderer" --prefix="$work/virgl" --libdir=lib \
+    -Dplatforms=egl -Dvenus=true -Ddrm-renderers=amdgpu-experimental \
+    -Dvideo=false -Dtests=false -Dbuildtype=release
+ninja -C "$work/virgl-build" install
+
+export PKG_CONFIG_PATH="$work/virgl/lib/pkgconfig:$PKG_CONFIG_PATH"
+mkdir "$work/build"
+cd "$work/build"
+"$src/configure" --target-list=x86_64-softmmu --enable-kvm --enable-slirp \
+    --enable-seccomp --enable-dbus-display --enable-pipewire --audio-drv-list=pipewire \
+    --enable-libusb --disable-docs --disable-guest-agent --disable-tools --disable-werror \
+    --disable-gtk --disable-sdl --enable-opengl --enable-virglrenderer --disable-spice \
+    --disable-curses --disable-modules --disable-cap-ng --disable-download \
+    "--extra-cflags=-I$sdk/include" \
+    "--extra-ldflags=-L$sdk/lib64 -Wl,--disable-new-dtags,-rpath,\$ORIGIN/lib"
+LD_LIBRARY_PATH="$work/virgl/lib:$sdk/lib64" ninja -j 4 qemu-system-x86_64
+```
+
+Для проверки без ВМ соберите генератор EDID из обеих версий исходников. Команды рассчитаны на то же окружение Bash.
+
+```bash
+read -ra glib_flags <<<"$(pkg-config --cflags glib-2.0)"
+cflags=(-D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -Werror "${glib_flags[@]}" -I"$work/build")
+cc "${cflags[@]}" -I"$work/control/include" -I"$src/include" \
+    "$recipe/edid-check.c" "$work/control/edid-generate.c" -o "$work/check-stock"
+cc "${cflags[@]}" -I"$src/include" -DTAPSHIFT_FIXED_REFRESH \
+    "$recipe/edid-check.c" "$src/hw/display/edid-generate.c" -o "$work/check-fixed"
+for width_height in '1920 1080' '4096 2160'; do
+    read -r width height <<<"$width_height"
+    "$work/check-stock" "$width" "$height" 0 >"$work/default-stock.edid"
+    "$work/check-fixed" "$width" "$height" 0 >"$work/default-fixed.edid"
+    cmp "$work/default-stock.edid" "$work/default-fixed.edid"
+done
+"$work/check-fixed" 1920 1080 120000 >"$work/fixed-120.edid"
+edid-decode --check "$work/fixed-120.edid"
+! "$work/check-fixed" 3840 2160 120000
+```
+
+## Проверка на Bazzite
+
+Локальная сборка прошла проверку с системными библиотеками Fedora 45, подписанными пакетами Fedora `libslirp-4.9.3-2.fc45` и `libfdt-1.8.1-6.fc45`, а также с `libvirglrenderer.so.1` и `virgl_render_server` из подписанного Guesthouse 0.19.1. При испытании рядом с QEMU в `lib/` лежали только libslirp, libfdt и virglrenderer. Остальные зависимости загрузились из системы Bazzite. Для публичной поставки нужен согласованный набор бинарника и библиотек с исходниками и лицензиями. Сборка против библиотек Fedora зависит от ABI среды сборки. [Рецепт пакета Guesthouse](https://github.com/ruxnlabs/guesthouse/blob/c1d158f97f0b7b0e8ee2971209e10a8e4b19e3d7/packaging/build-release.sh) · [Подпись пакетов Fedora](https://fedoraproject.org/security/)
+
+При фоновом запуске через обычный Guesthouse с KVM, Landlock, seccomp и `honor-guest-pat=auto` проверен параметр `-global virtio-vga-gl.fixed-refresh-rate=120000` при `xres=1920` и `yres=1080`. Android получил ровно один режим 119,999 Гц. Проверить его можно через `cmd display get-supported-modes 0`, `cmd display get-active-mode 0` и `dumpsys SurfaceFlinger --latency` в уже авторизованной тестовой сессии. Эталон EDID прошёл `edid-decode --check`. Системные параметры частоты Android при проверке остались пустыми.
