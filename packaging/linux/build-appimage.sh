@@ -37,6 +37,7 @@ export SOURCE_DATE_EPOCH
 release_date=$(date -u -d "@$SOURCE_DATE_EPOCH" +%F)
 
 qemu_source=TapShift-QEMU-120Hz-source.tar.zst
+renderer_bundle=${3:-${TAPSHIFT_QEMU_RENDERER_BUNDLE:-}}
 screen_source=TapShift-Guesthouse-screen-source.tar.zst
 screen_bundle=${TAPSHIFT_GUESTHOUSE_SCREEN_BUNDLE:-}
 if [[ -n "$screen_bundle" ]]; then
@@ -49,20 +50,25 @@ if [[ -n "$screen_bundle" ]]; then
         exit 1
     fi
 fi
+if [[ -n "$renderer_bundle" ]]; then
+    bundle=$(realpath -- "$renderer_bundle")
+    renderer="$bundle/libvirglrenderer.so.1"
+    read -r expected < "$project/src/runtime/arm64/virglrenderer.sha256"
+    printf '%s  %s\n' "$expected" "$renderer" | sha256sum --strict --check
+    (cd -- "$bundle" && sha256sum --strict --check "$assets/qemu-120-source.sha256")
+    # Different zstd versions can encode the same reproducible source tar differently.
+    archive_hash=$(zstd -dc -- "$bundle/$qemu_source" | sha256sum)
+    if [[ ${archive_hash%% *} != b9cd66c2c0e173c028a02be99f9c5a3f21aa097b9f945d520e97e96333a88910 ]]; then
+        printf 'The QEMU and renderer source tar failed its SHA-256 check.\n' >&2
+        exit 1
+    fi
+fi
 if [[ $# -eq 3 ]]; then
-    bundle=$(realpath -- "$3")
     qemu="$bundle/qemu-system-x86_64"
     read -r expected < "$project/src/runtime/arm64/qemu-120.sha256"
     read -r actual _ < <(sha256sum < "$qemu")
     if [[ $actual != "$expected" ]]; then
         printf 'The fixed-refresh QEMU failed its SHA-256 check.\n' >&2
-        exit 1
-    fi
-    (cd -- "$bundle" && sha256sum --strict --check "$assets/qemu-120-source.sha256")
-    # Different zstd versions can encode the same reproducible source tar differently.
-    archive_hash=$(zstd -dc -- "$bundle/$qemu_source" | sha256sum)
-    if [[ ${archive_hash%% *} != 575ea284ed9d172ab22b068fb10443792a95d407d3dd2504d58cf451e4da8dd6 ]]; then
-        printf 'The fixed-refresh QEMU source tar failed its SHA-256 check.\n' >&2
         exit 1
     fi
 fi
@@ -102,6 +108,11 @@ if [[ -n "$screen_bundle" ]]; then
     done
     install -m644 "$screen_bundle/$screen_source" "$work/$screen_source"
 fi
+if [[ -n "$renderer_bundle" ]]; then
+    install -Dm755 "$renderer" "$app/usr/lib/tapshift/renderer/libvirglrenderer.so.1"
+    install -Dm644 "$bundle/VIRGL-COPYING" "$app/usr/share/licenses/tapshift/virglrenderer/COPYING"
+    install -m644 "$bundle/$qemu_source" "$work/$qemu_source"
+fi
 if [[ $# -eq 3 ]]; then
     image=TapShift-x86_64-120Hz.AppImage
     update=()
@@ -109,7 +120,6 @@ if [[ $# -eq 3 ]]; then
     for notice in COPYING COPYING.LIB LICENSE; do
         install -Dm644 "$bundle/$notice" "$app/usr/share/licenses/tapshift/qemu/$notice"
     done
-    install -m644 "$bundle/$qemu_source" "$work/$qemu_source"
 fi
 install -Dm755 "$assets/AppRun" "$app/AppRun"
 install -Dm644 "$project/LICENSE" "$app/usr/share/licenses/tapshift/LICENSE"
@@ -149,6 +159,6 @@ mv -f -- "$work/$image" "$work/$image.zsync" "$destination/"
 if [[ -n "$screen_bundle" ]]; then
     mv -f -- "$work/$screen_source" "$destination/"
 fi
-if [[ $# -eq 3 ]]; then
+if [[ -n "$renderer_bundle" ]]; then
     mv -f -- "$work/$qemu_source" "$destination/"
 fi

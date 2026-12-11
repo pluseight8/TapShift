@@ -4,9 +4,9 @@
 
 ## Сборка для поставки
 
-На Linux x86‑64 с rootless Podman и `zstd` выполните `bash tools/qemu-fixed-refresh/build-release.sh /путь/к/выходу`. Рецепт собирает один бинарник QEMU для подписанного Guesthouse 0.19.1 и сверяет его SHA‑256 с `src/runtime/arm64/qemu-120.sha256`. Ubuntu 24.04 закреплена на снимке `20261211T070000Z`. Podman собирает QEMU без сети, с частным SELinux-контекстом каталога сборки. [Сведения об исходниках](SOURCES.md) · [Документация снимков Ubuntu](https://ubuntu.com/server/docs/how-to/software/snapshot-service/)
+На Linux x86‑64 с rootless Podman и `zstd` выполните `bash tools/qemu-fixed-refresh/build-release.sh /путь/к/выходу`. Рецепт собирает QEMU и virglrenderer для подписанного Guesthouse 0.19.1 и проверяет их SHA‑256. Ubuntu 24.04 закреплена на снимке `20261211T070000Z`. Podman собирает компоненты без сети, с частным SELinux-контекстом каталога сборки. [Сведения об исходниках](SOURCES.md) · [Документация снимков Ubuntu](https://ubuntu.com/server/docs/how-to/software/snapshot-service/)
 
-Выходной каталог содержит бинарник, `COPYING`, `COPYING.LIB`, `LICENSE` и архив `TapShift-QEMU-120Hz-source.tar.zst` для публикации рядом со сборкой. Если архив уже распакован, передайте его корневой каталог вторым аргументом, чтобы повторно использовать проверенные исходники.
+Выходной каталог содержит `qemu-system-x86_64`, `libvirglrenderer.so.1`, их лицензии и архив `TapShift-QEMU-120Hz-source.tar.zst`. Для обычного AppImage передайте этот каталог как `TAPSHIFT_QEMU_RENDERER_BUNDLE`. Для AppImage на 120 Гц передайте его третьим аргументом `packaging/linux/build-appimage.sh`. Для повторной сборки передайте распакованный архив вторым аргументом `build-release.sh`.
 
 ## Сборка для испытаний на Fedora
 

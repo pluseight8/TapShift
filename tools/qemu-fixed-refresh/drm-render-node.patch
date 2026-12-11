@@ -1,0 +1,32 @@
+--- a/src/vrend/vrend_winsys_gbm.c
++++ b/src/vrend/vrend_winsys_gbm.c
+@@ -135,9 +135,6 @@
+ 
+    fd = -1;
+    while ((dir_ent = readdir(dir))) {
+-      if (dir_ent->d_type != DT_CHR)
+-         continue;
+-
+       if (strncmp(dir_ent->d_name, "renderD", 7))
+          continue;
+ 
+@@ -145,11 +142,18 @@
+       if (ret < 0)
+          goto out;
+ 
+-      fd = open(rendernode_name, O_RDWR | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
++      fd = open(rendernode_name, O_RDWR | O_CLOEXEC | O_NOCTTY | O_NONBLOCK | O_NOFOLLOW);
+       free(rendernode_name);
+ 
+       if (fd < 0)
+          continue;
++
++      /* A bind-mounted render node can have DT_REG on its directory entry. */
++      if (drmGetNodeTypeFromFd(fd) != DRM_NODE_RENDER) {
++         close(fd);
++         fd = -1;
++         continue;
++      }
+ 
+       version = drmGetVersion(fd);
+       if (!version) {

@@ -12,6 +12,8 @@ use std::{
 
 const QEMU: &str = "qemu-system-x86_64";
 const RENDERER: &str = "virgl_render_server";
+const VIRGL: &str = "libvirglrenderer.so.1";
+const VIRGL_PATH: &str = "lib/libvirglrenderer.so.1";
 const LAUNCHER: &str = "tapshift-qemu";
 const CACHE: &str = "qemu-cache";
 const SELECTION: &str = "qemu-launcher";
@@ -20,6 +22,7 @@ const BUILD_STAMP: &str = "build-stamp";
 const FIXED_REFRESH: &str = "fixed-refresh-120";
 const FIXED_QEMU_SHA256: &str = include_str!("qemu-120.sha256");
 const FIXED_GUESTHOUSE_SHA256: &str = include_str!("qemu-120-guesthouse.sha256");
+const VIRGL_SHA256: &str = include_str!("virglrenderer.sha256");
 const SCRIPT: &[u8] = include_bytes!("qemu.sh");
 
 pub(super) fn select_for_start(profile: &Path, program: &Path) -> Result<PathBuf, String> {
@@ -78,19 +81,28 @@ pub(super) fn bundled(program: &Path) -> bool {
 
 pub(super) fn launcher(root: &Path, program: &Path) -> Result<PathBuf, String> {
     let fixed = fixed_qemu()?;
-    stage_launcher(root, &program.join("qemu/build"), fixed.as_deref())
+    let source = program.join("qemu/build");
+    let mut virgl = app_companion("renderer", VIRGL)?;
+    if virgl.is_some() && verify_fixed_companions(&source).is_err() {
+        virgl = None;
+    }
+    stage_launcher(root, &source, fixed.as_deref(), virgl.as_deref())
 }
 
 pub(super) fn fixed_qemu() -> Result<Option<PathBuf>, String> {
+    app_companion("qemu-120", QEMU)
+}
+
+fn app_companion(directory: &str, name: &str) -> Result<Option<PathBuf>, String> {
     let app = env::current_exe().map_err(storage)?;
     let Some(prefix) = app.ancestors().nth(2) else {
         return Ok(None);
     };
-    let package = prefix.join("lib/tapshift/qemu-120").join(QEMU);
+    let package = prefix.join("lib/tapshift").join(directory).join(name);
     match package.symlink_metadata() {
         Ok(metadata) if metadata.is_file() && metadata.mode() & 0o111 != 0 => Ok(Some(package)),
         Ok(_) => Err(format!(
-            "Комплект QEMU для 120 Гц повреждён. {}",
+            "Компонент среды Android повреждён. {}",
             package.display()
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -103,11 +115,20 @@ fn verify_fixed_qemu(path: &Path) -> Result<(), String> {
 }
 
 pub(super) fn verify_fixed_companions(build: &Path) -> Result<(), String> {
+    verify_libraries(build, false)
+}
+
+fn verify_libraries(build: &Path, patched_virgl: bool) -> Result<(), String> {
     let libraries = fs::read_dir(build.join("lib"))
         .and_then(|entries| entries.collect::<io::Result<Vec<_>>>())
         .map_err(storage)?;
     for pair in FIXED_GUESTHOUSE_SHA256.lines() {
         let (expected, path) = pair.split_once("  ").expect("pinned Guesthouse checksums");
+        let expected = if patched_virgl && path == VIRGL_PATH {
+            VIRGL_SHA256.trim()
+        } else {
+            expected
+        };
         verify_digest(&build.join(path), expected)?;
     }
     if libraries.len() + 1 == FIXED_GUESTHOUSE_SHA256.lines().count() {
@@ -126,13 +147,18 @@ fn verify_digest(path: &Path, expected: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "Файл среды для 120 Гц не прошёл проверку SHA-256. {}",
+            "Файл среды Android не прошёл проверку SHA-256. {}",
             path.display()
         ))
     }
 }
 
-fn stage_launcher(root: &Path, source: &Path, fixed: Option<&Path>) -> Result<PathBuf, String> {
+fn stage_launcher(
+    root: &Path,
+    source: &Path,
+    fixed: Option<&Path>,
+    virgl: Option<&Path>,
+) -> Result<PathBuf, String> {
     if !executable(&source.join(QEMU)) || !executable(&source.join(RENDERER)) {
         return Err(format!(
             "Установите официальный пакет Guesthouse со встроенными QEMU и virglrenderer. Не найдена поставка в {}.",
@@ -140,7 +166,11 @@ fn stage_launcher(root: &Path, source: &Path, fixed: Option<&Path>) -> Result<Pa
         ));
     }
     let source = source.canonicalize().map_err(storage)?;
-    let key = package_key(&source, fixed.is_some()).map_err(storage)?;
+    let patched_virgl = virgl.is_some();
+    if let Some(virgl) = virgl {
+        verify_digest(virgl, VIRGL_SHA256.trim())?;
+    }
+    let key = package_key(&source, fixed.is_some(), patched_virgl).map_err(storage)?;
     let cache = root.join(CACHE);
     DirBuilder::new()
         .mode(0o700)
@@ -151,13 +181,18 @@ fn stage_launcher(root: &Path, source: &Path, fixed: Option<&Path>) -> Result<Pa
     let pointer = cache.join(format!("{key}.replacement"));
     if let Ok(replacement) = read_regular(&pointer, 96)
         && valid_package_key(replacement.trim())
-        && let Ok(wrapper) = cached_launcher(&cache.join(replacement.trim()), &key, fixed.is_some())
+        && let Ok(wrapper) = cached_launcher(
+            &cache.join(replacement.trim()),
+            &key,
+            fixed.is_some(),
+            patched_virgl,
+        )
     {
         return Ok(wrapper);
     }
     let original = cache.join(&key);
     let replacing = match original.symlink_metadata() {
-        Ok(_) => match cached_launcher(&original, &key, fixed.is_some()) {
+        Ok(_) => match cached_launcher(&original, &key, fixed.is_some(), patched_virgl) {
             Ok(wrapper) => return Ok(wrapper),
             Err(_) => true,
         },
@@ -183,7 +218,7 @@ fn stage_launcher(root: &Path, source: &Path, fixed: Option<&Path>) -> Result<Pa
         ));
     }
     if !build.symlink_metadata().is_ok_and(|meta| meta.is_dir())
-        || package_key(&source, fixed.is_some()).map_err(storage)? != key
+        || package_key(&source, fixed.is_some(), patched_virgl).map_err(storage)? != key
     {
         return Err("Guesthouse обновился во время подготовки QEMU. Повторите запуск.".into());
     }
@@ -193,6 +228,11 @@ fn stage_launcher(root: &Path, source: &Path, fixed: Option<&Path>) -> Result<Pa
         fs::copy(fixed, &qemu).map_err(storage)?;
         File::create_new(build.join(FIXED_REFRESH)).map_err(storage)?;
     }
+    if let Some(virgl) = virgl {
+        let target = build.join(VIRGL_PATH);
+        fs::remove_file(&target).map_err(storage)?;
+        fs::copy(virgl, target).map_err(storage)?;
+    }
     OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -201,7 +241,7 @@ fn stage_launcher(root: &Path, source: &Path, fixed: Option<&Path>) -> Result<Pa
         .and_then(|mut file| file.write_all(SCRIPT))
         .map_err(storage)?;
     fs::write(stage.path().join(BUILD_STAMP), build_stamp(&build, &key)?).map_err(storage)?;
-    cached_launcher(stage.path(), &key, fixed.is_some())?;
+    cached_launcher(stage.path(), &key, fixed.is_some(), patched_virgl)?;
     check_pat_option(&build.join(QEMU))?;
 
     // Guesthouse uses the original launcher path to find running VMs. Publish
@@ -238,7 +278,12 @@ fn stage_launcher(root: &Path, source: &Path, fixed: Option<&Path>) -> Result<Pa
     Ok(target.join("build").join(LAUNCHER))
 }
 
-fn cached_launcher(target: &Path, key: &str, fixed: bool) -> Result<PathBuf, String> {
+fn cached_launcher(
+    target: &Path,
+    key: &str,
+    fixed: bool,
+    patched_virgl: bool,
+) -> Result<PathBuf, String> {
     private_directory(target)?;
     let build = target.join("build");
     let wrapper = build.join(LAUNCHER);
@@ -267,7 +312,9 @@ fn cached_launcher(target: &Path, key: &str, fixed: bool) -> Result<PathBuf, Str
     }
     if fixed {
         verify_fixed_qemu(&build.join(QEMU))?;
-        verify_fixed_companions(&build)?;
+        verify_libraries(&build, patched_virgl)?;
+    } else if patched_virgl {
+        verify_digest(&build.join(VIRGL_PATH), VIRGL_SHA256.trim())?;
     }
     Ok(wrapper)
 }
@@ -289,7 +336,7 @@ fn private_directory(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn package_key(source: &Path, fixed: bool) -> io::Result<String> {
+fn package_key(source: &Path, fixed: bool, patched_virgl: bool) -> io::Result<String> {
     let source = source.canonicalize()?;
     let mut digest = Sha256::new();
     digest.update(source.as_os_str().as_encoded_bytes());
@@ -297,6 +344,9 @@ fn package_key(source: &Path, fixed: bool) -> io::Result<String> {
     digest.update(SCRIPT);
     if fixed {
         digest.update(FIXED_QEMU_SHA256);
+    }
+    if patched_virgl {
+        digest.update(VIRGL_SHA256);
     }
     record_package(&source, &source, &mut digest)?;
     Ok(format!("{PACKAGE_PREFIX}{:x}", digest.finalize()))
@@ -406,6 +456,21 @@ mod tests {
     }
 
     #[test]
+    fn refuses_an_invalid_bundled_renderer_before_writing_the_qemu_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("guesthouse");
+        let root = dir.path().join("data");
+        let renderer = dir.path().join(VIRGL);
+        write_input_package(&source);
+        fs::write(&renderer, b"unexpected renderer contents").unwrap();
+
+        let error = stage_launcher(&root, &source, None, Some(&renderer)).unwrap_err();
+
+        assert!(error.contains("SHA-256"));
+        assert!(!root.join(CACHE).exists());
+    }
+
+    #[test]
     fn a_profile_keeps_its_running_qemu_identity() {
         let root = tempfile::tempdir().unwrap();
         let profile = root.path().join("profile-Abc123");
@@ -433,8 +498,8 @@ mod tests {
         let source = dir.path().join("source with spaces");
         write_input_package(&source);
         let root = dir.path().join("data with spaces");
-        let wrapper = stage_launcher(&root, &source, None).unwrap();
-        assert_eq!(wrapper, stage_launcher(&root, &source, None).unwrap());
+        let wrapper = stage_launcher(&root, &source, None, None).unwrap();
+        assert_eq!(wrapper, stage_launcher(&root, &source, None, None).unwrap());
         let command = |args: &[&str]| {
             let output = std::process::Command::new(&wrapper)
                 .args(args)
@@ -515,7 +580,7 @@ mod tests {
         );
         fs::remove_file(marker).unwrap();
         fs::write(source.join("new-package-file"), b"new release").unwrap();
-        assert_ne!(wrapper, stage_launcher(&root, &source, None).unwrap());
+        assert_ne!(wrapper, stage_launcher(&root, &source, None, None).unwrap());
         assert!(wrapper.is_file());
     }
 

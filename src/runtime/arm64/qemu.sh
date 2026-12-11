@@ -13,6 +13,8 @@ launch() {
         fi
     done
     if [ "$android" -eq 1 ]; then
+        # VirGL and Venus need shareable GBM buffers for Android window surfaces.
+        export VIRGL_GBM_LAYOUT_ENABLE=1
         # Route QMP touch events to the Android display independently of the USB tablet.
         original_count=$#
         previous=

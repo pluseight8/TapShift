@@ -55,6 +55,7 @@ tar -xf "$upstream/virglrenderer.tar" -C "$work/tree"
 git -C "$work/tree/qemu-source" apply "$work/tree/qemu/"{qemu-gpupv,qemu-host-loopback}.patch
 printf '%s  %s\n' af7479156feef5b47d15dce1511e98c62e53af3a8f80c9c8d1cbe42294d2404b "$recipe/fixed-refresh-rate.patch" | sha256sum --strict --check
 git -C "$work/tree/qemu-source" apply "$recipe/fixed-refresh-rate.patch"
+git -C "$work/tree/virglrenderer-source" apply "$recipe/drm-render-node.patch"
 
 cp "$recipe/"{Containerfile,ubuntu-indices.sha256} "$work/context/"
 ca="$work/context/ca-certificates.deb"
@@ -70,9 +71,11 @@ in_builder() {
 in_builder none sh packaging/build-release.sh --out /work/out qemu
 in_builder none /work/out/qemu-build/pyvenv/bin/meson install -C /work/out/qemu-build \
     --no-rebuild --tags runtime --strip --destdir /work/installed
+in_builder none objcopy --strip-all /work/out/virgl/lib/libvirglrenderer.so.1 /work/libvirglrenderer.so.1
 if [[ -z $cache ]]; then
     in_builder private sh packaging/build-release.sh --out /work/out library-sources
     cp -a "$work/out/bundled-source/libraries/." "$sources/libraries/"
 fi
 cp "$work/out/stage/LIBRARIES.txt" "$sources/LIBRARIES.txt"
-bash "$recipe/pack-release.sh" "$sources" "$work/installed/usr/local/bin/qemu-system-x86_64" "$output"
+bash "$recipe/pack-release.sh" "$sources" "$work/installed/usr/local/bin/qemu-system-x86_64" \
+    "$work/libvirglrenderer.so.1" "$output"

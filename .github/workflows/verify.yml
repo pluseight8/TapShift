@@ -65,10 +65,11 @@ jobs:
         run: |
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           export TAPSHIFT_GUESTHOUSE_SCREEN_BUNDLE="$RUNNER_TEMP/tapshift-guesthouse-screen"
+          export TAPSHIFT_QEMU_RENDERER_BUNDLE="$RUNNER_TEMP/tapshift-qemu-120"
           bash tools/guesthouse-screen/build.sh "$TAPSHIFT_GUESTHOUSE_SCREEN_BUNDLE"
+          bash tools/qemu-fixed-refresh/build-release.sh "$TAPSHIFT_QEMU_RENDERER_BUNDLE"
           packaging/linux/build-appimage.sh target/release/tapshift dist
-          bash tools/qemu-fixed-refresh/build-release.sh "$RUNNER_TEMP/tapshift-qemu-120"
-          packaging/linux/build-appimage.sh target/release/tapshift dist "$RUNNER_TEMP/tapshift-qemu-120"
+          packaging/linux/build-appimage.sh target/release/tapshift dist "$TAPSHIFT_QEMU_RENDERER_BUNDLE"
           dist/TapShift-x86_64.AppImage --appimage-extract-and-run --version
           dist/TapShift-x86_64-120Hz.AppImage --appimage-extract-and-run --version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
