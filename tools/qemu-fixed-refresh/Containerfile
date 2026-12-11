@@ -3,7 +3,7 @@ FROM docker.io/library/ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c3
 
 # The minimal base has no CA bundle. Use the same ca-certificates package that
 # APT will verify and install from the signed snapshot below.
-ADD --checksum=sha256:6feae1120bdccd6ed2c8895b965f83868e6d9bbe02ea95a37c1546ac86608364 https://snapshot.ubuntu.com/ubuntu/20261211T070000Z/pool/main/c/ca-certificates/ca-certificates_20261130ubuntu0.24.04.1_all.deb /tmp/ca-certificates.deb
+COPY ca-certificates.deb /tmp/ca-certificates.deb
 COPY ubuntu-indices.sha256 /tmp/ubuntu-indices.sha256
 RUN dpkg-deb -x /tmp/ca-certificates.deb /tmp/ubuntu-ca \
     && mkdir -p /etc/ssl/certs \

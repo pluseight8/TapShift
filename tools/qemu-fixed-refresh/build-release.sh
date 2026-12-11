@@ -26,13 +26,14 @@ sources="$work/source"
 upstream="$sources/upstream"
 mkdir -p "$upstream" "$sources/libraries" "$work/tree" "$work/context"
 
+fetch() {
+    curl --disable --proto '=https' --proto-redir '=https' -fLSs --retry 3 -o "$1" "$2"
+}
+
 if [[ -n $cache ]]; then
     cp -a --reflink=auto -- "$cache/upstream/." "$upstream/"
     cp -a --reflink=auto -- "$cache/libraries/." "$sources/libraries/"
 else
-    fetch() {
-        curl --disable --proto '=https' --proto-redir '=https' -fLSs --retry 3 -o "$1" "$2"
-    }
     fetch "$upstream/qemu.tar.xz" https://download.qemu.org/qemu-11.1.3.tar.xz
     git clone --quiet --depth 1 --branch virglrenderer-1.3.0 \
         https://gitlab.freedesktop.org/virgl/virglrenderer.git "$work/virgl"
@@ -56,6 +57,9 @@ printf '%s  %s\n' af7479156feef5b47d15dce1511e98c62e53af3a8f80c9c8d1cbe42294d240
 git -C "$work/tree/qemu-source" apply "$recipe/fixed-refresh-rate.patch"
 
 cp "$recipe/"{Containerfile,ubuntu-indices.sha256} "$work/context/"
+ca="$work/context/ca-certificates.deb"
+fetch "$ca" https://snapshot.ubuntu.com/ubuntu/20261211T070000Z/pool/main/c/ca-certificates/ca-certificates_20261130ubuntu0.24.04.1_all.deb
+printf '%s  %s\n' 6feae1120bdccd6ed2c8895b965f83868e6d9bbe02ea95a37c1546ac86608364 "$ca" | sha256sum --strict --check
 image=$(nice -n 19 ionice -c 3 podman build --quiet --jobs 1 --platform linux/amd64 --pull=missing "$work/context")
 in_builder() {
     nice -n 19 ionice -c 3 podman run --rm --pull=never --userns=keep-id --cap-drop=ALL \
