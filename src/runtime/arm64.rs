@@ -33,6 +33,13 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const FORCED_SHUTDOWN: &str =
     "Note: The guest did not shut down in time, so the VM was turned off.";
 const TOUCH_VIEWER_REQUIRED: &str = "Для сенсорного ввода нужен просмотрщик из AppImage TapShift.";
+const IMPORT_STATE: &str = "image-import-state";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageImport {
+    Pending,
+    Verified,
+}
 
 pub(crate) fn open_touch() -> Result<(), String> {
     lifecycle::require_wayland()?;
@@ -47,19 +54,13 @@ pub(crate) fn open_touch() -> Result<(), String> {
 }
 
 pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> {
-    if env::consts::ARCH != "x86_64" {
-        return Err("Этот профиль Android 17 предназначен для Linux x86-64 с KVM.".into());
-    }
-    let host_runtime = lifecycle::runtime_dir()?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let _lock = lifecycle::lock_file(&host_runtime.join("tapshift-arm64.lock"), deadline)?;
-    let root = data_root()?;
     let action = action.to_str();
-    let _data_lock = lock_data_root(
-        &root,
-        matches!(action, Some("prepare" | "repair")),
-        deadline,
-    )?;
+    let LockedProfiles {
+        host_runtime,
+        root,
+        _lock,
+        _data_lock,
+    } = lock_profiles(matches!(action, Some("prepare" | "repair")))?;
     if action == Some("stop")
         && let Some(name) = detail
     {
@@ -85,6 +86,7 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
         }
         (Some("update"), Some(profile)) => {
             let network = inspect_disks(&profile)?;
+            require_built_in_image(&profile)?;
             match image_hash(&profile)?.as_str() {
                 image::REVISION => Ok("Уже установлен образ из этой версии TapShift.".into()),
                 IMAGE_HASH => update_legacy_profile(&root, &host_runtime, &profile, network),
@@ -93,6 +95,9 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
         }
         (Some("update"), None) => Err("Подготовьте профиль командой tapshift pc arm64 prepare.".into()),
         (Some("repair"), profile) => {
+            if let Some(profile) = &profile {
+                require_built_in_image(profile)?;
+            }
             replace_profile(&root, &host_runtime, profile.as_deref(), Network::Off)
         }
         (Some("status"), None) => Ok("Профиль Android 17 не подготовлен.".into()),
@@ -112,6 +117,7 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
         }
         (Some("start"), Some(profile)) => {
             inspect_disks(&profile)?;
+            require_ready_image(&profile)?;
             let headless = detail == Some("--headless");
             let touch = detail == Some("--touch");
             let input = if touch {
@@ -136,7 +142,12 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
         }
         (Some("status"), Some(profile)) => {
             inspect_disks(&profile)?;
-            vm(&profile, &host_runtime, &["status", &machine_id(&profile)])
+            let status = vm(&profile, &host_runtime, &["status", &machine_id(&profile)])?;
+            if import_state(&profile)? == Some(ImageImport::Verified) {
+                Ok(format!("{status}\nЛокальный образ Guesthouse · SHA-256 {}", image_hash(&profile)?))
+            } else {
+                Ok(status)
+            }
         }
         (Some("stop"), Some(profile)) => stop_profile(&profile, &host_runtime),
         (Some("rollback"), Some(profile)) => {
@@ -151,6 +162,7 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
         (Some("restore"), None) => {
             let name = detail.ok_or("Укажите имя сохранённого каталога profile-XXXXXX.")?;
             let profile = saved_profile(&root, name)?;
+            require_ready_image(&profile)?;
             inspect_disks(&profile)?;
             Guesthouse::prepare(&root, &host_runtime)?;
             vm(&profile, &host_runtime, &["status", &machine_id(&profile)])?;
@@ -163,8 +175,80 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
         (Some("start"), None) => {
             Err("Подготовьте профиль командой tapshift pc arm64 prepare.".into())
         }
-        _ => Err("Действия ARM64-среды: prepare, start, status, network, stop, update, repair, profiles, rollback, restore.".into()),
+        _ => Err("Действия ARM64-среды: prepare, prepare-image IMAGE SHA256, start, status, network, stop, update, repair, profiles, rollback, restore.".into()),
     }
+}
+
+struct LockedProfiles {
+    root: PathBuf,
+    host_runtime: PathBuf,
+    _lock: File,
+    _data_lock: Option<File>,
+}
+
+fn lock_profiles(create: bool) -> Result<LockedProfiles, String> {
+    if env::consts::ARCH != "x86_64" {
+        return Err("Этот профиль Android 17 предназначен для Linux x86-64 с KVM.".into());
+    }
+    let host_runtime = lifecycle::runtime_dir()?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let _lock = lifecycle::lock_file(&host_runtime.join("tapshift-arm64.lock"), deadline)?;
+    let root = data_root()?;
+    let _data_lock = lock_data_root(&root, create, deadline)?;
+    Ok(LockedProfiles {
+        root,
+        host_runtime,
+        _lock,
+        _data_lock,
+    })
+}
+
+pub fn prepare_image(source: &Path, sha256: &OsStr) -> Result<String, String> {
+    let sha256 = sha256
+        .to_str()
+        .filter(|value| valid_image_hash(value))
+        .ok_or("Укажите ожидаемую SHA-256 локального образа из 64 шестнадцатеричных цифр.")?
+        .to_ascii_lowercase();
+    let store = lock_profiles(true)?;
+    prepare_pinned_profile(&store.root, &store.host_runtime, source, &sha256)
+}
+
+fn prepare_pinned_profile(
+    root: &Path,
+    host_runtime: &Path,
+    source: &Path,
+    sha256: &str,
+) -> Result<String, String> {
+    let previous = read_profile(root)?;
+    check_stopped_profiles(host_runtime)?;
+    let (_staging, disk) = image::stage_pinned(root, source, sha256)?;
+    let tools = Guesthouse::prepare(root, host_runtime)?;
+    tools.check_vm()?;
+    tools.check_qemu_img()?;
+    qemu::launcher(root, &tools.program)?;
+    image::ensure_standalone_qcow2(&disk, &tools.qemu_img())?;
+    if let Some(previous) = &previous
+        && !stopped_status(&vm_with_timeout(
+            previous,
+            host_runtime,
+            &["status", &machine_id(previous)],
+            STATUS_TIMEOUT,
+        )?)
+    {
+        return Err("Перед импортом образа остановите активный профиль Android 17.".into());
+    }
+    let replacement = create_profile_with_disk(root, host_runtime, &disk, sha256)?;
+    fs::write(replacement.path().join(IMPORT_STATE), "pending\n").map_err(storage_error)?;
+    activate_verified_profile(root, host_runtime, replacement, Network::Off, false)?;
+    Ok(previous.map_or_else(
+        || "Локальный образ прошёл загрузку и штатное выключение. Профиль активирован.".into(),
+        |path| {
+            format!(
+                "Локальный образ активирован. Прежний профиль сохранён в {}.",
+                path.display()
+            )
+        },
+    ))
 }
 
 fn data_root() -> Result<PathBuf, String> {
@@ -413,13 +497,46 @@ fn image_hash(profile: &Path) -> Result<String, String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => IMAGE_HASH.into(),
         Err(error) => return Err(storage_error(error)),
     };
-    if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if !valid_image_hash(&hash) {
         return Err(
             "Контрольная сумма образа профиля повреждена. Используйте tapshift pc arm64 repair."
                 .into(),
         );
     }
     Ok(hash)
+}
+
+fn valid_image_hash(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn import_state(profile: &Path) -> Result<Option<ImageImport>, String> {
+    match read_regular(&profile.join(IMPORT_STATE), 16) {
+        Ok(state) if state == "pending\n" => Ok(Some(ImageImport::Pending)),
+        Ok(state) if state == "verified\n" => Ok(Some(ImageImport::Verified)),
+        Ok(_) => Err("Запись о проверке локального образа повреждена.".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(storage_error(error)),
+    }
+}
+
+fn require_ready_image(profile: &Path) -> Result<(), String> {
+    if import_state(profile)? == Some(ImageImport::Pending) {
+        return Err(
+            "Локальный образ не подтвердил загрузку и штатное выключение. Повторите prepare-image."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn require_built_in_image(profile: &Path) -> Result<(), String> {
+    if import_state(profile)?.is_some() {
+        return Err(
+            "Для замены локального образа используйте prepare-image с новой SHA-256.".into(),
+        );
+    }
+    Ok(())
 }
 
 fn profile_dirs(root: &Path) -> Result<Vec<PathBuf>, String> {
@@ -453,7 +570,10 @@ fn list_profiles(root: &Path, active: Option<&Path>) -> Result<String, String> {
                 .file_name()
                 .expect("profile directory name")
                 .to_string_lossy();
-            let state = match (inspect_disks(&profile), active == Some(profile.as_path())) {
+            let state = match (
+                require_ready_image(&profile).and_then(|()| inspect_disks(&profile)),
+                active == Some(profile.as_path()),
+            ) {
                 (Err(error), _) => error,
                 (Ok(_), true) => "активный профиль".into(),
                 (Ok(_), false) => "доступен для восстановления".into(),
@@ -551,13 +671,14 @@ fn create_profile(root: &Path, host_runtime: &Path) -> Result<tempfile::TempDir,
     qemu::launcher(root, &tools.program)?;
     let base = get_image(root)?;
     let (_staging, system_disk) = image::stage(root, &base, &tools.qemu_img())?;
-    create_profile_with_disk(root, host_runtime, &system_disk)
+    create_profile_with_disk(root, host_runtime, &system_disk, image::REVISION)
 }
 
 fn create_profile_with_disk(
     root: &Path,
     host_runtime: &Path,
     system_disk: &Path,
+    image_hash: &str,
 ) -> Result<tempfile::TempDir, String> {
     let image = system_disk
         .to_str()
@@ -579,9 +700,11 @@ fn create_profile_with_disk(
         ],
     )?;
     vm(path, host_runtime, &["set", &machine, "network", "none"])?;
-    inspect_disks(path)?;
+    if inspect_disks(path)? != Network::Off {
+        return Err("Guesthouse не подтвердил отключение сети нового профиля.".into());
+    }
     set_profile_disk_permissions(path)?;
-    fs::write(path.join("image-sha256"), image::REVISION).map_err(storage_error)?;
+    fs::write(path.join("image-sha256"), image_hash).map_err(storage_error)?;
     Ok(profile)
 }
 
@@ -697,7 +820,7 @@ fn update_legacy_profile(
     let qemu_img = tools.qemu_img();
     let old = machine_folder(previous);
     let (_staging, disk) = image::stage_legacy_update(root, &old.join("disk.qcow2"), &qemu_img)?;
-    let replacement = create_profile_with_disk(root, host_runtime, &disk)?;
+    let replacement = create_profile_with_disk(root, host_runtime, &disk, image::REVISION)?;
     let new = machine_folder(replacement.path());
     let preserve_userdata = image::userdata_needs_preservation(
         &old.join("data.qcow2"),
@@ -816,6 +939,14 @@ fn activate_verified_profile(
     })?;
     if network == Network::Nat {
         set_network(&replacement, host_runtime, network)?;
+    }
+    if import_state(&replacement)? == Some(ImageImport::Pending) {
+        let mut marker = tempfile::NamedTempFile::new_in(&replacement).map_err(storage_error)?;
+        marker.write_all(b"verified\n").map_err(storage_error)?;
+        marker.as_file().sync_all().map_err(storage_error)?;
+        marker
+            .persist(replacement.join(IMPORT_STATE))
+            .map_err(|error| storage_error(error.error))?;
     }
     activate_when_stopped(root, host_runtime, &replacement)
 }
@@ -1419,6 +1550,37 @@ mod tests {
         assert!(!reused_userdata(&format!("{reformat}{mount}{success}")));
         assert!(!reused_userdata(&format!("{success}{mount}")));
         assert!(!reused_userdata(mount));
+    }
+
+    #[test]
+    fn incorrect_import_pin_preserves_the_active_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let previous = root.path().join("profile-ABCDEF");
+        fs::create_dir(&previous).unwrap();
+        activate(root.path(), &previous).unwrap();
+        let source = root.path().join("source.qcow2");
+        let original = [71; 4096];
+        fs::write(&source, original).unwrap();
+
+        let error = prepare_pinned_profile(root.path(), runtime.path(), &source, &"0".repeat(64))
+            .unwrap_err();
+        assert!(error.contains("SHA-256"), "{error}");
+        assert_eq!(read_profile(root.path()).unwrap(), Some(previous.clone()));
+        assert_eq!(profile_dirs(root.path()).unwrap(), vec![previous]);
+        assert_eq!(fs::read(source).unwrap(), original);
+    }
+
+    #[test]
+    fn an_import_without_clean_shutdown_cannot_be_restored() {
+        let profile = tempfile::tempdir().unwrap();
+        let state = profile.path().join(IMPORT_STATE);
+        fs::write(&state, "pending\n").unwrap();
+        assert!(require_ready_image(profile.path()).is_err());
+        assert!(require_built_in_image(profile.path()).is_err());
+        fs::write(&state, "verified\n").unwrap();
+        assert!(require_ready_image(profile.path()).is_ok());
+        assert!(require_built_in_image(profile.path()).is_err());
     }
 
     #[test]

@@ -1,0 +1,320 @@
+--- a/virtgpu_virgl.c
++++ b/virtgpu_virgl.c
+@@ -929,85 +929,152 @@
+ 	return 0;
+ }
+
+-// Queries the host layout for the requested buffer metadata.
+-//
+-// Of particular interest is total_size. This value is passed to the kernel when creating
+-// a buffer via drm_virtgpu_resource_create_blob.size, to specify how much "vram" to
+-// allocate for use when exposing the host buffer to the guest. As such, we need to know
+-// this value before allocating a buffer to ensure that the full host buffer is actually
+-// visible to the guest.
+-//
+-// Note that we can't reuse these test buffers as actual allocations because our guess for
+-// total_size is insufficient if width!=stride or padding!=0.
++/* Blob size and per-plane fields must fit the legacy DRM resource metadata. */
++#define VIRGL_MAX_LAYOUT_SIZE ((uint64_t)UINT32_MAX & ~((uint64_t)PAGE_SIZE - 1))
++
++static bool virgl_plane_geometry(const struct bo_metadata *meta, size_t plane, uint32_t *stride,
++                                uint32_t *rows)
++{
++	uint32_t bpp = drv_bytes_per_pixel_from_format(meta->format, plane);
++	uint32_t subsample = drv_vertical_subsampling_from_format(meta->format, plane);
++
++	/* The format helpers use 32-bit intermediates and YV12 aligns rows to 32 bytes. */
++	if (!meta->width || !meta->height || !bpp || !subsample ||
++	    meta->width > (UINT32_MAX - 31) / bpp ||
++	    meta->height > UINT32_MAX - (subsample - 1))
++		return false;
++
++	*stride = drv_stride_from_format(meta->format, meta->width, plane);
++	*rows = drv_height_from_format(meta->format, meta->height, plane);
++	return true;
++}
++
++static int virgl_decode_host_layout(const struct drm_virtgpu_resource_info_cros *info,
++                                    struct bo_metadata *meta)
++{
++	/* A kernel with only the standard ioctl can return success but overwrite the
++	 * first stride with blob_mem. In that case it never reports a plane count. */
++	if (!meta->num_planes || meta->num_planes > DRV_MAX_PLANES ||
++	    info->num_planes != meta->num_planes)
++		return -EOPNOTSUPP;
++
++	/* gralloc's single-object lock and re-import expect the first plane at the base. */
++	if (info->offsets[0] != 0)
++		return -EOPNOTSUPP;
++
++	struct bo_metadata layout = *meta;
++	uint64_t end = 0;
++	for (size_t plane = 0; plane < layout.num_planes; plane++) {
++		uint32_t minimum_stride, rows;
++		if (!virgl_plane_geometry(meta, plane, &minimum_stride, &rows))
++			return -EINVAL;
++
++		uint64_t bytes = (uint64_t)info->strides[plane] * rows;
++		if (info->strides[plane] < minimum_stride || info->offsets[plane] < end ||
++		    info->offsets[plane] + bytes > VIRGL_MAX_LAYOUT_SIZE ||
++		    (meta->format == DRM_FORMAT_ABGR8888 && info->strides[plane] % 4))
++			return -EOPNOTSUPP;
++
++		layout.strides[plane] = info->strides[plane];
++		layout.sizes[plane] = bytes;
++		layout.offsets[plane] = info->offsets[plane];
++		end = info->offsets[plane] + bytes;
++	}
++
++	layout.total_size = end;
++	layout.format_modifier = info->format_modifier;
++	*meta = layout;
++	return 0;
++}
++
++static int virgl_get_resource_info(struct driver *drv, uint32_t handle,
++                                   struct drm_virtgpu_resource_info_cros *info)
++{
++	*info = (struct drm_virtgpu_resource_info_cros){
++	    .bo_handle = handle,
++	    .type = VIRTGPU_RESOURCE_INFO_TYPE_EXTENDED,
++	};
++	if (!drmIoctl(drv->fd, DRM_IOCTL_VIRTGPU_RESOURCE_INFO_CROS, info))
++		return 0;
++
++	int err = errno;
++	return (err == ENOTTY || err == EINVAL) ? -EOPNOTSUPP : -err;
++}
++
++static int virgl_query_blob_layout(struct driver *drv, struct bo_metadata *layout)
++{
++	/* The first blob only queries layout. Its size excludes host row padding. */
++	if (!layout->num_planes || layout->num_planes > DRV_MAX_PLANES)
++		return -EINVAL;
++
++	uint64_t minimum_size = 0;
++	for (size_t plane = 0; plane < layout->num_planes; plane++) {
++		uint32_t stride, rows;
++		if (!virgl_plane_geometry(layout, plane, &stride, &rows))
++			return -EINVAL;
++		uint64_t bytes = (uint64_t)stride * rows;
++		if (bytes > VIRGL_MAX_LAYOUT_SIZE - minimum_size)
++			return -EOVERFLOW;
++		minimum_size += bytes;
++	}
++
++	uint32_t handle;
++	int ret = virgl_blob_do_create(drv, layout->width, layout->height, layout->use_flags,
++	                               translate_format(layout->format), minimum_size, &handle);
++	if (ret)
++		return ret;
++
++	struct drm_virtgpu_resource_info_cros info;
++	int info_result = virgl_get_resource_info(drv, handle, &info);
++	struct drm_gem_close gem_close = { .handle = handle };
++	if (drmIoctl(drv->fd, DRM_IOCTL_GEM_CLOSE, &gem_close)) {
++		int err = errno;
++		drv_loge("DRM_IOCTL_GEM_CLOSE failed (handle=%x) error %d\n", handle, err);
++		return -err;
++	}
++
++	if (info_result)
++		return info_result;
++
++	/* A CPU-visible RGBA or R8 image needs linear bytes. */
++	if ((layout->format == DRM_FORMAT_ABGR8888 || layout->format == DRM_FORMAT_R8) &&
++	    info.format_modifier != DRM_FORMAT_MOD_LINEAR)
++		return -EOPNOTSUPP;
++
++	return virgl_decode_host_layout(&info, layout);
++}
++
+ static int virgl_blob_get_host_format(struct driver *drv, struct bo_metadata *meta)
+ {
+ 	struct virgl_priv *priv = (struct virgl_priv *)drv->priv;
+-	int num_planes = drv_num_planes_from_format(meta->format);
+
+-	pthread_mutex_lock(&priv->host_blob_format_lock);
+-	if (meta->format == DRM_FORMAT_R8) {
++	/* Byte-buffer layouts (Android BLOB) have one row. R8 images may have more. */
++	if (meta->format == DRM_FORMAT_R8 && meta->height == 1) {
++		if (!meta->width || meta->width > VIRGL_MAX_LAYOUT_SIZE)
++			return -EINVAL;
++
+ 		meta->offsets[0] = 0;
+ 		meta->sizes[0] = meta->width;
+ 		meta->strides[0] = meta->width;
+ 		meta->total_size = meta->width;
+ 	} else {
+-		uint32_t virgl_format = translate_format(meta->format);
+-		struct virgl_blob_metadata_cache *entry;
+-
+-		entry = lru_entry_to_metadata(
++		pthread_mutex_lock(&priv->host_blob_format_lock);
++		struct virgl_blob_metadata_cache *entry = lru_entry_to_metadata(
+ 		    lru_find(&priv->virgl_blob_metadata_cache, virgl_blob_metadata_eq, meta));
+-
+ 		if (!entry) {
+-			uint32_t total_size = 0;
+-			for (int i = 0; i < num_planes; i++) {
+-				uint32_t stride =
+-				    drv_stride_from_format(meta->format, meta->width, i);
+-				total_size +=
+-				    drv_size_from_format(meta->format, stride, meta->height, i);
+-			}
+-
+-			uint32_t handle;
+-			int ret =
+-			    virgl_blob_do_create(drv, meta->width, meta->height, meta->use_flags,
+-						 virgl_format, total_size, &handle);
++			struct bo_metadata layout = *meta;
++			int ret = virgl_query_blob_layout(drv, &layout);
+ 			if (ret) {
+ 				pthread_mutex_unlock(&priv->host_blob_format_lock);
+ 				return ret;
+ 			}
+
+-			struct drm_virtgpu_resource_info_cros info = { 0 };
+-			info.bo_handle = handle;
+-			info.type = VIRTGPU_RESOURCE_INFO_TYPE_EXTENDED;
+-			int info_ret =
+-			    drmIoctl(drv->fd, DRM_IOCTL_VIRTGPU_RESOURCE_INFO_CROS, &info);
+-
+-			struct drm_gem_close gem_close = { 0 };
+-			gem_close.handle = handle;
+-			int close_ret = drmIoctl(drv->fd, DRM_IOCTL_GEM_CLOSE, &gem_close);
+-			if (close_ret)
+-				drv_loge("DRM_IOCTL_GEM_CLOSE failed (handle=%x) error %d\n",
+-					 handle, close_ret);
+-
+-			if (info_ret) {
+-				pthread_mutex_unlock(&priv->host_blob_format_lock);
+-				drv_loge("Getting resource info failed with %s\n", strerror(errno));
+-				return info_ret;
+-			}
+-
+ 			entry = calloc(1, sizeof(*entry));
+-			entry->meta = *meta;
+-
+-			for (int i = 0; i < num_planes; i++) {
+-				entry->meta.strides[i] = info.strides[i];
+-				entry->meta.sizes[i] =
+-				    info.strides[i] *
+-				    drv_height_from_format(meta->format, meta->height, i);
+-				entry->meta.offsets[i] = info.offsets[i];
++			if (!entry) {
++				pthread_mutex_unlock(&priv->host_blob_format_lock);
++				return -ENOMEM;
+ 			}
+-			entry->meta.total_size =
+-			    entry->meta.offsets[num_planes - 1] + entry->meta.sizes[num_planes - 1];
+-			entry->meta.format_modifier = info.format_modifier;
+-
++			entry->meta = layout;
+ 			lru_insert(&priv->virgl_blob_metadata_cache, &entry->entry);
+ 		}
+
+@@ -1016,29 +1083,29 @@
+ 		memcpy(meta->strides, entry->meta.strides, sizeof(meta->strides));
+ 		meta->total_size = entry->meta.total_size;
+ 		meta->format_modifier = entry->meta.format_modifier;
++		pthread_mutex_unlock(&priv->host_blob_format_lock);
+ 	}
+-	pthread_mutex_unlock(&priv->host_blob_format_lock);
+
+ 	meta->total_size = ALIGN(meta->total_size, PAGE_SIZE);
+ 	meta->tiling = blob_flags_from_use_flags(meta->use_flags);
+-
+ 	return 0;
+ }
+
+ static int virgl_bo_create_blob(struct driver *drv, struct bo *bo)
+ {
+-	int ret;
+-	uint32_t virgl_format = translate_format(bo->meta.format);
+-	uint32_t bo_handle;
++	struct bo_metadata layout = bo->meta;
++	int ret = virgl_blob_get_host_format(drv, &layout);
++	if (ret)
++		return ret;
+
+-	virgl_blob_get_host_format(drv, &bo->meta);
+-	ret = virgl_blob_do_create(drv, bo->meta.width, bo->meta.height, bo->meta.use_flags,
+-				   virgl_format, bo->meta.total_size, &bo_handle);
++	uint32_t bo_handle;
++	ret = virgl_blob_do_create(drv, layout.width, layout.height, layout.use_flags,
++	                           translate_format(layout.format), layout.total_size, &bo_handle);
+ 	if (ret)
+ 		return ret;
+
++	bo->meta = layout;
+ 	bo->handle.u32 = bo_handle;
+-
+ 	return 0;
+ }
+
+@@ -1083,8 +1150,12 @@
+ 			   uint64_t use_flags)
+ {
+ 	if (params[param_resource_blob].value && params[param_host_visible].value &&
+-	    should_use_blob(bo->drv, format, use_flags))
+-		return virgl_bo_create_blob(bo->drv, bo);
++	    should_use_blob(bo->drv, format, use_flags)) {
++		int ret = virgl_bo_create_blob(bo->drv, bo);
++		if (ret != -EOPNOTSUPP)
++			return ret;
++		/* Guest-backed 3D resources synchronize through the normal transfers. */
++	}
+
+ 	if (params[param_3d].value)
+ 		return virgl_3d_bo_create(bo, width, height, format, use_flags);
+@@ -1435,35 +1506,27 @@
+ }
+
+ static int virgl_resource_info(struct bo *bo, uint32_t strides[DRV_MAX_PLANES],
+-			       uint32_t offsets[DRV_MAX_PLANES], uint64_t *format_modifier)
++                               uint32_t offsets[DRV_MAX_PLANES], uint64_t *format_modifier)
+ {
+-	int ret;
+-	struct drm_virtgpu_resource_info_cros res_info = { 0 };
+-
+ 	if (!params[param_3d].value)
+ 		return 0;
+
+-	res_info.bo_handle = bo->handle.u32;
+-	res_info.type = VIRTGPU_RESOURCE_INFO_TYPE_EXTENDED;
+-	ret = drmIoctl(bo->drv->fd, DRM_IOCTL_VIRTGPU_RESOURCE_INFO_CROS, &res_info);
+-	if (ret) {
+-		drv_loge("DRM_IOCTL_VIRTGPU_RESOURCE_INFO failed with %s\n", strerror(errno));
++	struct drm_virtgpu_resource_info_cros info;
++	struct bo_metadata layout = bo->meta;
++	int ret = virgl_get_resource_info(bo->drv, bo->handle.u32, &info);
++	if (!ret)
++		ret = virgl_decode_host_layout(&info, &layout);
++	/* drv_resource_info already filled in the valid local layout. */
++	if (ret == -EOPNOTSUPP)
++		return 0;
++	if (ret)
+ 		return ret;
+-	}
+-
+-	for (uint32_t plane = 0; plane < DRV_MAX_PLANES; plane++) {
+-		/*
+-		 * Currently, kernel v4.14 (Betty) doesn't have the extended resource info
+-		 * ioctl.
+-		 */
+-		if (!res_info.strides[plane])
+-			break;
+
+-		strides[plane] = res_info.strides[plane];
+-		offsets[plane] = res_info.offsets[plane];
++	for (size_t plane = 0; plane < layout.num_planes; plane++) {
++		strides[plane] = layout.strides[plane];
++		offsets[plane] = layout.offsets[plane];
+ 	}
+-	*format_modifier = res_info.format_modifier;
+-
++	*format_modifier = layout.format_modifier;
+ 	return 0;
+ }
+

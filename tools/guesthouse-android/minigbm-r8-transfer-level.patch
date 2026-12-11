@@ -1,0 +1,74 @@
+--- a/virtgpu_virgl.c
++++ b/virtgpu_virgl.c
+@@ -1224,6 +1224,22 @@
+ 	return strstr(tmp, "ARC-SCREEN-CAP");
+ }
+
++static uint32_t virgl_transfer_level(const struct bo *bo)
++{
++	const struct virgl_priv *priv = bo->drv->priv;
++	if (!priv->host_gbm_enabled)
++		return 0;
++
++	/* GBM infers the natural R8 row stride at level zero. Classic GL textures
++	 * require their actual mip level, even when the host advertises GBM. */
++	if (!bo->meta.tiling && bo->meta.format == DRM_FORMAT_R8 &&
++	    bo->meta.strides[0] == bo->meta.width)
++		return 0;
++
++	/* Other GBM transfers use the level field to carry the guest's row stride. */
++	return bo->meta.strides[0];
++}
++
+ static int virgl_bo_invalidate(struct bo *bo, struct mapping *mapping)
+ {
+ 	int ret;
+@@ -1231,7 +1247,6 @@
+ 	struct drm_virtgpu_3d_transfer_from_host xfer = { 0 };
+ 	struct drm_virtgpu_3d_wait waitcmd = { 0 };
+ 	struct virtio_transfers_params xfer_params;
+-	struct virgl_priv *priv = (struct virgl_priv *)bo->drv->priv;
+ 	uint64_t host_write_flags;
+
+ 	if (!params[param_3d].value)
+@@ -1275,17 +1290,8 @@
+ 		}
+ 	}
+
+-	if ((bo->meta.use_flags & BO_USE_RENDERING) == 0) {
+-		// Unfortunately, the kernel doesn't actually pass the guest layer_stride
+-		// and guest stride to the host (compare virgl.h and virtgpu_drm.h).
+-		// For gbm based resources, we can work around this by using the level field
+-		// to pass the stride to virglrenderer's gbm transfer code. However, we need
+-		// to avoid doing this for resources which don't rely on that transfer code,
+-		// which is resources with the BO_USE_RENDERING flag set.
+-		// TODO(b/145993887): Send also stride when the patches are landed
+-		if (priv->host_gbm_enabled)
+-			xfer.level = bo->meta.strides[0];
+-	}
++	if ((bo->meta.use_flags & BO_USE_RENDERING) == 0)
++		xfer.level = virgl_transfer_level(bo);
+
+ 	if (virgl_supports_combination_natively(bo->drv, bo->meta.format, bo->meta.use_flags)) {
+ 		xfer_params.xfers_needed = 1;
+@@ -1332,7 +1338,6 @@
+ 	struct drm_virtgpu_3d_transfer_to_host xfer = { 0 };
+ 	struct drm_virtgpu_3d_wait waitcmd = { 0 };
+ 	struct virtio_transfers_params xfer_params;
+-	struct virgl_priv *priv = (struct virgl_priv *)bo->drv->priv;
+
+ 	if (!params[param_3d].value)
+ 		return 0;
+@@ -1357,11 +1362,7 @@
+ 		}
+ 	}
+
+-	// Unfortunately, the kernel doesn't actually pass the guest layer_stride and
+-	// guest stride to the host (compare virgl.h and virtgpu_drm.h). We can use
+-	// the level to work around this.
+-	if (priv->host_gbm_enabled)
+-		xfer.level = bo->meta.strides[0];
++	xfer.level = virgl_transfer_level(bo);
+
+ 	if (virgl_supports_combination_natively(bo->drv, bo->meta.format, bo->meta.use_flags)) {
+ 		xfer_params.xfers_needed = 1;

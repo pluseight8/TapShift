@@ -27,6 +27,7 @@ tapshift pc start          Загрузить Android в подготовлен�
 tapshift pc setup          Подготовить Android с Google Apps через Waydroid
 tapshift pc check-arm64    Выполнить ARM64-пробу в активной сессии Waydroid
 tapshift pc arm64 prepare  Подготовить отдельный профиль Android 17
+tapshift pc arm64 prepare-image IMAGE SHA256  Проверить и подготовить локальный образ Guesthouse
 tapshift pc arm64 start    Запустить Android 17 и открыть его окно
 tapshift pc arm64 start --touch  Использовать левую кнопку мыши как касание Android
 tapshift pc arm64 start --headless  Дождаться загрузки Android 17 без окна
@@ -62,6 +63,12 @@ fn main() -> ExitCode {
         [pc, action] if pc == "pc" && action == "setup" => desktop::prepare_pc().map(str::to_owned),
         #[cfg(target_os = "linux")]
         [pc, action] if pc == "pc" && action == "check-arm64" => runtime::check_arm64(),
+        #[cfg(target_os = "linux")]
+        [pc, arm64, action, image, sha256]
+            if pc == "pc" && arm64 == "arm64" && action == "prepare-image" =>
+        {
+            runtime::arm64::prepare_image(std::path::Path::new(image), sha256)
+        }
         #[cfg(target_os = "linux")]
         [pc, arm64, action] if pc == "pc" && arm64 == "arm64" => {
             runtime::arm64::dispatch(action, None)

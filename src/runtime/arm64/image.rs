@@ -5,7 +5,10 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -59,12 +62,57 @@ pub(super) fn stage_legacy_update(
     stage_system(directory, previous_disk, qemu_img, Source::Initialized)
 }
 
-fn stage_system(
+pub(super) fn stage_pinned(
     directory: &Path,
-    base: &Path,
-    qemu_img: &Path,
-    source: Source,
+    source: &Path,
+    expected: &str,
 ) -> Result<(tempfile::TempDir, PathBuf), String> {
+    // On Linux x86-64 O_PATH opens only a reference. Check the inode before
+    // asking for an actual read handle, including if the caller changed it.
+    const O_PATH: i32 = 0o10000000;
+    const O_NOFOLLOW: i32 = 0o400000;
+    let handle = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_PATH | O_NOFOLLOW)
+        .open(source)
+        .map_err(storage_error)?;
+    let metadata = handle.metadata().map_err(storage_error)?;
+    if !metadata.is_file() || metadata.len() < 72 {
+        return Err("Для импорта нужен обычный файл QCOW2 без символьной ссылки.".into());
+    }
+    let source =
+        File::open(format!("/proc/self/fd/{}", handle.as_raw_fd())).map_err(storage_error)?;
+
+    let staging = new_stage(directory)?;
+    let path = staging.path().join("vda.qcow2");
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(storage_error)?;
+    let size = metadata.len();
+    let mut input = source.take(size.saturating_add(1));
+    let mut hash = Sha256::new();
+    let mut block = [0; 128 * 1024];
+    loop {
+        let count = input.read(&mut block).map_err(storage_error)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&block[..count]);
+        output.write_all(&block[..count]).map_err(storage_error)?;
+    }
+    if output.metadata().map_err(storage_error)?.len() != size
+        || !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(expected)
+    {
+        return Err("Локальный образ Guesthouse не прошёл проверку SHA-256.".into());
+    }
+    output.sync_all().map_err(storage_error)?;
+    Ok((staging, path))
+}
+
+fn new_stage(directory: &Path) -> Result<tempfile::TempDir, String> {
     // The caller holds the data-root lock. Each attempt gets its own paths,
     // including when a previous qemu-img process is still shutting down.
     clean_interrupted_stages(directory)?;
@@ -79,6 +127,16 @@ fn stage_system(
             marker.sync_all()
         })
         .map_err(storage_error)?;
+    Ok(staging)
+}
+
+fn stage_system(
+    directory: &Path,
+    base: &Path,
+    qemu_img: &Path,
+    source: Source,
+) -> Result<(tempfile::TempDir, PathBuf), String> {
+    let staging = new_stage(directory)?;
     eprintln!("Подготовка системного диска Android 17.");
     let raw = staging.path().join("vda.raw");
     let output = staging.path().join("vda.qcow2");
@@ -332,6 +390,25 @@ fn qemu_img_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stages_only_the_pinned_bytes_of_a_regular_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.qcow2");
+        let data = [71; 8193];
+        fs::write(&source, data).unwrap();
+        let pin = format!("{:x}", Sha256::digest(data));
+        let (_stage, staged_image) = stage_pinned(directory.path(), &source, &pin).unwrap();
+        assert_eq!(fs::read(&staged_image).unwrap(), data);
+        assert_eq!(staged_image.metadata().unwrap().mode() & 0o777, 0o600);
+
+        let symlink = directory.path().join("symlink");
+        std::os::unix::fs::symlink(&source, &symlink).unwrap();
+        for invalid in [&symlink, directory.path(), Path::new("/dev/null")] {
+            let error = stage_pinned(directory.path(), invalid, &pin).unwrap_err();
+            assert!(error.contains("обычный файл"), "{error}");
+        }
+    }
 
     #[test]
     fn refuses_external_or_snapshot_qcow2_before_invoking_qemu() {

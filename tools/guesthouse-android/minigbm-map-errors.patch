@@ -1,0 +1,53 @@
+--- a/drv.c
++++ b/drv.c
+@@ -575,6 +575,7 @@
+ {
+ 	struct driver *drv = bo->drv;
+ 	uint32_t i;
++	int ret;
+ 	uint8_t *addr;
+ 	struct mapping mapping = { 0 };
+
+@@ -642,7 +643,17 @@
+ success:
+ 	*map_data = drv_array_append(drv->mappings, &mapping);
+ exact_match:
+-	drv_bo_invalidate(bo, *map_data);
++	/* Drop exactly the reference acquired above if the CPU cannot see current pixels. */
++	ret = drv_bo_invalidate(bo, *map_data);
++	if (ret) {
++		int error = (ret == -1 && errno) ? errno : (ret < 0 ? -ret : ret);
++		struct mapping *failed = *map_data;
++		*map_data = NULL;
++		pthread_mutex_unlock(&drv->mappings_lock);
++		drv_bo_unmap(bo, failed);
++		errno = error;
++		return MAP_FAILED;
++	}
+ 	addr = (uint8_t *)((*map_data)->vma->addr);
+ 	addr += drv_bo_get_plane_offset(bo, plane);
+ 	pthread_mutex_unlock(&drv->mappings_lock);
+--- a/cros_gralloc/cros_gralloc_buffer.cc
++++ b/cros_gralloc/cros_gralloc_buffer.cc
+@@ -363,7 +363,9 @@
+
+ 	if (map_flags) {
+ 		if (lock_data_[0]) {
+-			drv_bo_invalidate(bo_, lock_data_[0]);
++			int ret = drv_bo_invalidate(bo_, lock_data_[0]);
++			if (ret)
++				return ret;
+ 			vaddr = lock_data_[0]->vma->addr;
+ 		} else {
+ 			struct rectangle r = *rect;
+@@ -402,8 +404,9 @@
+
+ 	if (!--lockcount_) {
+ 		if (lock_data_[0]) {
+-			drv_bo_flush_or_unmap(bo_, lock_data_[0]);
++			int ret = drv_bo_flush_or_unmap(bo_, lock_data_[0]);
+ 			lock_data_[0] = nullptr;
++			return ret;
+ 		}
+ 	}
+
