@@ -17,7 +17,6 @@ RESOLVE = f"cmd package resolve-activity --brief --user 10 {LAUNCHER} -p "
 LISTING = f"am start -W --user 10 -a android.intent.action.VIEW -d 'market://details?id={GAME}' -p {STORE}"
 ACTIVITIES = "dumpsys activity activities"
 ADDRESS = "192.0.2.50"
-DEVICES = f"phone device transport_id:5\n{ADDRESS}:5555 device transport_id:17\n".encode()
 
 
 def start_main(package):
@@ -25,16 +24,23 @@ def start_main(package):
 
 
 class Case:
-    def __init__(self, mode):
+    def __init__(self, mode, home):
         self.mode = mode
+        self.owner = home / "manager.owner"
         self.shell = []
+        self.on_transport = {17: [], 18: []}
         self.errors = []
         self.transport_lost = False
 
-    def respond(self, command):
+    def transport(self):
+        return 18 if self.owner.exists() and self.owner.read_text().strip() == ":1.43" else 17
+
+    def respond(self, command, transport):
         self.shell.append(command)
+        self.on_transport[transport].append(command)
         if command == CURRENT:
-            if self.mode == "switch" and PACKAGES + GAME in self.shell:
+            if ((self.mode == "switch" and PACKAGES + GAME in self.shell)
+                    or (self.mode == "window-switch" and transport == 18)):
                 return "11\n"
             return "10\n"
         if command == PACKAGES + STORE:
@@ -42,7 +48,8 @@ class Case:
         if command == PACKAGES + GAME:
             if self.mode == "disabled-game":
                 return ""
-            installer = "com.android.shell" if self.mode == "other-installer" else STORE
+            other = self.mode == "other-installer" or (transport == 18 and self.mode == "window-installer")
+            installer = "com.android.shell" if other else STORE
             return f"package:{GAME} installer={installer}\n"
         if command in (RESOLVE + GAME, RESOLVE + STORE):
             package = command.rsplit(" ", 1)[1]
@@ -68,7 +75,7 @@ class Case:
                 dump += f"    mResumedActivity: ActivityRecord{{f4 u10 {GAME}/.Main t23}}\n"
             assert len(dump) > 262_144
         else:
-            package = GAME if self.mode == "game" else STORE
+            package = GAME if start_main(GAME) in self.shell else STORE
             dump = f"    topResumedActivity=ActivityRecord{{a1 u10 {package}/.Main t12}}\n"
         if command == ACTIVITIES:
             return dump
@@ -93,10 +100,12 @@ class AdbRequest(socketserver.StreamRequestHandler):
         case = self.server.case
         try:
             request = self.service()
+            transport = case.transport()
             if request == "host:devices-l":
-                self.wfile.write(b"OKAY" + f"{len(DEVICES):04x}".encode() + DEVICES)
+                devices = f"phone device transport_id:5\n{ADDRESS}:5555 device transport_id:{transport}\n".encode()
+                self.wfile.write(b"OKAY" + f"{len(devices):04x}".encode() + devices)
                 return
-            if request != "host:transport-id:17":
+            if request != f"host:transport-id:{transport}":
                 raise ValueError(f"Unexpected ADB transport: {request}")
             if case.mode == "disconnect" and PACKAGES + GAME in case.shell:
                 case.transport_lost = True
@@ -107,26 +116,56 @@ class AdbRequest(socketserver.StreamRequestHandler):
             request = self.service()
             if not request.startswith("shell:"):
                 raise ValueError(f"Unexpected ADB service: {request}")
-            self.wfile.write(b"OKAY" + case.respond(request[6:]).encode())
+            self.wfile.write(b"OKAY" + case.respond(request[6:], transport).encode())
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             case.errors.append(str(exc))
 
 
 def run_case(server, binary, root, mode, action, expected):
-    case = Case(mode)
-    server.case = case
     home = root / mode
     home.mkdir(mode=0o700)
+    case = Case(mode, home)
+    server.case = case
+    cold = mode in ("window-owned", "window-installer", "window-switch", "other-installer")
+    (home / "prepared").touch()
+    (home / "booting").touch()
+    if not cold and mode != "window-external":
+        (home / "multi_windows").touch()
     env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(home),
-               XDG_RUNTIME_DIR=str(home), TEST_WAYDROID_IP=ADDRESS)
+               XDG_RUNTIME_DIR=str(home), TEST_WAYDROID_IP=ADDRESS,
+               WAYLAND_DISPLAY=str(root / "wayland-test"),
+               TEST_LAUNCHABLE_PACKAGE="com.android.deskclock",
+               TEST_SESSION="stopped" if cold else "running")
     result = subprocess.run([binary, action], env=env, capture_output=True,
                             text=True, timeout=24)
-    calls = (home / "calls").read_text().splitlines()
+    calls = [line.removeprefix("waydroid ") for line in (home / "calls").read_text().splitlines()]
     evidence = f"{mode}: {result.stdout}{result.stderr}\nWaydroid: {calls}\nADB: {case.shell}"
     assert not case.errors, (case.errors, evidence)
     assert (result.returncode == 0) == bool(expected), evidence
     assert "app list" in calls, evidence
     assert not any(c.startswith(("app intent ", "app launch ")) for c in calls), evidence
+    changes = [c for c in calls if c.startswith(("session ", "prop set persist.")) or "Manager.Stop" in c]
+    if mode == "other-installer":
+        assert changes == ["session start"] and not case.on_transport[18], evidence
+        assert "другого установщика" in result.stderr, evidence
+    elif cold:
+        assert changes == ["session start", "prop set persist.waydroid.multi_windows true",
+                           "gdbus call --session --dest :1.42 --object-path /SessionManager --method id.waydro.SessionManager.Stop",
+                           "session start"], evidence
+        inventory = [CURRENT, PACKAGES + STORE, PACKAGES + GAME]
+        assert case.on_transport[17] == inventory + [CURRENT], evidence
+        if mode == "window-switch":
+            assert case.on_transport[18] == [CURRENT], evidence
+        else:
+            assert case.on_transport[18][:3] == inventory, evidence
+        if mode == "window-installer":
+            assert "другого установщика" in result.stderr, evidence
+    else:
+        assert not changes, evidence
+    if mode == "window-external":
+        assert "Настройте окно Waydroid" in result.stderr, evidence
+    if not expected and (cold or mode == "window-external"):
+        assert not any(c.startswith("prop set waydroid.active_apps ") for c in calls), evidence
     assert PACKAGES + STORE in case.shell, evidence
     if action == "launch":
         assert PACKAGES + GAME in case.shell, evidence
@@ -180,6 +219,10 @@ def main():
                 ("disabled-game", "launch", []),
                 ("resolver", "launch", []),
                 ("disconnect", "launch", []),
+                ("window-owned", "launch", [start_main(GAME)]),
+                ("window-external", "launch", []),
+                ("window-installer", "launch", []),
+                ("window-switch", "launch", []),
             ]:
                 run_case(server, binary, Path(root), mode, action, expected)
         finally:

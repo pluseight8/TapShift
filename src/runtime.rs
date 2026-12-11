@@ -732,7 +732,7 @@ mod linux {
             let setup = WindowSetup::inspect(deadline)?;
             if !setup.is_ready() {
                 let (apps, user) =
-                    restart_store_session(setup, user.as_ref(), Some(&owner), deadline)?;
+                    restart_window_session(setup, user.as_ref(), Some(&owner), deadline)?;
                 if !ready_store(&apps, user.as_ref(), deadline)? {
                     return Err("После перезапуска Waydroid не нашёл Google Play.".into());
                 }
@@ -771,7 +771,7 @@ mod linux {
         Err("Waydroid не завершил предыдущую сессию.".into())
     }
 
-    fn restart_store_session(
+    fn restart_window_session(
         setup: WindowSetup,
         previous: Option<&AndroidUser>,
         owner: Option<&str>,
@@ -800,7 +800,8 @@ mod linux {
             if !enable_windows && owner.is_none() {
                 return Ok(PlayOpen::NeedsWindows);
             }
-            (apps, user) = restart_store_session(setup, user.as_ref(), owner.as_deref(), deadline)?;
+            (apps, user) =
+                restart_window_session(setup, user.as_ref(), owner.as_deref(), deadline)?;
             if !store_available(&apps.list, user.as_ref(), deadline)? {
                 return Err("После перезапуска Waydroid не нашёл Google Play.".into());
             }
@@ -819,11 +820,11 @@ mod linux {
         Ok(PlayOpen::Store)
     }
 
-    pub fn launch_game() -> Result<(), String> {
-        let (deadline, _lock) = action()?;
-        let apps = ready_apps(deadline)?;
-        let serial = apps.serial.as_deref();
-        let user = AndroidUser::from_existing_transport(serial, deadline)?;
+    fn verified_game_user(
+        apps: &ReadyApps,
+        user: Option<AndroidUser>,
+        deadline: Instant,
+    ) -> Result<AndroidUser, String> {
         if !store_available(&apps.list, user.as_ref(), deadline)? {
             return Err("В этой среде Waydroid нет запускаемого Google Play.".into());
         }
@@ -838,9 +839,6 @@ mod linux {
         let game = user
             .package(BRAWL_STARS.package, deadline)?
             .ok_or(missing)?;
-        if !WindowSetup::inspect(deadline)?.is_ready() {
-            return Err("Настройте окно Waydroid в разделе Google Play.".into());
-        }
         let installer = game.installer.as_deref().ok_or(
             "TapShift не смог подтвердить источник установки. Откройте Brawl Stars в Google Play.",
         )?;
@@ -849,7 +847,26 @@ mod linux {
                 "Android указал другого установщика Brawl Stars. Откройте Google Play.".into(),
             );
         }
-        if !user.start_activity(BRAWL_STARS.package, None, serial, deadline)? {
+        Ok(user)
+    }
+
+    pub fn launch_game() -> Result<(), String> {
+        let (deadline, _lock) = action()?;
+        let mut apps = ready_apps(deadline)?;
+        let connected = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline)?;
+        let mut user = verified_game_user(&apps, connected, deadline)?;
+        let setup = WindowSetup::inspect(deadline)?;
+        if !setup.is_ready() {
+            let owner = apps
+                .owned_session(deadline)
+                .ok_or("Настройте окно Waydroid в разделе Google Play.")?;
+            user.require_current(deadline)?;
+            let (restarted, connected) =
+                restart_window_session(setup, Some(&user), Some(&owner), deadline)?;
+            apps = restarted;
+            user = verified_game_user(&apps, connected, deadline)?;
+        }
+        if !user.start_activity(BRAWL_STARS.package, None, apps.serial.as_deref(), deadline)? {
             return Err("Android не подтвердил запрос запуска Brawl Stars.".into());
         }
         user.wait_for_activity(

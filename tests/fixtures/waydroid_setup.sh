@@ -38,7 +38,7 @@ case "$program $1" in
         elif [ "$TEST_SESSION" != running ] && [ ! -f "$manager" ]; then
             echo 'Session: STOPPED'
         else
-            printf 'Session: RUNNING\nContainer: RUNNING\nSession user: test(%s)\nIP address: UNKNOWN\n' "$(id -u)"
+            printf 'Session: RUNNING\nContainer: RUNNING\nSession user: test(%s)\nIP address: %s\n' "$(id -u)" "${TEST_WAYDROID_IP:-UNKNOWN}"
         fi ;;
     "waydroid session")
         [ "$TEST_SESSION" != running ]
@@ -70,6 +70,9 @@ case "$program $1" in
                     # The original child leaves when it loses its session.
                     echo 'replaced' > "$manager"
                 fi ;;
+            'prop get waydroid.active_apps') cat "$XDG_DATA_HOME/active" ;;
+            'prop set waydroid.active_apps com.android.vending'|'prop set waydroid.active_apps com.supercell.brawlstars')
+                printf '%s\n' "$4" > "$XDG_DATA_HOME/active" ;;
             *) exit 64 ;;
         esac ;;
     "waydroid app")

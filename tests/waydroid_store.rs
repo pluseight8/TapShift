@@ -10,15 +10,21 @@ use std::{
 const TAPSHIFT: &str = env!("CARGO_BIN_EXE_tapshift");
 const PLAY: &str = "com.android.vending";
 
-fn waydroid_fixture() -> tempfile::TempDir {
+fn waydroid_fixture(script: &str) -> tempfile::TempDir {
     let dir = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()
         .unwrap();
     let command = dir.path().join("waydroid");
-    fs::write(&command, include_str!("fixtures/waydroid.sh")).unwrap();
+    fs::write(&command, script).unwrap();
     fs::set_permissions(command, fs::Permissions::from_mode(0o700)).unwrap();
     dir
+}
+
+fn session_fixture() -> tempfile::TempDir {
+    let temp = waydroid_fixture(include_str!("fixtures/waydroid_setup.sh"));
+    fs::hard_link(temp.path().join("waydroid"), temp.path().join("gdbus")).unwrap();
+    temp
 }
 
 fn fixture_env(command: &mut Command, path: &Path) {
@@ -33,7 +39,7 @@ fn fixture_env(command: &mut Command, path: &Path) {
 
 #[test]
 fn without_adb_store_opens_google_play_directly() {
-    let temp = waydroid_fixture();
+    let temp = waydroid_fixture(include_str!("fixtures/waydroid.sh"));
     let path = temp.path();
     // A previous launch may have left Google Play in the window-selection property.
     fs::write(path.join("active"), PLAY).unwrap();
@@ -51,11 +57,8 @@ fn without_adb_store_opens_google_play_directly() {
 }
 
 fn run_setup(event: &str, package: &str, session: &str) -> (Output, String) {
-    let temp = waydroid_fixture();
+    let temp = session_fixture();
     let path = temp.path();
-    let waydroid = path.join("waydroid");
-    fs::write(&waydroid, include_str!("fixtures/waydroid_setup.sh")).unwrap();
-    fs::hard_link(waydroid, path.join("gdbus")).unwrap();
     let _wayland = UnixListener::bind(path.join("wayland-test")).unwrap();
     let mut cli = Command::new("timeout");
     fixture_env(&mut cli, path);
@@ -237,8 +240,9 @@ fn setup_does_not_stop_the_replacement_session_when_ownership_changes() {
 
 #[test]
 fn active_android_user_launches_with_package_scoped_intents() {
-    let temp = waydroid_fixture();
+    let temp = session_fixture();
     let path = temp.path();
+    let _wayland = UnixListener::bind(path.join("wayland-test")).unwrap();
     let host_namespace = fs::read_link("/proc/self/ns/net").unwrap();
     let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/waydroid_adb.py");
     // Capability probes never run TapShift or open a network socket. Isolate
