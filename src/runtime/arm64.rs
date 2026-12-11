@@ -41,6 +41,11 @@ enum ImageImport {
     Verified,
 }
 
+enum ProfileImage<'a> {
+    BuiltIn,
+    Imported(&'a str),
+}
+
 pub(crate) fn open_touch() -> Result<(), String> {
     lifecycle::require_wayland()?;
     if !packaged_screen_dir()?.is_some_and(|dir| dir.join("guesthouse-screen.sha256").is_file()) {
@@ -237,8 +242,8 @@ fn prepare_pinned_profile(
     {
         return Err("Перед импортом образа остановите активный профиль Android 17.".into());
     }
-    let replacement = create_profile_with_disk(root, host_runtime, &disk, sha256)?;
-    fs::write(replacement.path().join(IMPORT_STATE), "pending\n").map_err(storage_error)?;
+    let replacement =
+        create_profile_with_disk(root, host_runtime, &disk, ProfileImage::Imported(sha256))?;
     activate_verified_profile(root, host_runtime, replacement, Network::Off, false)?;
     Ok(previous.map_or_else(
         || "Локальный образ прошёл загрузку и штатное выключение. Профиль активирован.".into(),
@@ -494,7 +499,14 @@ fn image_hash(profile: &Path) -> Result<String, String> {
     let hash = match read_regular(&profile.join("image-sha256"), 128) {
         Ok(hash) => hash.trim().to_owned(),
         // The first TapShift release supporting Guesthouse used a single pinned image.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => IMAGE_HASH.into(),
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound && import_state(profile)?.is_none() =>
+        {
+            IMAGE_HASH.into()
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err("Отсутствует SHA-256 локального образа. Повторите prepare-image.".into());
+        }
         Err(error) => return Err(storage_error(error)),
     };
     if !valid_image_hash(&hash) {
@@ -521,7 +533,15 @@ fn import_state(profile: &Path) -> Result<Option<ImageImport>, String> {
 }
 
 fn require_ready_image(profile: &Path) -> Result<(), String> {
-    if import_state(profile)? == Some(ImageImport::Pending) {
+    let ready = match import_state(profile)? {
+        Some(ImageImport::Pending) => false,
+        Some(ImageImport::Verified) => {
+            image_hash(profile)?;
+            true
+        }
+        None => matches!(image_hash(profile)?.as_str(), IMAGE_HASH | image::REVISION),
+    };
+    if !ready {
         return Err(
             "Локальный образ не подтвердил загрузку и штатное выключение. Повторите prepare-image."
                 .into(),
@@ -671,23 +691,58 @@ fn create_profile(root: &Path, host_runtime: &Path) -> Result<tempfile::TempDir,
     qemu::launcher(root, &tools.program)?;
     let base = get_image(root)?;
     let (_staging, system_disk) = image::stage(root, &base, &tools.qemu_img())?;
-    create_profile_with_disk(root, host_runtime, &system_disk, image::REVISION)
+    create_profile_with_disk(root, host_runtime, &system_disk, ProfileImage::BuiltIn)
+}
+
+fn new_profile_directory(
+    root: &Path,
+    source: ProfileImage<'_>,
+) -> Result<tempfile::TempDir, String> {
+    let profile = tempfile::Builder::new()
+        .prefix("profile-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(root)
+        .map_err(storage_error)?;
+    let hash = match source {
+        ProfileImage::BuiltIn => image::REVISION,
+        ProfileImage::Imported(hash) => {
+            // Write the marker before Guesthouse can create a restorable machine.
+            write_import_state(profile.path(), ImageImport::Pending)?;
+            hash
+        }
+    };
+    let mut origin = File::create(profile.path().join("image-sha256")).map_err(storage_error)?;
+    origin.write_all(hash.as_bytes()).map_err(storage_error)?;
+    origin.sync_all().map_err(storage_error)?;
+    Ok(profile)
+}
+
+fn write_import_state(profile: &Path, state: ImageImport) -> Result<(), String> {
+    let contents = match state {
+        ImageImport::Pending => b"pending\n".as_slice(),
+        ImageImport::Verified => b"verified\n".as_slice(),
+    };
+    let mut marker = tempfile::NamedTempFile::new_in(profile).map_err(storage_error)?;
+    marker.write_all(contents).map_err(storage_error)?;
+    marker.as_file().sync_all().map_err(storage_error)?;
+    marker
+        .persist(profile.join(IMPORT_STATE))
+        .map_err(|error| storage_error(error.error))?;
+    File::open(profile)
+        .and_then(|directory| directory.sync_all())
+        .map_err(storage_error)
 }
 
 fn create_profile_with_disk(
     root: &Path,
     host_runtime: &Path,
     system_disk: &Path,
-    image_hash: &str,
+    source: ProfileImage<'_>,
 ) -> Result<tempfile::TempDir, String> {
     let image = system_disk
         .to_str()
         .ok_or("Guesthouse требует путь к образу в UTF-8.")?;
-    let profile = tempfile::Builder::new()
-        .prefix("profile-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(root)
-        .map_err(storage_error)?;
+    let profile = new_profile_directory(root, source)?;
     let path = profile.path();
     let machine = machine_id(path);
     vm(path, host_runtime, &["list"])?;
@@ -704,7 +759,6 @@ fn create_profile_with_disk(
         return Err("Guesthouse не подтвердил отключение сети нового профиля.".into());
     }
     set_profile_disk_permissions(path)?;
-    fs::write(path.join("image-sha256"), image_hash).map_err(storage_error)?;
     Ok(profile)
 }
 
@@ -820,7 +874,7 @@ fn update_legacy_profile(
     let qemu_img = tools.qemu_img();
     let old = machine_folder(previous);
     let (_staging, disk) = image::stage_legacy_update(root, &old.join("disk.qcow2"), &qemu_img)?;
-    let replacement = create_profile_with_disk(root, host_runtime, &disk, image::REVISION)?;
+    let replacement = create_profile_with_disk(root, host_runtime, &disk, ProfileImage::BuiltIn)?;
     let new = machine_folder(replacement.path());
     let preserve_userdata = image::userdata_needs_preservation(
         &old.join("data.qcow2"),
@@ -901,6 +955,11 @@ fn activate_verified_profile(
         .ok()
         .filter(|_| preserve_userdata)
         .map_or(Ok(()), |log| confirm_reused_userdata(log));
+    let shutdown_log = boot.as_ref().ok().map(|log| {
+        let mut file = File::open(log)?;
+        file.seek(SeekFrom::End(0))?;
+        Ok::<_, io::Error>(file)
+    });
     let shutdown = if boot.is_ok() {
         stop_profile(&replacement, host_runtime)
     } else {
@@ -925,9 +984,19 @@ fn activate_verified_profile(
             replacement.display()
         )
     })?;
-    if shutdown.lines().any(|line| line.trim() == FORCED_SHUTDOWN) {
+    if !clean_shutdown(&shutdown, &machine) {
         return Err(format!(
-            "Новый профиль не активирован после аварийного выключения. {}.\n{shutdown}",
+            "Guesthouse не подтвердил штатное выключение. Новый профиль не активирован. {}.\n{shutdown}",
+            replacement.display()
+        ));
+    }
+    let guest_powered_down = shutdown_log
+        .expect("a successful start has a serial log")
+        .and_then(guest_powered_down)
+        .map_err(storage_error)?;
+    if !guest_powered_down {
+        return Err(format!(
+            "В журнале Android нет подтверждения выключения. Новый профиль не активирован. {}.",
             replacement.display()
         ));
     }
@@ -941,14 +1010,23 @@ fn activate_verified_profile(
         set_network(&replacement, host_runtime, network)?;
     }
     if import_state(&replacement)? == Some(ImageImport::Pending) {
-        let mut marker = tempfile::NamedTempFile::new_in(&replacement).map_err(storage_error)?;
-        marker.write_all(b"verified\n").map_err(storage_error)?;
-        marker.as_file().sync_all().map_err(storage_error)?;
-        marker
-            .persist(replacement.join(IMPORT_STATE))
-            .map_err(|error| storage_error(error.error))?;
+        write_import_state(&replacement, ImageImport::Verified)?;
     }
     activate_when_stopped(root, host_runtime, &replacement)
+}
+
+fn clean_shutdown(report: &str, machine: &str) -> bool {
+    let stopped = format!("{machine} is off.");
+    report.lines().any(|line| line.trim() == stopped)
+        && !report.lines().any(|line| line.trim() == FORCED_SHUTDOWN)
+}
+
+fn guest_powered_down(log: File) -> io::Result<bool> {
+    let mut output = Vec::new();
+    log.take(2 * 1024 * 1024).read_to_end(&mut output)?;
+    Ok(String::from_utf8_lossy(&output)
+        .lines()
+        .any(|line| line.trim_end().ends_with("] reboot: Power down")))
 }
 
 fn confirm_reused_userdata(log: &Path) -> Result<(), String> {
@@ -1573,14 +1651,56 @@ mod tests {
 
     #[test]
     fn an_import_without_clean_shutdown_cannot_be_restored() {
-        let profile = tempfile::tempdir().unwrap();
-        let state = profile.path().join(IMPORT_STATE);
-        fs::write(&state, "pending\n").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let hash = "1".repeat(64);
+        let profile = new_profile_directory(root.path(), ProfileImage::Imported(&hash)).unwrap();
+        let machine = machine_id(profile.path());
+        assert_eq!(image_hash(profile.path()).unwrap(), hash);
+        assert!(import_state(profile.path()).unwrap() == Some(ImageImport::Pending));
         assert!(require_ready_image(profile.path()).is_err());
         assert!(require_built_in_image(profile.path()).is_err());
-        fs::write(&state, "verified\n").unwrap();
+
+        assert!(!clean_shutdown(
+            &format!("{machine} is already off."),
+            &machine
+        ));
+        assert!(!clean_shutdown(
+            &format!("{machine} is off.\n{FORCED_SHUTDOWN}"),
+            &machine
+        ));
+        assert!(clean_shutdown(
+            &format!("Shutting down\n{machine} is off.\n"),
+            &machine
+        ));
+        let mut serial = tempfile::tempfile().unwrap();
+        serial
+            .write_all(b"[    4.010][ T1] reboot: Power down\n")
+            .unwrap();
+        let offset = serial.stream_position().unwrap();
+        assert!(!guest_powered_down(serial.try_clone().unwrap()).unwrap());
+        serial
+            .write_all(b"[   75.412][ T1] reboot: Power down\r\n")
+            .unwrap();
+        serial.seek(SeekFrom::Start(offset)).unwrap();
+        assert!(guest_powered_down(serial).unwrap());
+
+        write_import_state(profile.path(), ImageImport::Verified).unwrap();
         assert!(require_ready_image(profile.path()).is_ok());
         assert!(require_built_in_image(profile.path()).is_err());
+        fs::remove_file(profile.path().join("image-sha256")).unwrap();
+        assert!(require_ready_image(profile.path()).is_err());
+        assert!(image_hash(profile.path()).is_err());
+
+        fs::remove_file(profile.path().join(IMPORT_STATE)).unwrap();
+        fs::write(profile.path().join("image-sha256"), hash).unwrap();
+        assert!(require_ready_image(profile.path()).is_err());
+
+        let built_in = new_profile_directory(root.path(), ProfileImage::BuiltIn).unwrap();
+        assert!(require_ready_image(built_in.path()).is_ok());
+        assert!(require_built_in_image(built_in.path()).is_ok());
+        fs::remove_file(built_in.path().join("image-sha256")).unwrap();
+        assert_eq!(image_hash(built_in.path()).unwrap(), IMAGE_HASH);
+        assert!(require_ready_image(built_in.path()).is_ok());
     }
 
     #[test]

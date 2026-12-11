@@ -24,7 +24,7 @@ if [[ -n ${ANDROID_NDK_HOME:-} ]]; then
     "$cc" "${flags[@]}" -ffreestanding -fno-stack-protector -nostdlib \
         -Wl,-soname,libtapshift_arm64_probe.so "$src/arm64.c" -o "$lib/libtapshift_arm64_probe.so"
     "$cc" "${flags[@]}" -Wl,-soname,libtapshift_arm64_gles.so \
-        "$src/gles.c" -lEGL -lGLESv2 -o "$lib/libtapshift_arm64_gles.so"
+        "$src/gles.c" -landroid -lEGL -lGLESv2 -o "$lib/libtapshift_arm64_gles.so"
     "$cc" "${flags[@]}" -Wl,-soname,libtapshift_arm64_vulkan.so -DTAPSHIFT_VK_LIBRARY \
         "$src/vulkan.c" "$src/../android-probe/vk_probe.c" -lvulkan -o "$lib/libtapshift_arm64_vulkan.so"
 else

@@ -20,6 +20,7 @@ public final class Arm64Probe extends Instrumentation {
 
     private static native long fold(long seed, int rounds);
     private static native boolean glesReadback(Bundle result);
+    private static native boolean rgbaReadback(Bundle result);
     private static native boolean vulkanReadback(Bundle result, boolean prefill);
 
     private static long reference(long seed, int rounds) {
@@ -71,8 +72,8 @@ public final class Arm64Probe extends Instrumentation {
     }
 
     private void runGraphics(String gpu, Bundle result) {
-        if (!gpu.equals("gles") && !gpu.equals("vulkan")) {
-            result.putString("error", "Expected gpu=gles or gpu=vulkan");
+        if (!gpu.equals("gles") && !gpu.equals("rgba") && !gpu.equals("vulkan")) {
+            result.putString("error", "Expected gpu=gles, gpu=rgba or gpu=vulkan");
             finish(Activity.RESULT_CANCELED, result);
             return;
         }
@@ -82,9 +83,14 @@ public final class Arm64Probe extends Instrumentation {
             if (!Process.is64Bit()) {
                 throw new IllegalStateException("Expected a 64-bit process");
             }
-            System.loadLibrary("tapshift_arm64_" + gpu);
-            boolean prefill = Boolean.parseBoolean(options.getString("cpu_prefill", "false"));
-            passed = gpu.equals("gles") ? glesReadback(result) : vulkanReadback(result, prefill);
+            if (gpu.equals("vulkan")) {
+                System.loadLibrary("tapshift_arm64_vulkan");
+                boolean prefill = Boolean.parseBoolean(options.getString("cpu_prefill", "false"));
+                passed = vulkanReadback(result, prefill);
+            } else {
+                System.loadLibrary("tapshift_arm64_gles");
+                passed = gpu.equals("rgba") ? rgbaReadback(result) : glesReadback(result);
+            }
         } catch (RuntimeException | LinkageError error) {
             result.putString(gpu + "_error", error.toString());
         }
