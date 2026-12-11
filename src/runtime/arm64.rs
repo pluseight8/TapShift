@@ -1,4 +1,5 @@
 //! An isolated Android 17 profile using the upstream Guesthouse VM tools.
+mod bootstrap;
 mod qemu;
 
 use super::{command::clean_command, lifecycle};
@@ -49,7 +50,11 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
         (Some("prepare"), None) => prepare(&root, &host_runtime),
         (Some("prepare"), Some(profile)) => {
             inspect_disks(&profile)?;
-            qemu::launcher(&root)?;
+            let tools = Guesthouse::prepare(&root)?;
+            qemu::launcher(&root, &tools.program)?;
+            if !running_qmp(&profile_runtime(&profile, &host_runtime))? {
+                set_profile_disk_permissions(&profile)?;
+            }
             Ok("Профиль готов. Запуск через tapshift pc arm64 start.".into())
         }
         (Some("update"), Some(profile)) => {
@@ -68,6 +73,7 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
             if !headless {
                 lifecycle::require_wayland()?;
             }
+            Guesthouse::prepare(&root)?;
             vm(&profile, &host_runtime, &["start", &machine_id(&profile)])?;
             if headless {
                 wait_for_boot(&profile, &host_runtime, BOOT_TIMEOUT)?;
@@ -96,6 +102,7 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
             let name = detail.ok_or("Укажите имя сохранённого каталога profile-XXXXXX.")?;
             let profile = saved_profile(&root, name)?;
             inspect_disks(&profile)?;
+            Guesthouse::prepare(&root)?;
             vm(&profile, &host_runtime, &["status", &machine_id(&profile)])?;
             activate_when_stopped(&root, &host_runtime, &profile)?;
             Ok(format!("Профиль {name} восстановлен."))
@@ -190,6 +197,33 @@ fn machine_folder(profile: &Path) -> PathBuf {
     profile
         .join("data/guesthouse/machines")
         .join(machine_id(profile))
+}
+
+fn set_profile_disk_permissions(profile: &Path) -> Result<(), String> {
+    let uid = lifecycle::uid()?;
+    let directory = machine_folder(profile);
+    for name in ["disk.qcow2", "data.qcow2", "OVMF_VARS.fd"] {
+        let path = directory.join(name);
+        let entry = path.symlink_metadata().map_err(storage_error)?;
+        let invalid = || format!("Ожидался отдельный файл профиля. {}", path.display());
+        if !entry.is_file() || entry.uid() != uid || entry.nlink() != 1 {
+            return Err(invalid());
+        }
+        let file = File::open(&path).map_err(storage_error)?;
+        let metadata = file.metadata().map_err(storage_error)?;
+        if (entry.dev(), entry.ino()) != (metadata.dev(), metadata.ino())
+            || metadata.uid() != uid
+            || metadata.nlink() != 1
+        {
+            return Err(invalid());
+        }
+        // Guesthouse may copy the read-only bits from the verified system image.
+        if metadata.mode() & 0o7777 != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(storage_error)?;
+        }
+    }
+    Ok(())
 }
 
 fn inspect_disks(profile: &Path) -> Result<(), String> {
@@ -386,19 +420,16 @@ fn create_profile(root: &Path, host_runtime: &Path) -> Result<tempfile::TempDir,
         .map_err(storage_error)?;
     let profile = tempfile::Builder::new()
         .prefix("profile-")
+        .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(root)
         .map_err(storage_error)?;
     let path = profile.path();
     let machine = machine_id(path);
-    // Fail on a missing VM client before downloading the 1.3 GiB system image.
+    // Verify the hypervisor tools before fetching the system image.
+    let tools = Guesthouse::prepare(root)?;
     vm(path, host_runtime, &["list"])?;
-    super::command::run(
-        "qemu-img",
-        &["--version"],
-        Instant::now() + Duration::from_secs(3),
-    )
-    .map_err(|error| format!("Для подготовки дисков нужен qemu-img. {error}"))?;
-    qemu::launcher(root)?;
+    tools.check_qemu_img()?;
+    qemu::launcher(root, &tools.program)?;
     let image = get_image(root)?;
     let image = image
         .to_str()
@@ -413,6 +444,7 @@ fn create_profile(root: &Path, host_runtime: &Path) -> Result<tempfile::TempDir,
     )?;
     vm(path, host_runtime, &["set", &machine, "network", "none"])?;
     inspect_disks(path)?;
+    set_profile_disk_permissions(path)?;
     fs::write(path.join("image-sha256"), IMAGE_HASH).map_err(storage_error)?;
     Ok(profile)
 }
@@ -595,6 +627,100 @@ fn profile_runtime(profile: &Path, host_runtime: &Path) -> PathBuf {
         .join(profile.file_name().expect("profile directory name"))
 }
 
+struct Guesthouse {
+    vm: PathBuf,
+    program: PathBuf,
+    bin: Option<PathBuf>,
+}
+
+impl Guesthouse {
+    fn system() -> Result<Self, String> {
+        let vm = command_path("guesthouse-vm")
+            .ok_or("Guesthouse не установлен. Используйте tapshift pc arm64 prepare.")?;
+        let vm = vm.canonicalize().map_err(storage_error)?;
+        let program = vm
+            .parent()
+            .ok_or("Не удалось определить каталог Guesthouse.")?
+            .to_owned();
+        Ok(Self {
+            vm,
+            program,
+            bin: None,
+        })
+    }
+
+    fn managed(tools: bootstrap::ManagedTools) -> Self {
+        Self {
+            vm: tools.program.join("guesthouse-vm"),
+            program: tools.program,
+            bin: Some(tools.bin),
+        }
+    }
+
+    fn find(root: &Path) -> Result<Self, String> {
+        match bootstrap::installed(root)? {
+            Some(tools) => Ok(Self::managed(tools)),
+            None => Self::system(),
+        }
+    }
+
+    fn prepare(root: &Path) -> Result<Self, String> {
+        if let Some(tools) = bootstrap::installed(root)? {
+            return Ok(Self::managed(tools));
+        }
+        if let Ok(system) = Self::system()
+            && command_path("qemu-img").is_some()
+            && qemu::bundled(&system.program)
+        {
+            return Ok(system);
+        }
+        bootstrap::install(root).map(Self::managed)
+    }
+
+    fn apply(&self, command: &mut Command) -> Result<(), String> {
+        command.env("GUESTHOUSE_PROGRAM", &self.program);
+        if let Some(bin) = &self.bin {
+            let path = env::join_paths(
+                std::iter::once(bin.clone()).chain(env::split_paths(&system_path())),
+            )
+            .map_err(|error| format!("Не удалось указать каталог qemu-img. {error}"))?;
+            command.env("PATH", path);
+        }
+        Ok(())
+    }
+
+    fn check_qemu_img(&self) -> Result<(), String> {
+        let program = self
+            .bin
+            .as_ref()
+            .map_or_else(|| PathBuf::from("qemu-img"), |bin| bin.join("qemu-img"));
+        let output = clean_command("timeout")
+            .args(["--signal=KILL", "3s"])
+            .arg(program)
+            .arg("--version")
+            .output()
+            .map_err(storage_error)?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Для подготовки дисков нужен рабочий qemu-img. {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        }
+    }
+}
+
+fn system_path() -> std::ffi::OsString {
+    env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into())
+}
+
+fn command_path(name: &str) -> Option<PathBuf> {
+    env::split_paths(&system_path())
+        .map(|dir| dir.join(name))
+        .find(|path| qemu::executable(path))
+}
+
 fn environment(command: &mut Command, profile: &Path, host_runtime: &Path) -> Result<(), String> {
     // Separate Guesthouse runtime sockets even from the user's own Guesthouse machines.
     let runtime = profile_runtime(profile, host_runtime);
@@ -632,13 +758,18 @@ fn environment(command: &mut Command, profile: &Path, host_runtime: &Path) -> Re
 }
 
 fn vm(profile: &Path, host_runtime: &Path, args: &[&str]) -> Result<String, String> {
+    let root = profile
+        .parent()
+        .expect("profile directory inside data root");
+    let tools = Guesthouse::find(root)?;
     let mut command = clean_command("timeout");
-    command.args(["180s", "guesthouse-vm"]).args(args);
+    command.arg("180s").arg(&tools.vm).args(args);
     environment(&mut command, profile, host_runtime)?;
+    tools.apply(&mut command)?;
     let qemu = if args.first() == Some(&"start")
         && !running_qmp(&profile_runtime(profile, host_runtime))?
     {
-        Some(qemu::select_for_start(profile)?)
+        Some(qemu::select_for_start(profile, &tools.program)?)
     } else {
         qemu::selected(profile)?
     };
@@ -648,9 +779,6 @@ fn vm(profile: &Path, host_runtime: &Path, args: &[&str]) -> Result<String, Stri
     let output = command
         .output()
         .map_err(|error| format!("Не удалось вызвать Guesthouse: {error}"))?;
-    if output.status.code() == Some(127) {
-        return Err("Установите Guesthouse для Linux вместе с qemu-img. Команда guesthouse-vm должна быть доступна в PATH.".into());
-    }
     let stdout = String::from_utf8_lossy(&output.stdout);
     if output.status.success() {
         Ok(stdout.trim().to_owned())
@@ -666,15 +794,20 @@ fn vm(profile: &Path, host_runtime: &Path, args: &[&str]) -> Result<String, Stri
 }
 
 fn open_screen(profile: &Path, host_runtime: &Path) -> Result<(), String> {
-    let system = Path::new("/usr/libexec/guesthouse/guesthouse-screen");
-    let program = if system.is_file() {
-        system
+    let root = profile
+        .parent()
+        .expect("profile directory inside data root");
+    let tools = Guesthouse::find(root)?;
+    let program = tools.program.join("guesthouse-screen");
+    let program = if program.is_file() {
+        program
     } else {
-        Path::new("guesthouse-screen")
+        PathBuf::from("guesthouse-screen")
     };
-    let mut command = clean_command(program.to_str().expect("fixed program path"));
+    let mut command = clean_command(&program);
     command.arg(machine_id(profile)).stdout(Stdio::null());
     environment(&mut command, profile, host_runtime)?;
+    tools.apply(&mut command)?;
     if let Some(qemu) = qemu::selected(profile)? {
         command.env("QEMU", qemu);
     }
@@ -704,6 +837,26 @@ fn open_screen(profile: &Path, host_runtime: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_profile_disks_are_private_and_writable() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile-Abc123");
+        let directory = machine_folder(&profile);
+        fs::create_dir_all(&directory).unwrap();
+        for name in ["disk.qcow2", "data.qcow2", "OVMF_VARS.fd"] {
+            let file = directory.join(name);
+            fs::write(&file, b"disk contents").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        set_profile_disk_permissions(&profile).unwrap();
+        let disk = directory.join("disk.qcow2");
+        assert_eq!(disk.metadata().unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&disk).unwrap(), b"disk contents");
+
+        fs::hard_link(&disk, root.path().join("shared-disk")).unwrap();
+        assert!(set_profile_disk_permissions(&profile).is_err());
+    }
 
     #[test]
     fn active_profile_pointer_cannot_select_an_external_directory() {

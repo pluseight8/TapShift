@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsStr,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -6,7 +7,7 @@ use std::{
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(6);
 pub(super) const UNINITIALIZED_STATUS: &str = "Waydroid is not initialized, run \"waydroid init\"";
 
-pub(super) fn clean_command(program: &str) -> Command {
+pub(super) fn clean_command(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
     command.env("LC_ALL", "C").stdin(Stdio::null());
     command

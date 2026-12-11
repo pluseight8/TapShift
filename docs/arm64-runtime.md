@@ -4,7 +4,9 @@ TapShift поддерживает отдельный профиль Guesthouse �
 
 ## Подготовка и откат
 
-Нужны доступ пользователя к `/dev/kvm` и render-устройству GPU, Guesthouse 0.19.1 с QEMU из его поставки, `qemu-img` и `curl`. Guesthouse публикует подписанные пакеты Fedora и других дистрибутивов. `guesthouse-vm` должен быть доступен в `PATH`. Для интерактивного запуска нужны Wayland и `guesthouse-screen` в `PATH` или `/usr/libexec/guesthouse`. [Установка и ключи Guesthouse](https://github.com/ruxnlabs/guesthouse/blob/main/docs/install.md)
+На Bazzite 45 и Fedora 45 TapShift может сам подготовить Guesthouse и `qemu-img` из закреплённых RPM. Он проверяет размер, SHA-256 и подпись каждого пакета, затем извлекает нужные утилиты в каталог пользователя. При обрыве соединения повторно загружается только текущая часть пакета. Системные скрипты установки RPM при этом не запускаются. [Установка и ключи Guesthouse](https://github.com/ruxnlabs/guesthouse/blob/main/docs/install.md) · [Подписанный `qemu-img` Fedora](https://kojipkgs.fedoraproject.org/packages/qemu/11.1.3/1.fc45/data/signed/f577861e/x86_64/qemu-img-11.1.3-1.fc45.x86_64.rpm)
+
+Профилю нужны системная прошивка `edk2-ovmf` и пользовательский доступ к `/dev/kvm` и render-устройству GPU. Автоустановка использует `curl`, `rpmkeys`, `rpm2cpio` и `cpio`. Полный комплект Guesthouse с поставляемым QEMU и `qemu-img` из `PATH` можно использовать на других дистрибутивах Linux. Для интерактивного запуска нужны Wayland и `guesthouse-screen`.
 
 ```sh
 tapshift pc arm64 prepare
@@ -32,6 +34,8 @@ TapShift проверяет зависимости, загружает закр�
 | Guesthouse Android 17 и Digitalis | На Bazzite с Intel Arc B390 подтверждены ARM64 JNI, OpenGL ES 3.2 через VirGL и корректное чтение Vulkan-буфера после предварительной записи CPU через Venus с `honor-guest-pat=auto`. [Графический стек Guesthouse](https://github.com/ruxnlabs/guesthouse/blob/main/docs/android.md) |
 
 На Bazzite с Intel Arc B390 `8086:b080` собственный ARM64 APK прошёл CPU, GLES и Vulkan в отдельной Fedora 45 с Waydroid Android 13 VANILLA и Teto. GLES 3.2 через VirGL сверил 16 байт пикселей. Vulkan 1.4.334 через Venus сверил 4096 байт после выполнения команды GPU. Secure Boot и SELinux хоста оставались включены. В гостевой Fedora SELinux был `Enforcing`, а `getenforce` внутри контейнера Android сообщил `Disabled`. [Сборка и запуск проб](../tools/arm64-probe/README.md)
+
+На копии того же стенда проверили пересобранную пару прокси Teto для штатного загрузчика Vulkan API 33. Библиотеки покрывают 232 его функции и работают без `libvk2.so`. ARM64-проба проверила OpenGL ES 3.2, динамический `vkCmdFillBuffer` и чтение двух буферов по 4096 байт после записи CPU через Venus на Arc B390. Штатный Waydroid с Google Play на хосте в этом испытании не использовался. Порт Android 13 по-прежнему содержит замену JNI-вызовов внутри ART и остаётся стендом разработки. [Воспроизводимая сборка](../tools/a13-vulkan/README.md)
 
 В существующем профиле Guesthouse Android 17 (API 37) завершили мастер настройки без окна на рабочем столе, включили штатную отладку и подтвердили ключ локального ADB в гостевом интерфейсе. Android сохранил SELinux `Enforcing` и `ro.adb.secure=1`. Программный контроль через SwiftShader прошёл ARM64 JNI и был отклонён обеими аппаратными пробами. После перезапуска с Arc B390 все три прогона ARM64 подтвердили вычисление JNI, 16 байт OpenGL ES через VirGL 3.2 и два шаблона по 4096 байт через Venus Vulkan 1.4.334 (`8086:b080`). Контрольный x86‑64 JNI-тест с тем же Vulkan-кодом также прошёл.
 

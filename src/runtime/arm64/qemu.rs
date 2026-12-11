@@ -3,7 +3,6 @@
 use super::{clean_command, lifecycle, read_regular};
 use sha2::{Digest, Sha256};
 use std::{
-    env,
     fs::{self, DirBuilder, OpenOptions},
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -18,8 +17,8 @@ const SELECTION: &str = "qemu-launcher";
 const PACKAGE_PREFIX: &str = "guesthouse-";
 const SCRIPT: &[u8] = include_bytes!("qemu.sh");
 
-pub(super) fn select_for_start(profile: &Path) -> Result<PathBuf, String> {
-    let path = launcher(profile_root(profile))?;
+pub(super) fn select_for_start(profile: &Path, program: &Path) -> Result<PathBuf, String> {
+    let path = launcher(profile_root(profile), program)?;
     let package = path
         .ancestors()
         .nth(2)
@@ -64,20 +63,13 @@ fn profile_root(profile: &Path) -> &Path {
         .expect("profile directory inside data root")
 }
 
-pub(super) fn launcher(root: &Path) -> Result<PathBuf, String> {
-    let path = env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
-    let program = env::split_paths(&path)
-        .map(|dir| dir.join("guesthouse-vm"))
-        .find(|path| executable(path))
-        .ok_or(
-            "Установите Guesthouse для Linux. Команда guesthouse-vm должна быть доступна в PATH.",
-        )?;
-    let program = program.canonicalize().map_err(storage)?;
-    let source = program
-        .parent()
-        .ok_or("Не удалось определить каталог Guesthouse.")?
-        .join("qemu/build");
-    stage_launcher(root, &source)
+pub(super) fn bundled(program: &Path) -> bool {
+    let source = program.join("qemu/build");
+    executable(&source.join(QEMU)) && executable(&source.join(RENDERER))
+}
+
+pub(super) fn launcher(root: &Path, program: &Path) -> Result<PathBuf, String> {
+    stage_launcher(root, &program.join("qemu/build"))
 }
 
 fn stage_launcher(root: &Path, source: &Path) -> Result<PathBuf, String> {
@@ -157,7 +149,7 @@ fn stage_launcher(root: &Path, source: &Path) -> Result<PathBuf, String> {
     Ok(wrapper)
 }
 
-fn executable(path: &Path) -> bool {
+pub(super) fn executable(path: &Path) -> bool {
     path.metadata()
         .is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
 }
