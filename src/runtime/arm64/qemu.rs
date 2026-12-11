@@ -16,6 +16,7 @@ const LAUNCHER: &str = "tapshift-qemu";
 const CACHE: &str = "qemu-cache";
 const SELECTION: &str = "qemu-launcher";
 const PACKAGE_PREFIX: &str = "guesthouse-";
+const BUILD_STAMP: &str = "build-stamp";
 const FIXED_REFRESH: &str = "fixed-refresh-120";
 const FIXED_QEMU_SHA256: &str = include_str!("qemu-120.sha256");
 const FIXED_GUESTHOUSE_SHA256: &str = include_str!("qemu-120-guesthouse.sha256");
@@ -45,10 +46,7 @@ pub(super) fn selected(profile: &Path) -> Result<Option<PathBuf>, String> {
         Err(error) => return Err(storage(error)),
     };
     let package = package.trim();
-    if !package
-        .strip_prefix(PACKAGE_PREFIX)
-        .is_some_and(|key| key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    {
+    if !valid_package_key(package) {
         return Err("Профиль Android 17 содержит повреждённый указатель QEMU.".into());
     }
     // Keep using this identity while the VM runs, even after Guesthouse updates.
@@ -59,6 +57,12 @@ pub(super) fn selected(profile: &Path) -> Result<Option<PathBuf>, String> {
             .join("build")
             .join(LAUNCHER),
     ))
+}
+
+fn valid_package_key(package: &str) -> bool {
+    package
+        .strip_prefix(PACKAGE_PREFIX)
+        .is_some_and(|key| key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 fn profile_root(profile: &Path) -> &Path {
@@ -144,60 +148,102 @@ fn stage_launcher(root: &Path, source: &Path, fixed: Option<&Path>) -> Result<Pa
         .create(&cache)
         .map_err(storage)?;
     private_directory(&cache)?;
-    let target = cache.join(&key);
-    if let Err(error) = target.symlink_metadata() {
-        if error.kind() != io::ErrorKind::NotFound {
-            return Err(storage(error));
-        }
-        let stage = tempfile::Builder::new()
-            .prefix(".qemu-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(&cache)
-            .map_err(storage)?;
-        let build = stage.path().join("build");
-        let copy = clean_command("cp")
-            .args(["-a", "--reflink=auto", "--"])
-            .args([&source, &build])
-            .output()
-            .map_err(storage)?;
-        if !copy.status.success() {
-            return Err(format!(
-                "Не удалось подготовить копию QEMU. {}",
-                String::from_utf8_lossy(&copy.stderr).trim()
-            ));
-        }
-        if !build.symlink_metadata().is_ok_and(|meta| meta.is_dir())
-            || package_key(&source, fixed.is_some()).map_err(storage)? != key
-        {
-            return Err("Guesthouse обновился во время подготовки QEMU. Повторите запуск.".into());
-        }
-        if let Some(fixed) = fixed {
-            let qemu = build.join(QEMU);
-            fs::remove_file(&qemu).map_err(storage)?;
-            fs::copy(fixed, &qemu).map_err(storage)?;
-            verify_fixed_qemu(&qemu)?;
-            verify_fixed_companions(&build)?;
-            File::create_new(build.join(FIXED_REFRESH)).map_err(storage)?;
-        }
-        check_pat_option(&build.join(QEMU))?;
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o700)
-            .open(build.join(LAUNCHER))
-            .and_then(|mut file| file.write_all(SCRIPT))
-            .map_err(storage)?;
-        if let Err(error) = fs::rename(stage.path(), &target)
-            && !target.is_dir()
-        {
-            return Err(storage(error));
-        }
+    let pointer = cache.join(format!("{key}.replacement"));
+    if let Ok(replacement) = read_regular(&pointer, 96)
+        && valid_package_key(replacement.trim())
+        && let Ok(wrapper) = cached_launcher(&cache.join(replacement.trim()), &key, fixed.is_some())
+    {
+        return Ok(wrapper);
     }
-    private_directory(&target)?;
+    let original = cache.join(&key);
+    let replacing = match original.symlink_metadata() {
+        Ok(_) => match cached_launcher(&original, &key, fixed.is_some()) {
+            Ok(wrapper) => return Ok(wrapper),
+            Err(_) => true,
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(storage(error)),
+    };
+
+    let stage = tempfile::Builder::new()
+        .prefix(".qemu-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(&cache)
+        .map_err(storage)?;
+    let build = stage.path().join("build");
+    let copy = clean_command("cp")
+        .args(["-a", "--reflink=auto", "--"])
+        .args([&source, &build])
+        .output()
+        .map_err(storage)?;
+    if !copy.status.success() {
+        return Err(format!(
+            "Не удалось подготовить копию QEMU. {}",
+            String::from_utf8_lossy(&copy.stderr).trim()
+        ));
+    }
+    if !build.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+        || package_key(&source, fixed.is_some()).map_err(storage)? != key
+    {
+        return Err("Guesthouse обновился во время подготовки QEMU. Повторите запуск.".into());
+    }
+    if let Some(fixed) = fixed {
+        let qemu = build.join(QEMU);
+        fs::remove_file(&qemu).map_err(storage)?;
+        fs::copy(fixed, &qemu).map_err(storage)?;
+        File::create_new(build.join(FIXED_REFRESH)).map_err(storage)?;
+    }
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(build.join(LAUNCHER))
+        .and_then(|mut file| file.write_all(SCRIPT))
+        .map_err(storage)?;
+    fs::write(stage.path().join(BUILD_STAMP), build_stamp(&build, &key)?).map_err(storage)?;
+    cached_launcher(stage.path(), &key, fixed.is_some())?;
+    check_pat_option(&build.join(QEMU))?;
+
+    // Guesthouse uses the original launcher path to find running VMs. Publish
+    // a new path and retain each old directory, even across login sessions.
+    let target = if replacing {
+        let mut digest = Sha256::new();
+        digest.update(&key);
+        digest.update(
+            stage
+                .path()
+                .file_name()
+                .expect("temporary name")
+                .as_encoded_bytes(),
+        );
+        cache.join(format!("{PACKAGE_PREFIX}{:x}", digest.finalize()))
+    } else {
+        original
+    };
+    fs::rename(stage.path(), &target).map_err(storage)?;
+    if replacing {
+        let mut next = tempfile::NamedTempFile::new_in(&cache).map_err(storage)?;
+        let package = target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("QEMU package key");
+        writeln!(next, "{package}").map_err(storage)?;
+        next.as_file().sync_all().map_err(storage)?;
+        next.persist(pointer)
+            .map_err(|error| storage(error.error))?;
+    }
+    File::open(&cache)
+        .and_then(|directory| directory.sync_all())
+        .map_err(storage)?;
+    Ok(target.join("build").join(LAUNCHER))
+}
+
+fn cached_launcher(target: &Path, key: &str, fixed: bool) -> Result<PathBuf, String> {
+    private_directory(target)?;
     let build = target.join("build");
     let wrapper = build.join(LAUNCHER);
     let refresh_marker = build.join(FIXED_REFRESH).symlink_metadata();
-    let correct_refresh = if fixed.is_some() {
+    let correct_refresh = if fixed {
         refresh_marker.is_ok_and(|meta| meta.is_file() && meta.len() == 0)
     } else {
         refresh_marker.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
@@ -211,13 +257,15 @@ fn stage_launcher(root: &Path, source: &Path, fixed: Option<&Path>) -> Result<Pa
         || !executable(&build.join(QEMU))
         || !executable(&build.join(RENDERER))
         || !correct_refresh
+        || read_regular(&target.join(BUILD_STAMP), 64).map_err(storage)?
+            != build_stamp(&build, key)?
     {
         return Err(format!(
             "Копия QEMU повреждена. Каталог {}.",
             target.display()
         ));
     }
-    if fixed.is_some() {
+    if fixed {
         verify_fixed_qemu(&build.join(QEMU))?;
         verify_fixed_companions(&build)?;
     }
@@ -245,6 +293,7 @@ fn package_key(source: &Path, fixed: bool) -> io::Result<String> {
     let source = source.canonicalize()?;
     let mut digest = Sha256::new();
     digest.update(source.as_os_str().as_encoded_bytes());
+    digest.update(BUILD_STAMP);
     digest.update(SCRIPT);
     if fixed {
         digest.update(FIXED_QEMU_SHA256);
@@ -253,9 +302,17 @@ fn package_key(source: &Path, fixed: bool) -> io::Result<String> {
     Ok(format!("{PACKAGE_PREFIX}{:x}", digest.finalize()))
 }
 
+fn build_stamp(build: &Path, key: &str) -> Result<String, String> {
+    let mut digest = Sha256::new();
+    digest.update(key);
+    record_package(build, build, &mut digest).map_err(storage)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
 fn record_package(base: &Path, path: &Path, digest: &mut Sha256) -> io::Result<()> {
     let meta = path.symlink_metadata()?;
-    digest.update(path.as_os_str().as_encoded_bytes());
+    let relative = path.strip_prefix(base).expect("path inside QEMU build");
+    digest.update(relative.as_os_str().as_encoded_bytes());
     digest.update([0]);
     for value in [
         meta.dev(),
@@ -339,6 +396,15 @@ mod tests {
             .unwrap();
     }
 
+    fn write_input_package(source: &Path) {
+        fs::create_dir_all(source).unwrap();
+        write_program(
+            &source.join(QEMU),
+            b"#!/bin/sh\ncase \"$*\" in *tapshift-probe*) echo \"Parameter 'honor-guest-pat' does not accept value 'tapshift-probe'\" >&2; exit 1 ;; esac\nprintf '%s\\n' \"$@\"",
+        );
+        write_program(&source.join(RENDERER), b"#!/bin/sh\n");
+    }
+
     #[test]
     fn a_profile_keeps_its_running_qemu_identity() {
         let root = tempfile::tempdir().unwrap();
@@ -365,12 +431,7 @@ mod tests {
     fn stages_once_and_preserves_literal_qemu_arguments() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source with spaces");
-        fs::create_dir(&source).unwrap();
-        write_program(
-            &source.join(QEMU),
-            b"#!/bin/sh\ncase \"$*\" in *tapshift-probe*) echo \"Parameter 'honor-guest-pat' does not accept value 'tapshift-probe'\" >&2; exit 1 ;; esac\nprintf '%s\\n' \"$@\"",
-        );
-        write_program(&source.join(RENDERER), b"#!/bin/sh\n");
+        write_input_package(&source);
         let root = dir.path().join("data with spaces");
         let wrapper = stage_launcher(&root, &source, None).unwrap();
         assert_eq!(wrapper, stage_launcher(&root, &source, None).unwrap());
@@ -416,5 +477,38 @@ mod tests {
         fs::write(source.join("new-package-file"), b"new release").unwrap();
         assert_ne!(wrapper, stage_launcher(&root, &source, None).unwrap());
         assert!(wrapper.is_file());
+    }
+
+    #[test]
+    fn repairs_a_damaged_copy_without_changing_a_profiles_qemu_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("guesthouse");
+        let source = program.join("qemu/build");
+        write_input_package(&source);
+        fs::write(source.join("library"), b"original bytes").unwrap();
+        let root = dir.path().join("data");
+        let profile = root.join("profile-Abc123");
+        fs::create_dir_all(&profile).unwrap();
+        let previous = select_for_start(&profile, &program).unwrap();
+        let damaged = previous.with_file_name("library");
+        fs::write(&damaged, b"modified bytes").unwrap();
+
+        let repaired = launcher(&root, &program).unwrap();
+        assert_ne!(previous, repaired);
+        assert_eq!(fs::read(&damaged).unwrap(), b"modified bytes");
+        assert_eq!(
+            fs::read(repaired.with_file_name("library")).unwrap(),
+            b"original bytes"
+        );
+        assert_eq!(selected(&profile).unwrap(), Some(previous.clone()));
+        assert_eq!(launcher(&root, &program).unwrap(), repaired);
+
+        fs::remove_file(repaired.with_file_name("library")).unwrap();
+        let again = launcher(&root, &program).unwrap();
+        assert_ne!(again, repaired);
+        assert_ne!(again, previous);
+        assert_eq!(selected(&profile).unwrap(), Some(previous));
+        assert_eq!(select_for_start(&profile, &program).unwrap(), again);
+        assert_eq!(selected(&profile).unwrap(), Some(again));
     }
 }

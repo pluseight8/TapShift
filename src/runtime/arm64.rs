@@ -842,12 +842,19 @@ fn vm(profile: &Path, host_runtime: &Path, args: &[&str]) -> Result<String, Stri
     command.arg("180s").arg(&tools.vm).args(args);
     environment(&mut command, profile, host_runtime)?;
     tools.apply(&mut command)?;
+    let previous = qemu::selected(profile)?;
     let qemu = if args.first() == Some(&"start")
         && !running_qmp(&profile_runtime(profile, host_runtime))?
+        // A missing socket does not prove that the process is gone. Check
+        // Guesthouse's process status with its original launcher identity.
+        && (previous.is_none()
+            || vm(profile, host_runtime, &["status", &machine_id(profile)])?
+                .lines()
+                .any(|line| line.trim() == "State: Off"))
     {
         Some(qemu::select_for_start(profile, &tools.program)?)
     } else {
-        qemu::selected(profile)?
+        previous
     };
     if let Some(qemu) = qemu {
         command.env("QEMU", qemu);
