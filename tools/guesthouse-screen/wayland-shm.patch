@@ -1,0 +1,386 @@
+From 3477df5dea4c86dc6db15c4fdb618d5e2b0db996 Mon Sep 17 00:00:00 2001
+From: Codex <codex@example.invalid>
+Date: Fri, 11 Dec 2026 13:36:26 +0300
+Subject: [PATCH] Wayland: wait for the compositor to release SHM buffers
+
+Keep the newest QEMU frame pending until a free wayland buffer can accept it. Count only successful commits and bound allocation sizes to positive protocol values.
+
+Source base: Ruxn Guesthouse 0.19.1 c1d158f97f0b7b0e8ee2971209e10a8e4b19e3d7. These source changes use GPL-2.0-or-later.
+---
+ linux/screen/src/wayland/mod.rs         | 48 ++++++++-----
+ linux/screen/src/wayland/own_surface.rs | 39 ++++++-----
+ linux/screen/src/wayland/shm_pool.rs    | 90 ++++++++++++++++++-------
+ 3 files changed, 123 insertions(+), 54 deletions(-)
+
+diff --git a/linux/screen/src/wayland/mod.rs b/linux/screen/src/wayland/mod.rs
+index c5708b9..df745a7 100644
+--- a/linux/screen/src/wayland/mod.rs
++++ b/linux/screen/src/wayland/mod.rs
+@@ -811,8 +811,7 @@ impl WaylandScreen {
+ 
+             let mut committed = false;
+             if self.use_vulkan {
+-                self.present_vulkan(Some(slot), None);
+-                committed = true;
++                committed = self.present_vulkan(Some(slot), None);
+             } else {
+                 let comp = self.compositor.clone();
+                 let shm = self.shm.clone();
+@@ -860,6 +859,12 @@ impl WaylandScreen {
+         } else if !paced
+             && self.session.gpu_socket.is_none()
+             && self.session.forwarded_frames.is_none()
++            // Leave QEMU's latest frame pending until a buffer can accept it. The event loop
++            // pumps frames again after dispatching Wayland events, including wl_buffer.release.
++            && (self.use_vulkan
++                || (self.compositor.is_some()
++                    && self.shm.is_some()
++                    && self.own_surface.as_ref().is_some_and(OwnSurface::can_show_cpu)))
+             && let Some(cpu) = self.session.qemu_display.as_mut().and_then(FrameSource::newest_cpu)
+         {
+             let fsize = (cpu.width as i32, cpu.height as i32);
+@@ -867,32 +872,38 @@ impl WaylandScreen {
+                 self.session.frame_size = Some(fsize);
+                 self.placement = fit_picture(self.width, self.height, self.scale, self.session.frame_size);
+             }
+-            if !self.session.bar.has_picture {
+-                self.session.bar.has_picture = true;
+-                self.overlay_dirty = true;
+-            }
+-            self.session.maybe_save_thumbnail_from_cpu(&cpu);
+-            if self.use_vulkan {
+-                self.present_vulkan(None, Some(&cpu));
++            let committed = if self.use_vulkan {
++                self.present_vulkan(None, Some(&cpu))
+             } else if let (Some(own), Some(comp), Some(shm)) =
+                 (&mut self.own_surface, &self.compositor, &self.shm)
+             {
+-                own.show_cpu(&cpu, self.placement, comp, shm, self.presentation.as_ref(), &self.qh);
++                let committed =
++                    own.show_cpu(&cpu, self.placement, comp, shm, self.presentation.as_ref(), &self.qh);
+                 if own.take_parent_commit()
+                     && let Some(surf) = &self.surface
+                 {
+                     surf.commit();
+                 }
++                committed
++            } else {
++                false
++            };
++            if committed {
++                if !self.session.bar.has_picture {
++                    self.session.bar.has_picture = true;
++                    self.overlay_dirty = true;
++                }
++                self.session.bench.record_recv_to_commit(t0.elapsed());
++                self.session.maybe_save_thumbnail_from_cpu(&cpu);
++                self.session.frames_shown += 1;
+             }
+             self.session.last_cpu_frame = Some(cpu);
+-            self.session.frames_shown += 1;
+-            self.session.bench.record_recv_to_commit(t0.elapsed());
+         }
+ 
+         self.sync_captured_cursor();
+     }
+ 
+-    fn present_vulkan(&mut self, slot: Option<SlotFrame>, cpu: Option<&crate::frames::CpuFrame>) {
++    fn present_vulkan(&mut self, slot: Option<SlotFrame>, cpu: Option<&crate::frames::CpuFrame>) -> bool {
+         let overlay = if self.session.bar.any_overlay_visible() {
+             let pw = (f64::from(self.width) * self.scale).round().max(1.0) as u32;
+             let ph = (f64::from(self.height) * self.scale).round().max(1.0) as u32;
+@@ -908,7 +919,7 @@ impl WaylandScreen {
+         } else {
+             None
+         };
+-        if let Some(vk) = &mut self.vulkan {
++        let committed = if let Some(vk) = &mut self.vulkan {
+             let active = slot.as_ref().or(self.last_slot_present.as_ref());
+             match vk.present(
+                 active,
+@@ -927,11 +938,13 @@ impl WaylandScreen {
+                             sock.keep_up();
+                         }
+                     }
++                    true
+                 }
+                 Err(PresentError::OutOfDate) => {
+                     let pw = (f64::from(self.width) * self.scale).round().max(1.0) as u32;
+                     let ph = (f64::from(self.height) * self.scale).round().max(1.0) as u32;
+                     let _ = vk.recreate_swapchain(pw, ph);
++                    false
+                 }
+                 Err(PresentError::DeviceLost) => {
+                     let note = gpu_reset::Restart {
+@@ -940,6 +953,7 @@ impl WaylandScreen {
+                         fullscreen: self.fullscreen,
+                     };
+                     gpu_reset::start_over(&self.session.context, &note, None, &[]);
++                    false
+                 }
+                 Err(PresentError::DmabufUnsupported | PresentError::Failed) => {
+                     self.session.log("vulkan: Wayland WSI present failed; falling back to linear dmabuf");
+@@ -948,10 +962,14 @@ impl WaylandScreen {
+                     self.use_vulkan = false;
+                     self.wants_tiles = false;
+                     self.reconnect_frame_socket();
++                    false
+                 }
+             }
+-        }
++        } else {
++            false
++        };
+         self.overlay_dirty = false;
++        committed
+     }
+ }
+ 
+diff --git a/linux/screen/src/wayland/own_surface.rs b/linux/screen/src/wayland/own_surface.rs
+index b89a100..cb66d70 100644
+--- a/linux/screen/src/wayland/own_surface.rs
++++ b/linux/screen/src/wayland/own_surface.rs
+@@ -506,7 +506,11 @@ impl OwnSurface {
+         self.surface.commit();
+     }
+ 
+-    /// Shows a CPU BGRA frame (e.g. from QEMU D-Bus display) on the picture subsurface.
++    pub(super) fn can_show_cpu(&self) -> bool {
++        self.cpu_shm.can_upload()
++    }
++
++    /// Commits a CPU BGRA frame (e.g. from QEMU D-Bus display) on the picture subsurface.
+     pub fn show_cpu<D>(
+         &mut self,
+         cpu: &CpuFrame,
+@@ -515,7 +519,8 @@ impl OwnSurface {
+         shm: &WlShm,
+         presentation: Option<&WpPresentation>,
+         qh: &QueueHandle<D>,
+-    ) where
++    ) -> bool
++    where
+         D: Dispatch<WlShmPool, ()>
+             + Dispatch<WlBuffer, ShmBufferTag>
+             + Dispatch<WpPresentationFeedback, PresentTag>
+@@ -523,6 +528,17 @@ impl OwnSurface {
+             + Dispatch<wayland_client::protocol::wl_region::WlRegion, ()>
+             + 'static,
+     {
++        let Some(buf) = self.cpu_shm.upload_bgra(
++            shm,
++            qh,
++            cpu.width,
++            cpu.height,
++            cpu.stride,
++            &cpu.bgra,
++            wayland_client::protocol::wl_shm::Format::Xrgb8888,
++        ) else {
++            return false;
++        };
+         self.place(placement, compositor, qh);
+         if let Some(vp) = &self.viewport
+             && self.last_crop.take().is_some()
+@@ -532,20 +548,11 @@ impl OwnSurface {
+         if let Some(ss) = self.syncobj_surface.take() {
+             ss.destroy();
+         }
+-        if let Some(buf) = self.cpu_shm.upload_bgra(
+-            shm,
+-            qh,
+-            cpu.width,
+-            cpu.height,
+-            cpu.stride,
+-            &cpu.bgra,
+-            wayland_client::protocol::wl_shm::Format::Xrgb8888,
+-        ) {
+-            self.surface.attach(Some(&buf), 0, 0);
+-            self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+-            self.request_presentation(presentation, qh);
+-            self.surface.commit();
+-        }
++        self.surface.attach(Some(&buf), 0, 0);
++        self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
++        self.request_presentation(presentation, qh);
++        self.surface.commit();
++        true
+     }
+ 
+     fn update_colour<D>(
+diff --git a/linux/screen/src/wayland/shm_pool.rs b/linux/screen/src/wayland/shm_pool.rs
+index a2ae1fd..1f9b366 100644
+--- a/linux/screen/src/wayland/shm_pool.rs
++++ b/linux/screen/src/wayland/shm_pool.rs
+@@ -12,6 +12,27 @@ use tiny_skia::Pixmap;
+ use wayland_client::protocol::{wl_buffer, wl_shm, wl_shm_pool};
+ use wayland_client::{Dispatch, QueueHandle};
+ 
++const MAX_SLOTS: usize = 3;
++
++fn pool_capacity(min_bytes: usize) -> Option<i32> {
++    i32::try_from(min_bytes.max(4096).checked_next_power_of_two()?).ok()
++}
++
++#[derive(Debug, PartialEq, Eq)]
++enum UploadSlot {
++    Reuse(usize),
++    Allocate,
++}
++
++fn available_slot(mut busy: impl ExactSizeIterator<Item = bool>) -> Option<UploadSlot> {
++    let count = busy.len();
++    if let Some(index) = busy.position(|busy| !busy) {
++        Some(UploadSlot::Reuse(index))
++    } else {
++        (count < MAX_SLOTS).then_some(UploadSlot::Allocate)
++    }
++}
++
+ /// Tracks whether a `wl_shm` buffer is still in use by the compositor.
+ #[derive(Clone, Default)]
+ pub struct ShmBufferTag {
+@@ -34,18 +55,18 @@ impl Slot {
+     where
+         D: Dispatch<wl_shm_pool::WlShmPool, ()> + 'static,
+     {
+-        let cap = min_bytes.max(4096).next_power_of_two();
++        let cap = pool_capacity(min_bytes)?;
+         let fd = memfd_create("gh-shm", MemfdFlags::CLOEXEC).ok()?;
+         ftruncate(&fd, cap as u64).ok()?;
+         // SAFETY: `fd` is a newly created private memfd truncated to `cap` bytes.
+         let mmap = unsafe { MmapMut::map_mut(&fd).ok()? };
+-        let pool = shm.create_pool(fd.as_fd(), cap as i32, qh, ());
++        let pool = shm.create_pool(fd.as_fd(), cap, qh, ());
+         Some(Self {
+             fd,
+             mmap,
+             pool,
+             buffer: None,
+-            capacity: cap,
++            capacity: cap as usize,
+             width: 0,
+             height: 0,
+             format: wl_shm::Format::Argb8888,
+@@ -66,19 +87,19 @@ impl Slot {
+     where
+         D: Dispatch<wl_buffer::WlBuffer, ShmBufferTag> + 'static,
+     {
+-        let stride = width.checked_mul(4)?;
+-        let needed = (stride as usize).checked_mul(height as usize)?;
+-        if needed == 0 {
++        if width <= 0 || height <= 0 || self.is_busy() {
+             return None;
+         }
++        let stride = width.checked_mul(4)?;
++        let needed = (stride as usize).checked_mul(height as usize)?;
+         let resized_pool = needed > self.capacity;
+         if resized_pool {
+-            let cap = needed.next_power_of_two();
++            let cap = pool_capacity(needed)?;
+             ftruncate(&self.fd, cap as u64).ok()?;
+             // SAFETY: `self.fd` is our private memfd just resized to `cap` bytes.
+             self.mmap = unsafe { MmapMut::map_mut(&self.fd).ok()? };
+-            self.pool.resize(cap as i32);
+-            self.capacity = cap;
++            self.pool.resize(cap);
++            self.capacity = cap as usize;
+         }
+         let recreate = resized_pool
+             || self.buffer.is_none()
+@@ -111,7 +132,7 @@ impl Drop for Slot {
+     }
+ }
+ 
+-/// Double-buffered `wl_shm` uploader so we never overwrite pixels the compositor is still reading.
++/// A bounded `wl_shm` uploader which only rewrites buffers released by the compositor.
+ pub struct ShmPool {
+     slots: Vec<Slot>,
+ }
+@@ -121,19 +142,21 @@ impl ShmPool {
+         Self { slots: Vec::new() }
+     }
+ 
++    pub fn can_upload(&self) -> bool {
++        available_slot(self.slots.iter().map(Slot::is_busy)).is_some()
++    }
++
+     fn pick_slot<D>(&mut self, shm: &wl_shm::WlShm, qh: &QueueHandle<D>, needed: usize) -> Option<&mut Slot>
+     where
+         D: Dispatch<wl_shm_pool::WlShmPool, ()> + 'static,
+     {
+-        if let Some(idx) = self.slots.iter().position(|s| !s.is_busy()) {
+-            return Some(&mut self.slots[idx]);
+-        }
+-        if self.slots.len() < 3 {
+-            let slot = Slot::new(shm, qh, needed)?;
+-            self.slots.push(slot);
+-            return self.slots.last_mut();
++        match available_slot(self.slots.iter().map(Slot::is_busy))? {
++            UploadSlot::Reuse(index) => Some(&mut self.slots[index]),
++            UploadSlot::Allocate => {
++                self.slots.push(Slot::new(shm, qh, needed)?);
++                self.slots.last_mut()
++            }
+         }
+-        Some(&mut self.slots[0])
+     }
+ 
+     /// Uploads a `tiny_skia::Pixmap` (premultiplied RGBA8888) as `wl_shm::Format::Argb8888`.
+@@ -146,8 +169,8 @@ impl ShmPool {
+     where
+         D: Dispatch<wl_shm_pool::WlShmPool, ()> + Dispatch<wl_buffer::WlBuffer, ShmBufferTag> + 'static,
+     {
+-        let w = pm.width() as i32;
+-        let h = pm.height() as i32;
++        let w = i32::try_from(pm.width()).ok()?;
++        let h = i32::try_from(pm.height()).ok()?;
+         let needed = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+         let slot = self.pick_slot(shm, qh, needed)?;
+         let (dst, buf) = slot.ensure_buffer(qh, w, h, wl_shm::Format::Argb8888)?;
+@@ -172,18 +195,19 @@ impl ShmPool {
+     {
+         let w = i32::try_from(width).ok()?;
+         let h = i32::try_from(height).ok()?;
++        let stride = stride as usize;
+         let row_bytes = (width as usize).checked_mul(4)?;
+         let needed = row_bytes.checked_mul(height as usize)?;
+-        if (stride as usize) < row_bytes || bgra.len() < (stride as usize) * (height as usize) {
++        if stride < row_bytes || bgra.len() < stride.checked_mul(height as usize)? {
+             return None;
+         }
+         let slot = self.pick_slot(shm, qh, needed)?;
+         let (dst, buf) = slot.ensure_buffer(qh, w, h, format)?;
+-        if stride as usize == row_bytes {
++        if stride == row_bytes {
+             dst.copy_from_slice(&bgra[..needed]);
+         } else {
+             for y in 0..height as usize {
+-                let src_off = y * stride as usize;
++                let src_off = y * stride;
+                 let dst_off = y * row_bytes;
+                 dst[dst_off..dst_off + row_bytes].copy_from_slice(&bgra[src_off..src_off + row_bytes]);
+             }
+@@ -228,3 +252,23 @@ impl Default for ShmPool {
+         Self::new()
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_full_pool_waits_until_a_compositor_release() {
++        assert_eq!(available_slot([true, true].into_iter()), Some(UploadSlot::Allocate));
++        assert_eq!(available_slot([true, true, true].into_iter()), None);
++        assert_eq!(available_slot([true, false, true].into_iter()), Some(UploadSlot::Reuse(1)));
++    }
++
++    #[test]
++    fn pool_capacity_has_a_positive_wayland_wire_size() {
++        assert_eq!(pool_capacity(1920 * 1080 * 4), Some(8 * 1024 * 1024));
++        assert_eq!(pool_capacity(1 << 30), Some(1 << 30));
++        assert_eq!(pool_capacity((1 << 30) + 1), None);
++        assert_eq!(pool_capacity(usize::MAX), None);
++    }
++}

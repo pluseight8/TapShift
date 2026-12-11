@@ -46,7 +46,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libwayland-dev libudev-dev libvulkan-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libwayland-dev libudev-dev libvulkan-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config zstd
       - run: cargo fmt --all --check
       - run: cargo clippy --release --locked --all-targets -- -D warnings
       - run: cargo test --release --locked
@@ -64,6 +64,8 @@ jobs:
       - name: Build AppImage and check the packaged executable
         run: |
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export TAPSHIFT_GUESTHOUSE_SCREEN_BUNDLE="$RUNNER_TEMP/tapshift-guesthouse-screen"
+          bash tools/guesthouse-screen/build.sh "$TAPSHIFT_GUESTHOUSE_SCREEN_BUNDLE"
           packaging/linux/build-appimage.sh target/release/tapshift dist
           dist/TapShift-x86_64.AppImage --appimage-extract-and-run --version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -72,6 +74,7 @@ jobs:
           path: |
             dist/TapShift-x86_64.AppImage
             dist/TapShift-x86_64.AppImage.zsync
+            dist/TapShift-Guesthouse-screen-source.tar.zst
           compression-level: 0
           if-no-files-found: error
 
@@ -130,6 +133,7 @@ jobs:
           test "$TAG" = "v$version"
           (
             cd dist
-            sha256sum TapShift-x86_64.AppImage TapShift-x86_64.AppImage.zsync TapShift-x64-Setup.exe > SHA256SUMS
+            sha256sum TapShift-x86_64.AppImage TapShift-x86_64.AppImage.zsync \
+              TapShift-Guesthouse-screen-source.tar.zst TapShift-x64-Setup.exe > SHA256SUMS
           )
           gh release create "$TAG" --verify-tag --draft --prerelease --generate-notes --title "TapShift $TAG" dist/*

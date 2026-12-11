@@ -1,0 +1,44 @@
+diff --git a/linux/screen/src/session/mod.rs b/linux/screen/src/session/mod.rs
+index 580d4c6..caa586c 100644
+--- a/linux/screen/src/session/mod.rs
++++ b/linux/screen/src/session/mod.rs
+@@ -94,6 +94,11 @@ pub fn shortcuts_go_to_guest(focused: bool, on_focus: bool, captured: bool) -> b
+     focused && (on_focus || captured)
+ }
+ 
++fn guest_receives_key(android: bool, evdev_code: u32) -> bool {
++    // KEY_LEFTMETA and KEY_RIGHTMETA trigger Android's desktop shortcuts.
++    !android || !matches!(evdev_code, 125 | 126)
++}
++
+ pub fn wheel_steps(rest: &mut f64, turned: f64, in_pixels: bool) -> i32 {
+     let turned = if in_pixels { turned / WHEEL_STEP_PIXELS } else { turned };
+     if !turned.is_finite() {
+@@ -427,6 +432,9 @@ impl ScreenSession {
+ 
+     /// Immediate, zero-coalescing key forwarding to the guest (evdev keycode).
+     pub fn send_key(&mut self, evdev_code: u32, down: bool) {
++        if !guest_receives_key(self.machine.android(), evdev_code) {
++            return;
++        }
+         let t0 = Instant::now();
+         if let Some(fwd) = self.forwarded_input.as_mut() {
+             fwd.key(evdev_code, down);
+@@ -805,6 +813,17 @@ mod tests {
+         assert!(!shortcuts_go_to_guest(false, true, true));
+     }
+ 
++    #[test]
++    fn android_ignores_both_super_keys() {
++        for evdev_code in [125, 126] {
++            assert!(!guest_receives_key(true, evdev_code));
++            assert!(guest_receives_key(false, evdev_code));
++        }
++        for evdev_code in [1, 30, 56, 100] {
++            assert!(guest_receives_key(true, evdev_code));
++        }
++    }
++
+     #[test]
+     fn abs_coalescing_paces_high_polling_mice() {
+         let t0 = Instant::now();

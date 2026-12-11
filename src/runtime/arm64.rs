@@ -903,12 +903,19 @@ fn open_screen(profile: &Path, host_runtime: &Path) -> Result<(), String> {
         .parent()
         .expect("profile directory inside data root");
     let tools = Guesthouse::find(root, true)?;
-    let program = tools.program.join("guesthouse-screen");
-    let program = if program.is_file() {
-        program
+    let installed = tools.program.join("guesthouse-screen");
+    let bundled = if tools.bin.is_some() {
+        packaged_screen(root)?
     } else {
-        PathBuf::from("guesthouse-screen")
+        None
     };
+    let program = bundled.unwrap_or_else(|| {
+        if installed.is_file() {
+            installed
+        } else {
+            PathBuf::from("guesthouse-screen")
+        }
+    });
     let mut command = clean_command(&program);
     command.arg(machine_id(profile)).stdout(Stdio::null());
     environment(&mut command, profile, host_runtime)?;
@@ -937,6 +944,71 @@ fn open_screen(profile: &Path, host_runtime: &Path) -> Result<(), String> {
             "Виртуальная машина запущена. Не удалось открыть окно Guesthouse: {error}"
         )),
     }
+}
+
+fn packaged_screen(root: &Path) -> Result<Option<PathBuf>, String> {
+    let app = env::current_exe().map_err(storage_error)?;
+    let Some(prefix) = app.ancestors().nth(2) else {
+        return Ok(None);
+    };
+    let directory = prefix.join("lib/tapshift/screen");
+    let program = directory.join("guesthouse-screen");
+    let expected = match read_regular(&directory.join("guesthouse-screen.sha256"), 65) {
+        Ok(expected) => expected,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && program
+                    .symlink_metadata()
+                    .is_err_and(|entry| entry.kind() == io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(format!(
+                "Комплект программы просмотра Android повреждён. {error}"
+            ));
+        }
+    };
+    let expected = expected.trim();
+    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Программа просмотра Android не прошла проверку SHA-256.".into());
+    }
+    // The viewer is still running after the AppImage mount has gone away.
+    let cached = root.join(format!("guesthouse-screen-{expected}"));
+    if verified_screen(&cached, expected) {
+        return Ok(Some(cached));
+    }
+    if !program.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err("Комплект программы просмотра Android повреждён.".into());
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(root).map_err(storage_error)?;
+    io::copy(
+        &mut File::open(program).map_err(storage_error)?,
+        staged.as_file_mut(),
+    )
+    .map_err(storage_error)?;
+    staged
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o700))
+        .map_err(storage_error)?;
+    if !verified_screen(staged.path(), expected) {
+        return Err("Программа просмотра Android не прошла проверку SHA-256.".into());
+    }
+    staged.as_file().sync_all().map_err(storage_error)?;
+    staged
+        .persist(&cached)
+        .map_err(|error| storage_error(error.error))?;
+    Ok(Some(cached))
+}
+
+fn verified_screen(path: &Path, expected: &str) -> bool {
+    let mut digest = Sha256::new();
+    path.symlink_metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.mode() & 0o7777 == 0o700 && meta.nlink() == 1)
+        && File::open(path)
+            .and_then(|mut file| io::copy(&mut file, &mut digest))
+            .is_ok()
+        && format!("{:x}", digest.finalize()) == expected
 }
 
 #[cfg(test)]

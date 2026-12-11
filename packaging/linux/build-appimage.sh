@@ -37,6 +37,18 @@ export SOURCE_DATE_EPOCH
 release_date=$(date -u -d "@$SOURCE_DATE_EPOCH" +%F)
 
 qemu_source=TapShift-QEMU-120Hz-source.tar.zst
+screen_source=TapShift-Guesthouse-screen-source.tar.zst
+screen_bundle=${TAPSHIFT_GUESTHOUSE_SCREEN_BUNDLE:-}
+if [[ -n "$screen_bundle" ]]; then
+    screen_bundle=$(realpath -- "$screen_bundle")
+    (cd -- "$screen_bundle" && sha256sum --strict --check SHA256SUMS)
+    read -r expected < "$screen_bundle/guesthouse-screen.sha256"
+    read -r actual _ < <(sha256sum < "$screen_bundle/guesthouse-screen")
+    if [[ $actual != "$expected" ]]; then
+        printf 'The Guesthouse viewer failed its SHA-256 check.\n' >&2
+        exit 1
+    fi
+fi
 if [[ $# -eq 3 ]]; then
     bundle=$(realpath -- "$3")
     qemu="$bundle/qemu-system-x86_64"
@@ -76,6 +88,14 @@ image=TapShift-x86_64.AppImage
 update=(--updateinformation 'gh-releases-zsync|pluseight8|TapShift|latest|TapShift-x86_64.AppImage.zsync')
 
 install -Dm755 "$binary" "$app/usr/bin/tapshift"
+if [[ -n "$screen_bundle" ]]; then
+    install -Dm755 "$screen_bundle/guesthouse-screen" "$app/usr/lib/tapshift/screen/guesthouse-screen"
+    install -Dm644 "$screen_bundle/guesthouse-screen.sha256" "$app/usr/lib/tapshift/screen/guesthouse-screen.sha256"
+    for notice in LICENSE THIRD-PARTY.md; do
+        install -Dm644 "$screen_bundle/$notice" "$app/usr/share/licenses/tapshift/guesthouse-screen/$notice"
+    done
+    install -m644 "$screen_bundle/$screen_source" "$work/$screen_source"
+fi
 if [[ $# -eq 3 ]]; then
     image=TapShift-x86_64-120Hz.AppImage
     update=()
@@ -120,6 +140,9 @@ find "$app" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 test -s "$work/$image"
 test -s "$work/$image.zsync"
 mv -f -- "$work/$image" "$work/$image.zsync" "$destination/"
+if [[ -n "$screen_bundle" ]]; then
+    mv -f -- "$work/$screen_source" "$destination/"
+fi
 if [[ $# -eq 3 ]]; then
     mv -f -- "$work/$qemu_source" "$destination/"
 fi

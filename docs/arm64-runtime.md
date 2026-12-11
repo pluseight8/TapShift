@@ -8,6 +8,8 @@ TapShift поддерживает отдельный профиль Guesthouse �
 
 Профилю нужны системная прошивка `edk2-ovmf` и пользовательский доступ к `/dev/kvm` и render-устройству GPU. Автоустановка использует `curl`, `rpmkeys`, `rpm2cpio` и `cpio`. Полный комплект Guesthouse с поставляемым QEMU и `qemu-img` из `PATH` можно использовать на других дистрибутивах Linux. Для интерактивного запуска нужны Wayland и `guesthouse-screen`.
 
+Для управляемого Guesthouse 0.19.1 AppImage включает исправленный просмотрщик. В Android передаются нажатия обычных клавиш, а Super остаётся у хоста. Когда композитор задерживает освобождение буферов, просмотрщик берёт последний кадр после `wl_buffer.release`. Android отрисовывает OpenGL ES и Vulkan на GPU. Просмотрщик получает пиксели через QEMU D-Bus и отправляет их композитору через общую память `wl_shm`. [Сборка просмотрщика](../tools/guesthouse-screen/REBUILD.md) · [Протокол экрана QEMU](https://www.qemu.org/docs/master/interop/dbus-display.html)
+
 ```sh
 tapshift pc arm64 prepare
 tapshift pc arm64 start --headless
@@ -57,8 +59,10 @@ Android исходно выбрал 60 Гц. В госте временно за
 
 ```bash
 bash tools/qemu-fixed-refresh/build-release.sh dist/qemu-120-bundle
+bash tools/guesthouse-screen/build.sh dist/guesthouse-screen-bundle
 cargo build --locked --release
-packaging/linux/build-appimage.sh target/release/tapshift dist/arm64-120 dist/qemu-120-bundle
+TAPSHIFT_GUESTHOUSE_SCREEN_BUNDLE=dist/guesthouse-screen-bundle \
+  packaging/linux/build-appimage.sh target/release/tapshift dist/arm64-120 dist/qemu-120-bundle
 ```
 
 В штатном образе `init` может запустить SurfaceFlinger до выбора реализации EGL для Mesa. При неблагоприятном порядке выполнения процесс аварийно завершается внутри `eglGetDisplay`, а Android повторяет запуск через пять секунд. TapShift запускает SurfaceFlinger после выбора EGL и старта аллокатора minigbm. Исправление применяется при подготовке нового профиля. Для ранее подготовленного профиля его устанавливает `update`. [Исправление гостевого образа](../tools/guesthouse-android/README.md) · [Каталог Guesthouse 0.19.2](https://github.com/ruxnlabs/guesthouse/blob/v0.19.2/shared/catalog/src/android.rs)
