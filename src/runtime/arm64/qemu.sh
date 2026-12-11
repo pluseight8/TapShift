@@ -5,6 +5,12 @@ qemu="${0%/*}/qemu-system-x86_64"
 
 # Guesthouse identifies its VM by the configured executable's argv[0].
 launch() {
+    if [ -f "${0%/*}/fixed-refresh-120" ]; then
+        set -- "$@" \
+            -global virtio-vga-gl.xres=1920 \
+            -global virtio-vga-gl.yres=1080 \
+            -global virtio-vga-gl.fixed-refresh-rate=120000
+    fi
     exec -a "$0" "$qemu" "$@"
 }
 

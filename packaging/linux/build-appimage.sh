@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 2 ]]; then
-    printf 'Usage: %s <release binary> <output directory>\n' "$0" >&2
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+    printf 'Usage: %s <release binary> <output directory> [fixed-refresh QEMU bundle directory]\n' "$0" >&2
     exit 2
 fi
 
@@ -36,6 +36,19 @@ fi
 export SOURCE_DATE_EPOCH
 release_date=$(date -u -d "@$SOURCE_DATE_EPOCH" +%F)
 
+qemu_source=TapShift-QEMU-120Hz-source.tar.zst
+if [[ $# -eq 3 ]]; then
+    bundle=$(realpath -- "$3")
+    qemu="$bundle/qemu-system-x86_64"
+    read -r expected < "$project/src/runtime/arm64/qemu-120.sha256"
+    read -r actual _ < <(sha256sum < "$qemu")
+    if [[ $actual != "$expected" ]]; then
+        printf 'The fixed-refresh QEMU failed its SHA-256 check.\n' >&2
+        exit 1
+    fi
+    (cd -- "$bundle" && sha256sum --strict --check "$assets/qemu-120-source.sha256")
+fi
+
 mkdir -p -- "$2"
 destination=$(realpath -- "$2")
 work=$(mktemp -d -- "$destination/.appimage-build.XXXXXXXX")
@@ -60,8 +73,18 @@ app="$work/TapShift.AppDir"
 desktop="$id.desktop"
 icon="usr/share/icons/hicolor/256x256/apps/$id.png"
 image=TapShift-x86_64.AppImage
+update=(--updateinformation 'gh-releases-zsync|pluseight8|TapShift|latest|TapShift-x86_64.AppImage.zsync')
 
 install -Dm755 "$binary" "$app/usr/bin/tapshift"
+if [[ $# -eq 3 ]]; then
+    image=TapShift-x86_64-120Hz.AppImage
+    update=()
+    install -Dm755 "$qemu" "$app/usr/lib/tapshift/qemu-120/qemu-system-x86_64"
+    for notice in COPYING COPYING.LIB LICENSE; do
+        install -Dm644 "$bundle/$notice" "$app/usr/share/licenses/tapshift/qemu/$notice"
+    done
+    install -m644 "$bundle/$qemu_source" "$work/$qemu_source"
+fi
 install -Dm755 "$assets/AppRun" "$app/AppRun"
 install -Dm644 "$project/LICENSE" "$app/usr/share/licenses/tapshift/LICENSE"
 install -Dm644 "$project/assets/fonts/LICENSE.md" "$app/usr/share/licenses/tapshift/Source-Sans-3-OFL.md"
@@ -86,7 +109,7 @@ find "$app" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
     ARCH=x86_64 ./squashfs-root/AppRun \
         --runtime-file "$work/runtime-x86_64" --mksquashfs-opt=-no-xattrs \
         --mksquashfs-opt=-processors --mksquashfs-opt=2 \
-        --updateinformation 'gh-releases-zsync|pluseight8|TapShift|latest|TapShift-x86_64.AppImage.zsync' \
+        "${update[@]}" \
         "$app" "$image"
 
     # zsync records the AppImage's mtime. Normalize it and regenerate the sidecar.
@@ -97,3 +120,6 @@ find "$app" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 test -s "$work/$image"
 test -s "$work/$image.zsync"
 mv -f -- "$work/$image" "$work/$image.zsync" "$destination/"
+if [[ $# -eq 3 ]]; then
+    mv -f -- "$work/$qemu_source" "$destination/"
+fi

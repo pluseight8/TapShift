@@ -1,0 +1,21 @@
+# The toolchain follows Guesthouse 0.19.1 packaging/Containerfile.qemu.
+FROM docker.io/library/ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
+
+# The minimal base has no CA bundle. Use the same ca-certificates package that
+# APT will verify and install from the signed snapshot below.
+ADD --checksum=sha256:6feae1120bdccd6ed2c8895b965f83868e6d9bbe02ea95a37c1546ac86608364 https://snapshot.ubuntu.com/ubuntu/20261211T070000Z/pool/main/c/ca-certificates/ca-certificates_20261130ubuntu0.24.04.1_all.deb /tmp/ca-certificates.deb
+COPY ubuntu-indices.sha256 /tmp/ubuntu-indices.sha256
+RUN dpkg-deb -x /tmp/ca-certificates.deb /tmp/ubuntu-ca \
+    && mkdir -p /etc/ssl/certs \
+    && cat /tmp/ubuntu-ca/usr/share/ca-certificates/mozilla/*.crt >/etc/ssl/certs/ca-certificates.crt \
+    && sed -i '/^Types: deb$/s/$/ deb-src/; s|^URIs:.*$|URIs: https://snapshot.ubuntu.com/ubuntu/20261211T070000Z/|' /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get update \
+    && (cd /tmp; for suite in noble noble-backports noble-updates noble-security; do \
+          ln -s /var/lib/apt/lists/*_dists_"$suite"_InRelease "$suite" || exit 1; \
+        done; sha256sum --strict --check ubuntu-indices.sha256) \
+    && apt-get install -y --no-install-recommends gcc g++ make ninja-build python3 python3-venv git \
+      ca-certificates curl dpkg-dev bzip2 xz-utils pkg-config flex bison libglib2.0-dev \
+      libpixman-1-dev zlib1g-dev libfdt-dev libslirp-dev libpipewire-0.3-dev libusb-1.0-0-dev libseccomp-dev \
+      libepoxy-dev libgbm-dev libdrm-dev meson python3-yaml libcap-ng-dev \
+    && apt-get install -y --no-install-recommends libxkbcommon0 libxkbcommon-x11-0 libxcb1 \
+      libwayland-client0 fonts-dejavu-core python3-wheel

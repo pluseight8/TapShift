@@ -2,7 +2,13 @@
 
 Патч добавляет параметр `fixed-refresh-rate` в миллигерцах. При ненулевом значении выбранный режим становится единственным в EDID. Требуется один выход и тайминг, который можно записать в базовый блок EDID. Нулевое значение сохраняет штатные режимы QEMU. Патч сохраняет лицензионные условия GPLv2 и уведомления об авторских правах в исходниках QEMU. Проверочная программа распространяется по GPL-2.0-or-later. [Лицензия QEMU](https://gitlab.com/qemu-project/qemu/-/blob/v11.1.3/COPYING) · [Патчи Guesthouse](https://github.com/ruxnlabs/guesthouse/tree/c1d158f97f0b7b0e8ee2971209e10a8e4b19e3d7/qemu)
 
-## Сборка для испытаний
+## Сборка для поставки
+
+На Linux x86‑64 с rootless Podman и `zstd` выполните `bash tools/qemu-fixed-refresh/build-release.sh /путь/к/выходу`. Рецепт собирает один бинарник QEMU для подписанного Guesthouse 0.19.1 и сверяет его SHA‑256 с `src/runtime/arm64/qemu-120.sha256`. Ubuntu 24.04 закреплена на снимке `20261211T070000Z`. Podman собирает QEMU без сети, с частным SELinux-контекстом каталога сборки. [Сведения об исходниках](SOURCES.md) · [Документация снимков Ubuntu](https://ubuntu.com/server/docs/how-to/software/snapshot-service/)
+
+Выходной каталог содержит бинарник, `COPYING`, `COPYING.LIB`, `LICENSE` и архив `TapShift-QEMU-120Hz-source.tar.zst` для публикации рядом со сборкой. Если архив уже распакован, передайте его корневой каталог вторым аргументом, чтобы повторно использовать проверенные исходники.
+
+## Сборка для испытаний на Fedora
 
 Рецепт рассчитан на окружение сборки Fedora 45 x86‑64. Для него нужны Bash, GCC для C и C++, Git, curl, Make, Meson, Ninja, Python с pip, setuptools, wheel и PyYAML, pkg-config и пакеты разработки GLib, pixman, zlib, libseccomp, libslirp, libfdt, libusb, liburing, libepoxy, libgbm, libdrm и PipeWire. Для проверки EDID нужен `edid-decode`. `TAPSHIFT_FEDORA_SDK` может указывать на подготовленный префикс Fedora с каталогами `include` и `lib64`. По умолчанию используется `/usr`.
 

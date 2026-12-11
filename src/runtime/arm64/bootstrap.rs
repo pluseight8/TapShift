@@ -1,6 +1,6 @@
 //! Install the signed Linux Android runtime under TapShift's private data directory.
 
-use super::{check_stopped_profiles, clean_command, download, lifecycle};
+use super::{check_stopped_profiles, clean_command, download, lifecycle, qemu};
 use sha2::{Digest, Sha256};
 use std::{
     env,
@@ -137,8 +137,12 @@ fn inspect(path: &Path, complete: bool) -> Result<ManagedTools, String> {
             ));
         }
     }
+    let program = path.join(PROGRAM);
+    if complete && qemu::fixed_qemu()?.is_some() {
+        qemu::verify_fixed_companions(&program.join("qemu/build"))?;
+    }
     Ok(ManagedTools {
-        program: path.join(PROGRAM),
+        program,
         bin: path.join(BIN),
     })
 }

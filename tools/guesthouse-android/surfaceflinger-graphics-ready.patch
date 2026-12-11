@@ -1,0 +1,16 @@
+--- a/services/surfaceflinger/surfaceflinger.rc
++++ b/services/surfaceflinger/surfaceflinger.rc
+@@ -1,7 +1,13 @@
+ service surfaceflinger /system/bin/surfaceflinger
+     class core animation
++    disabled
+     user system
+     group graphics drmrpc readproc
+     capabilities SYS_NICE
+     onrestart restart --only-if-running zygote
+     task_profiles HighPerformance
++
++# The virtio image selects the EGL implementation after class core is started.
++# Start once the selected backend and the common allocator are available.
++on property:ro.hardware.egl=* && property:init.svc.vendor.graphics.allocator.minigbm_upstream=running
++    start surfaceflinger

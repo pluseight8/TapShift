@@ -3,7 +3,8 @@
 use super::{clean_command, lifecycle, read_regular};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, DirBuilder, OpenOptions},
+    env,
+    fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -15,6 +16,9 @@ const LAUNCHER: &str = "tapshift-qemu";
 const CACHE: &str = "qemu-cache";
 const SELECTION: &str = "qemu-launcher";
 const PACKAGE_PREFIX: &str = "guesthouse-";
+const FIXED_REFRESH: &str = "fixed-refresh-120";
+const FIXED_QEMU_SHA256: &str = include_str!("qemu-120.sha256");
+const FIXED_GUESTHOUSE_SHA256: &str = include_str!("qemu-120-guesthouse.sha256");
 const SCRIPT: &[u8] = include_bytes!("qemu.sh");
 
 pub(super) fn select_for_start(profile: &Path, program: &Path) -> Result<PathBuf, String> {
@@ -69,10 +73,62 @@ pub(super) fn bundled(program: &Path) -> bool {
 }
 
 pub(super) fn launcher(root: &Path, program: &Path) -> Result<PathBuf, String> {
-    stage_launcher(root, &program.join("qemu/build"))
+    let fixed = fixed_qemu()?;
+    stage_launcher(root, &program.join("qemu/build"), fixed.as_deref())
 }
 
-fn stage_launcher(root: &Path, source: &Path) -> Result<PathBuf, String> {
+pub(super) fn fixed_qemu() -> Result<Option<PathBuf>, String> {
+    let app = env::current_exe().map_err(storage)?;
+    let Some(prefix) = app.ancestors().nth(2) else {
+        return Ok(None);
+    };
+    let package = prefix.join("lib/tapshift/qemu-120").join(QEMU);
+    match package.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() && metadata.mode() & 0o111 != 0 => Ok(Some(package)),
+        Ok(_) => Err(format!(
+            "Комплект QEMU для 120 Гц повреждён. {}",
+            package.display()
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(storage(error)),
+    }
+}
+
+fn verify_fixed_qemu(path: &Path) -> Result<(), String> {
+    verify_digest(path, FIXED_QEMU_SHA256.trim())
+}
+
+pub(super) fn verify_fixed_companions(build: &Path) -> Result<(), String> {
+    let libraries = fs::read_dir(build.join("lib"))
+        .and_then(|entries| entries.collect::<io::Result<Vec<_>>>())
+        .map_err(storage)?;
+    for pair in FIXED_GUESTHOUSE_SHA256.lines() {
+        let (expected, path) = pair.split_once("  ").expect("pinned Guesthouse checksums");
+        verify_digest(&build.join(path), expected)?;
+    }
+    if libraries.len() + 1 == FIXED_GUESTHOUSE_SHA256.lines().count() {
+        Ok(())
+    } else {
+        Err("Неожиданные библиотеки в комплекте Guesthouse для 120 Гц.".into())
+    }
+}
+
+fn verify_digest(path: &Path, expected: &str) -> Result<(), String> {
+    let mut digest = Sha256::new();
+    if path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+        && io::copy(&mut File::open(path).map_err(storage)?, &mut digest).is_ok()
+        && format!("{:x}", digest.finalize()) == expected
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "Файл среды для 120 Гц не прошёл проверку SHA-256. {}",
+            path.display()
+        ))
+    }
+}
+
+fn stage_launcher(root: &Path, source: &Path, fixed: Option<&Path>) -> Result<PathBuf, String> {
     if !executable(&source.join(QEMU)) || !executable(&source.join(RENDERER)) {
         return Err(format!(
             "Установите официальный пакет Guesthouse со встроенными QEMU и virglrenderer. Не найдена поставка в {}.",
@@ -80,7 +136,7 @@ fn stage_launcher(root: &Path, source: &Path) -> Result<PathBuf, String> {
         ));
     }
     let source = source.canonicalize().map_err(storage)?;
-    let key = package_key(&source).map_err(storage)?;
+    let key = package_key(&source, fixed.is_some()).map_err(storage)?;
     let cache = root.join(CACHE);
     DirBuilder::new()
         .mode(0o700)
@@ -111,9 +167,17 @@ fn stage_launcher(root: &Path, source: &Path) -> Result<PathBuf, String> {
             ));
         }
         if !build.symlink_metadata().is_ok_and(|meta| meta.is_dir())
-            || package_key(&source).map_err(storage)? != key
+            || package_key(&source, fixed.is_some()).map_err(storage)? != key
         {
             return Err("Guesthouse обновился во время подготовки QEMU. Повторите запуск.".into());
+        }
+        if let Some(fixed) = fixed {
+            let qemu = build.join(QEMU);
+            fs::remove_file(&qemu).map_err(storage)?;
+            fs::copy(fixed, &qemu).map_err(storage)?;
+            verify_fixed_qemu(&qemu)?;
+            verify_fixed_companions(&build)?;
+            File::create_new(build.join(FIXED_REFRESH)).map_err(storage)?;
         }
         check_pat_option(&build.join(QEMU))?;
         OpenOptions::new()
@@ -132,6 +196,12 @@ fn stage_launcher(root: &Path, source: &Path) -> Result<PathBuf, String> {
     private_directory(&target)?;
     let build = target.join("build");
     let wrapper = build.join(LAUNCHER);
+    let refresh_marker = build.join(FIXED_REFRESH).symlink_metadata();
+    let correct_refresh = if fixed.is_some() {
+        refresh_marker.is_ok_and(|meta| meta.is_file() && meta.len() == 0)
+    } else {
+        refresh_marker.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    };
     if !build.symlink_metadata().is_ok_and(|meta| meta.is_dir())
         || !wrapper
             .symlink_metadata()
@@ -140,11 +210,16 @@ fn stage_launcher(root: &Path, source: &Path) -> Result<PathBuf, String> {
         || !executable(&wrapper)
         || !executable(&build.join(QEMU))
         || !executable(&build.join(RENDERER))
+        || !correct_refresh
     {
         return Err(format!(
             "Копия QEMU повреждена. Каталог {}.",
             target.display()
         ));
+    }
+    if fixed.is_some() {
+        verify_fixed_qemu(&build.join(QEMU))?;
+        verify_fixed_companions(&build)?;
     }
     Ok(wrapper)
 }
@@ -166,11 +241,14 @@ fn private_directory(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn package_key(source: &Path) -> io::Result<String> {
+fn package_key(source: &Path, fixed: bool) -> io::Result<String> {
     let source = source.canonicalize()?;
     let mut digest = Sha256::new();
     digest.update(source.as_os_str().as_encoded_bytes());
     digest.update(SCRIPT);
+    if fixed {
+        digest.update(FIXED_QEMU_SHA256);
+    }
     record_package(&source, &source, &mut digest)?;
     Ok(format!("{PACKAGE_PREFIX}{:x}", digest.finalize()))
 }
@@ -294,8 +372,8 @@ mod tests {
         );
         write_program(&source.join(RENDERER), b"#!/bin/sh\n");
         let root = dir.path().join("data with spaces");
-        let wrapper = stage_launcher(&root, &source).unwrap();
-        assert_eq!(wrapper, stage_launcher(&root, &source).unwrap());
+        let wrapper = stage_launcher(&root, &source, None).unwrap();
+        assert_eq!(wrapper, stage_launcher(&root, &source, None).unwrap());
         let command = |args: &[&str]| {
             let output = std::process::Command::new(&wrapper)
                 .args(args)
@@ -328,8 +406,15 @@ mod tests {
             ]),
             "-machine\nq35,accel=kvm\n-accel\nkvm,honor-guest-pat=on\n"
         );
+        let marker = wrapper.parent().unwrap().join(FIXED_REFRESH);
+        fs::File::create_new(&marker).unwrap();
+        assert_eq!(
+            command(&["-machine", "q35,accel=kvm"]),
+            "-machine\nq35\n-accel\nkvm,honor-guest-pat=auto\n-global\nvirtio-vga-gl.xres=1920\n-global\nvirtio-vga-gl.yres=1080\n-global\nvirtio-vga-gl.fixed-refresh-rate=120000\n"
+        );
+        fs::remove_file(marker).unwrap();
         fs::write(source.join("new-package-file"), b"new release").unwrap();
-        assert_ne!(wrapper, stage_launcher(&root, &source).unwrap());
+        assert_ne!(wrapper, stage_launcher(&root, &source, None).unwrap());
         assert!(wrapper.is_file());
     }
 }

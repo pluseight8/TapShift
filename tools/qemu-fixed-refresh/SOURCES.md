@@ -1,0 +1,18 @@
+# TapShift QEMU 120 Гц
+
+Соответствующие исходники бинарника `qemu-system-x86_64` для дополнительной сборки TapShift. Бинарник рассчитан на Linux x86‑64 и использует рендерер, прошивку и библиотеки из подписанного Guesthouse 0.19.1. Исходники и изменения QEMU распространяются на условиях GPLv2 с сохранением лицензий отдельных файлов. [Лицензия QEMU](https://gitlab.com/qemu-project/qemu/-/blob/v11.1.3/COPYING) · [Рецепт Guesthouse 0.19.1](https://github.com/ruxnlabs/guesthouse/blob/c1d158f97f0b7b0e8ee2971209e10a8e4b19e3d7/packaging/build-release.sh)
+
+- `upstream/qemu.tar.xz` — релиз QEMU 11.1.3 с исходниками прошивок.
+- `upstream/ruxn/` — патчи и сценарий сборки Guesthouse из коммита `c1d158f97f0b7b0e8ee2971209e10a8e4b19e3d7`.
+- `upstream/virglrenderer.tar` — исходники virglrenderer 1.3.0 из коммита `ca50e008863837e094747a69974dde3ae148aeaa`.
+- `libraries/` — точные исходные пакеты динамических библиотек Ubuntu из `LIBRARIES.txt` с их комплектами `.dsc`. Исходники пакетов содержат инструкции Debian в `debian/rules` и сведения о лицензиях в `debian/copyright`.
+- `recipe/` — патч TapShift, параметры среды сборки и проверяемые контрольные суммы.
+
+Корневой каталог архива содержит `COPYING`, `COPYING.LIB` и `LICENSE` из релиза QEMU. Окружение сборки закреплено на подписанном снимке Ubuntu `20261211T070000Z`. [Снимки Ubuntu](https://ubuntu.com/server/docs/how-to/software/snapshot-service/) · [Проверка подписей архива Ubuntu](https://documentation.ubuntu.com/security/software-integrity/archive-verification/)
+
+Чтобы проверить архив и повторить сборку, выполните команды из его распакованного корневого каталога. Нужны Linux x86‑64, rootless Podman и `zstd`.
+
+```bash
+sha256sum --strict --check SHA256SUMS
+bash recipe/build-release.sh ./out
+```
