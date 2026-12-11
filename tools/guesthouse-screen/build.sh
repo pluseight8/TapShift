@@ -33,6 +33,7 @@ tar -xzf "$archive" -C "$source" --strip-components=1
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
     git -C "$source" apply "$recipe/android-super.patch" "$recipe/wayland-shm.patch"
     git -C "$source" apply "$recipe/qemu-dmabuf.patch"
+    git -C "$source" apply "$recipe/android-touch.patch"
 )
 test -f "$source/linux/screen/src/frames/gpu_copy.rs"
 
@@ -44,6 +45,8 @@ export CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_INCREMENTAL=0
     cargo test --locked --release --jobs 4 --target-dir "$work/target" -p guesthouse-screen --lib -- android_ignores_both_super_keys
     cargo test --locked --release --jobs 4 --target-dir "$work/target" -p guesthouse-screen --lib -- frames::dbus_frames::tests
     cargo test --locked --release --jobs 4 --target-dir "$work/target" -p guesthouse-screen --lib -- frames::gpu_copy::tests
+    cargo test --locked --release --jobs 4 --target-dir "$work/target" -p guesthouse-app-core --lib -- input::tests
+    cargo test --locked --release --jobs 4 --target-dir "$work/target" -p guesthouse-screen --lib -- wayland::input::tests
     cargo vendor --locked vendor-crates >> .cargo/config.toml
     cargo metadata --offline --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu >/dev/null
 )

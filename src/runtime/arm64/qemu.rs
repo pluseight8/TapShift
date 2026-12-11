@@ -467,6 +467,25 @@ mod tests {
             ]),
             "-machine\nq35,accel=kvm\n-accel\nkvm,honor-guest-pat=on\n"
         );
+        assert_eq!(
+            command(&[
+                "-machine",
+                "q35,accel=kvm",
+                "-vga",
+                "virtio",
+                "-device",
+                "virtconsole,chardev=android-shell",
+                "-device",
+                "usb-tablet,bus=xhci.0",
+            ]),
+            concat!(
+                "-machine\nq35\n-accel\nkvm,honor-guest-pat=auto\n",
+                "-vga\nnone\n-device\nvirtio-vga-gl,id=tapshift-display\n",
+                "-device\nvirtconsole,chardev=android-shell\n",
+                "-device\nusb-tablet,bus=xhci.0\n",
+                "-device\nvirtio-multitouch-pci,id=tapshift-touch,display=tapshift-display,head=0\n",
+            )
+        );
         let marker = wrapper.parent().unwrap().join(FIXED_REFRESH);
         fs::File::create_new(&marker).unwrap();
         assert_eq!(

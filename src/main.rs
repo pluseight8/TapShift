@@ -28,6 +28,7 @@ tapshift pc setup          Подготовить Android с Google Apps чер�
 tapshift pc check-arm64    Выполнить ARM64-пробу в активной сессии Waydroid
 tapshift pc arm64 prepare  Подготовить отдельный профиль Android 17
 tapshift pc arm64 start    Запустить Android 17 и открыть его окно
+tapshift pc arm64 start --touch  Использовать левую кнопку мыши как касание Android
 tapshift pc arm64 start --headless  Дождаться загрузки Android 17 без окна
 tapshift pc arm64 status   Состояние отдельного профиля Android 17
 tapshift pc arm64 stop     Остановить отдельный профиль Android 17
@@ -69,7 +70,7 @@ fn main() -> ExitCode {
                 && arm64 == "arm64"
                 && (action == "restore"
                     || action == "stop"
-                    || (action == "start" && detail == "--headless")) =>
+                    || (action == "start" && (detail == "--headless" || detail == "--touch"))) =>
         {
             detail
                 .to_str()

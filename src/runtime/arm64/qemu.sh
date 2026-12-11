@@ -5,6 +5,38 @@ qemu="${0%/*}/qemu-system-x86_64"
 
 # Guesthouse identifies its VM by the configured executable's argv[0].
 launch() {
+    android=0
+    for argument do
+        if [ "$argument" = virtconsole,chardev=android-shell ]; then
+            android=1
+            break
+        fi
+    done
+    if [ "$android" -eq 1 ]; then
+        # Route QMP touch events to the Android display independently of the USB tablet.
+        original_count=$#
+        vga=0
+        touch=0
+        while [ "$original_count" -gt 0 ]; do
+            argument=$1
+            shift
+            original_count=$((original_count - 1))
+            if [ "$vga" -eq 1 ] && [ "$argument" = virtio ]; then
+                set -- "$@" none -device virtio-vga-gl,id=tapshift-display
+                touch=1
+            else
+                set -- "$@" "$argument"
+            fi
+            if [ "$argument" = -vga ]; then
+                vga=1
+            else
+                vga=0
+            fi
+        done
+        if [ "$touch" -eq 1 ]; then
+            set -- "$@" -device virtio-multitouch-pci,id=tapshift-touch,display=tapshift-display,head=0
+        fi
+    fi
     if [ -f "${0%/*}/fixed-refresh-120" ]; then
         set -- "$@" \
             -global virtio-vga-gl.xres=1920 \

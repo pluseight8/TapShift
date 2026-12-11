@@ -1,0 +1,711 @@
+diff --git a/linux/app-core/src/input.rs b/linux/app-core/src/input.rs
+index 76a87f3..2711919 100644
+--- a/linux/app-core/src/input.rs
++++ b/linux/app-core/src/input.rs
+@@ -24,7 +24,12 @@ pub const MOUSE: &str = "QEMU HID Mouse";
+ /// The range of the tablet's axes.
+ pub const TABLET_RANGE: i64 = 32767;
+ const MOST_UNSENT: usize = 1 << 20;
+-const GREETING: &[u8] = b"{\"execute\":\"qmp_capabilities\"}\n{\"execute\":\"query-mice\",\"id\":\"mice\"}\n";
++const GREETING: &[u8] = b"{\"execute\":\"qmp_capabilities\"}\n\
++    {\"execute\":\"qom-list\",\"arguments\":{\"path\":\"/machine/peripheral\"},\"id\":\"peripherals\"}\n\
++    {\"execute\":\"query-mice\",\"id\":\"mice\"}\n";
++const TOUCH_DISPLAY: &str = "tapshift-display";
++const TOUCH_DEVICE: &str = "tapshift-touch";
++const PERIPHERALS_REPLY: &str = "peripherals";
+ const MICE_REPLY: &str = "mice";
+ const RESET_EVENT: &str = "RESET";
+ /// Linux key codes are the PC scan code for the main block. These are the ones that differ.
+@@ -53,10 +58,18 @@ const EXTENDED_KEYS: [(u32, u32); 18] = [
+ struct Shared {
+     answered: AtomicBool,
+     gone: AtomicBool,
++    touch: AtomicBool,
+     resets: AtomicU32,
+     mice: Mutex<Option<HashMap<String, u64>>>,
+ }
+ 
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum TouchPhase {
++    Begin,
++    Move,
++    End,
++}
++
+ pub struct Guest {
+     stream: UnixStream,
+     unsent: Vec<u8>,
+@@ -98,23 +111,30 @@ impl Guest {
+         self.mouse_index(MOUSE).is_some()
+     }
+ 
++    /// The Android VM plan assigns these two QOM devices a private touch route on head zero.
++    pub fn supports_touch(&self) -> bool {
++        self.alive() && self.shared.touch.load(Ordering::Relaxed)
++    }
++
+     fn mouse_index(&self, name: &str) -> Option<u64> {
+         let mice = self.shared.mice.lock().ok()?;
+-        let mice = mice.as_ref()?;
+-        mice.contains_key(MOUSE).then(|| mice.get(name).copied())?
++        mice.as_ref()?.get(name).copied()
+     }
+ 
+     fn send(&mut self, events: Value) {
+         self.execute("input-send-event", json!({"events": events}));
+     }
+ 
+-    fn execute(&mut self, command: &str, arguments: Value) {
+-        if self.shared.answered.load(Ordering::Relaxed) && self.unsent.len() < MOST_UNSENT {
++    fn execute(&mut self, command: &str, arguments: Value) -> bool {
++        let accepted =
++            self.shared.answered.load(Ordering::Relaxed) && self.alive() && self.unsent.len() < MOST_UNSENT;
++        if accepted {
+             let message = json!({"execute": command, "arguments": arguments});
+             self.unsent.extend(guesthouse_basics::json_text::compact(&message).bytes());
+             self.unsent.push(b'\n');
+         }
+         self.flush();
++        accepted && self.alive()
+     }
+ 
+     /// Sends what is waiting, as far as it can go without waiting.
+@@ -123,11 +143,45 @@ impl Guest {
+             Ok(sent) => {
+                 self.unsent.drain(..sent);
+             }
+-            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+-            Err(_) => self.unsent.clear(),
++            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
++            Err(_) => {
++                self.unsent.clear();
++                self.shared.gone.store(true, Ordering::Relaxed);
++            }
+         }
+     }
+ 
++    /// Queues a single contact frame, with coordinates in the same range as the tablet's axes.
++    /// QEMU's device argument selects a display. Only the touchscreen is bound to this display:
++    /// its BTN_TOUCH and slot events must reach the same evdev device and share one SYN_REPORT.
++    pub fn touch(&mut self, phase: TouchPhase, x: i64, y: i64) -> bool {
++        if !self.supports_touch() {
++            return false;
++        }
++        let mtt = |kind: &str, tracking_id: i32, axis: &str, value: i64| {
++            json!({"type": "mtt", "data": {
++                "type": kind, "slot": 0, "tracking-id": tracking_id, "axis": axis, "value": value,
++            }})
++        };
++        let contact = |down: bool| json!({"type": "btn", "data": {"button": "touch", "down": down}});
++        let mut events = Vec::new();
++        if phase == TouchPhase::End {
++            events.push(contact(false));
++            events.push(mtt("end", -1, "x", 0));
++        } else {
++            let kind = if phase == TouchPhase::Begin {
++                events.push(contact(true));
++                "begin"
++            } else {
++                "update"
++            };
++            events.push(mtt(kind, 0, "x", 0));
++            events.push(mtt("data", 0, "x", x.clamp(0, TABLET_RANGE)));
++            events.push(mtt("data", 0, "y", y.clamp(0, TABLET_RANGE)));
++        }
++        self.execute("input-send-event", json!({"device": TOUCH_DISPLAY, "head": 0, "events": events}))
++    }
++
+     pub fn move_to(&mut self, x: i64, y: i64) {
+         self.send(json!([
+             {"type": "abs", "data": {"axis": "x", "value": x}},
+@@ -144,8 +198,7 @@ impl Guest {
+ 
+     /// Picks the device that gets buttons and the wheel: the first in QEMU's list that takes them.
+     /// Motion goes by kind, absolute to the tablet and relative to the mouse. A button on the tablet
+-    /// would also put the guest's cursor back where the tablet last left it. A VM with no mouse is
+-    /// left as it is.
++    /// would also put the guest's cursor back where the tablet last left it.
+     pub fn point_with(&mut self, name: &str) {
+         if let Some(index) = self.mouse_index(name) {
+             self.execute("human-monitor-command", json!({"command-line": format!("mouse_set {index}")}));
+@@ -180,7 +233,7 @@ fn send_without_waiting(stream: &UnixStream, data: &[u8]) -> io::Result<usize> {
+     net::send(stream, data, SendFlags::DONTWAIT | SendFlags::NOSIGNAL).map_err(io::Error::from)
+ }
+ 
+-/// Takes in QEMU's replies. Only the list of mice matters, and it comes first, and the guest's resets.
++/// Takes in the input-device handshake, then the guest's reset notifications.
+ fn drain(stream: UnixStream, shared: &Shared) {
+     let mut reader = BufReader::new(stream);
+     while let Ok(Some(line)) = read_capped_line(&mut reader, crate::monitor::LONGEST_LINE) {
+@@ -189,6 +242,18 @@ fn drain(stream: UnixStream, shared: &Shared) {
+         if reply["event"] == RESET_EVENT {
+             shared.resets.fetch_add(1, Ordering::Relaxed);
+         }
++        if reply["id"] == PERIPHERALS_REPLY {
++            let has = |id: &str, kind: &str| {
++                reply["return"].as_array().is_some_and(|children| {
++                    children.iter().any(|child| child["name"] == id && child["type"] == kind)
++                })
++            };
++            shared.touch.store(
++                has(TOUCH_DEVICE, "child<virtio-multitouch-pci>")
++                    && has(TOUCH_DISPLAY, "child<virtio-vga-gl>"),
++                Ordering::Relaxed,
++            );
++        }
+         if reply["id"] == MICE_REPLY {
+             let list = reply["return"].as_array().cloned().unwrap_or_default();
+             let named = list
+@@ -213,7 +278,7 @@ mod tests {
+     use std::time::{Duration, Instant};
+ 
+     /// Answers as QEMU's input socket does, and passes on what it's sent.
+-    fn fake_qemu(path: &Path, mice: Value) -> mpsc::Receiver<Value> {
++    fn fake_qemu(path: &Path, mice: Value, peripherals: Value) -> mpsc::Receiver<Value> {
+         let listener = UnixListener::bind(path).unwrap();
+         let (sender, commands) = mpsc::channel();
+         thread::spawn(move || {
+@@ -223,6 +288,8 @@ mod tests {
+                 let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                 let reply = if request["id"] == "mice" {
+                     json!({"return": mice, "id": "mice"})
++                } else if request["id"] == PERIPHERALS_REPLY {
++                    json!({"return": peripherals, "id": PERIPHERALS_REPLY})
+                 } else {
+                     json!({"return": {}})
+                 };
+@@ -247,19 +314,26 @@ mod tests {
+         commands.recv_timeout(Duration::from_secs(5)).unwrap()
+     }
+ 
++    fn read_handshake(commands: &mpsc::Receiver<Value>) {
++        assert_eq!(next(commands)["execute"], "qmp_capabilities");
++        let peripherals = next(commands);
++        assert_eq!(peripherals["execute"], "qom-list");
++        assert_eq!(peripherals["arguments"]["path"], "/machine/peripheral");
++        assert_eq!(next(commands)["execute"], "query-mice");
++    }
++
+     #[test]
+     fn capture_moves_the_buttons_to_the_mouse_and_back() {
+         let scratch = Scratch::new();
+         let path = scratch.path("both.sock");
+         let both = json!([{"name": "QEMU PS/2 Mouse", "index": 2}, {"name": TABLET, "index": 3}, {"name": MOUSE, "index": 4}]);
+-        let commands = fake_qemu(&path, both);
++        let commands = fake_qemu(&path, both, json!([]));
+         let mut guest = Guest::connect(&path).unwrap();
+         wait_for(|| guest.has_mouse());
+         guest.point_with(MOUSE);
+         guest.nudge(3, -2);
+         guest.point_with(TABLET);
+-        assert_eq!(next(&commands)["execute"], "qmp_capabilities");
+-        assert_eq!(next(&commands)["execute"], "query-mice");
++        read_handshake(&commands);
+         assert_eq!(next(&commands)["arguments"]["command-line"], "mouse_set 4");
+         let events = next(&commands);
+         assert_eq!(events["arguments"]["events"][0]["data"], json!({"axis": "x", "value": 3}));
+@@ -268,32 +342,85 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn a_vm_with_no_mouse_is_left_as_it_is() {
++    fn a_tablet_can_receive_buttons_without_a_relative_mouse() {
+         let scratch = Scratch::new();
+         let path = scratch.path("tablet.sock");
+-        let commands =
+-            fake_qemu(&path, json!([{"name": "QEMU PS/2 Mouse", "index": 2}, {"name": TABLET, "index": 3}]));
++        let commands = fake_qemu(
++            &path,
++            json!([{"name": "QEMU PS/2 Mouse", "index": 2}, {"name": TABLET, "index": 3}]),
++            json!([
++                {"name": TOUCH_DEVICE, "type": "child<usb-tablet>"},
++                {"name": "another-touch", "type": "child<virtio-multitouch-pci>"},
++                {"name": TOUCH_DISPLAY, "type": "child<virtio-vga-gl>"},
++            ]),
++        );
+         let mut guest = Guest::connect(&path).unwrap();
+         wait_for(|| guest.knows_mice());
+         assert!(!guest.has_mouse());
++        assert!(!guest.supports_touch());
++        assert!(!guest.touch(TouchPhase::Begin, 1, 2));
+         guest.point_with(TABLET);
+         guest.move_to(1, 2);
+-        next(&commands);
+-        next(&commands);
++        read_handshake(&commands);
++        assert_eq!(next(&commands)["arguments"]["command-line"], "mouse_set 3");
+         assert_eq!(next(&commands)["execute"], "input-send-event");
+     }
+ 
++    #[test]
++    fn single_contact_sends_one_frame_per_phase_to_the_touch_display() {
++        let scratch = Scratch::new();
++        let path = scratch.path("touch.sock");
++        let devices = json!([
++            {"name": TOUCH_DEVICE, "type": "child<virtio-multitouch-pci>"},
++            {"name": TOUCH_DISPLAY, "type": "child<virtio-vga-gl>"},
++        ]);
++        let commands = fake_qemu(&path, json!([]), devices);
++        let mut guest = Guest::connect(&path).unwrap();
++        wait_for(|| guest.knows_mice());
++        assert!(guest.supports_touch());
++        assert!(guest.touch(TouchPhase::Begin, -10, TABLET_RANGE + 1));
++        assert!(guest.touch(TouchPhase::Move, 100, 200));
++        assert!(guest.touch(TouchPhase::End, 100, 200));
++        read_handshake(&commands);
++        let frame = || {
++            let request = next(&commands);
++            assert_eq!(request["execute"], "input-send-event");
++            assert_eq!(request["arguments"]["device"], TOUCH_DISPLAY);
++            assert_eq!(request["arguments"]["head"], 0);
++            request["arguments"]["events"].clone()
++        };
++        let mtt = |kind, id, axis, value| {
++            json!({"type": "mtt", "data": {
++                "type": kind, "slot": 0, "tracking-id": id, "axis": axis, "value": value,
++            }})
++        };
++        let contact = |down| json!({"type": "btn", "data": {"button": "touch", "down": down}});
++        assert_eq!(
++            frame(),
++            json!([
++                contact(true),
++                mtt("begin", 0, "x", 0),
++                mtt("data", 0, "x", 0),
++                mtt("data", 0, "y", TABLET_RANGE)
++            ])
++        );
++        assert_eq!(
++            frame(),
++            json!([mtt("update", 0, "x", 0), mtt("data", 0, "x", 100), mtt("data", 0, "y", 200)])
++        );
++        assert_eq!(frame(), json!([contact(false), mtt("end", -1, "x", 0)]));
++    }
++
+     #[test]
+     fn extended_keys_get_their_scan_codes() {
+         let scratch = Scratch::new();
+         let path = scratch.path("keys.sock");
+-        let commands = fake_qemu(&path, json!([]));
++        let commands = fake_qemu(&path, json!([]), json!([]));
+         let mut guest = Guest::connect(&path).unwrap();
+         wait_for(|| guest.knows_mice());
+         guest.key(103, true);
+         guest.key(30, false);
+-        next(&commands);
+-        next(&commands);
++        read_handshake(&commands);
+         assert_eq!(next(&commands)["arguments"]["events"][0]["data"]["key"]["data"], 0xC8);
+         assert_eq!(next(&commands)["arguments"]["events"][0]["data"]["key"]["data"], 30);
+     }
+diff --git a/linux/screen/src/session/mod.rs b/linux/screen/src/session/mod.rs
+index d354d54..78c4f20 100644
+--- a/linux/screen/src/session/mod.rs
++++ b/linux/screen/src/session/mod.rs
+@@ -24,7 +24,7 @@ use guesthouse_app_core::context::Context;
+ use guesthouse_app_core::forwarded_input::ForwardedInput;
+ use guesthouse_app_core::gpu_sample::{SAMPLE_INTERVAL, Sampler};
+ use guesthouse_app_core::host_sensors::{HostSensors, sensors_file};
+-use guesthouse_app_core::input::{Guest, INPUT_SOCKET, MOUSE, TABLET, TABLET_RANGE};
++use guesthouse_app_core::input::{Guest, INPUT_SOCKET, MOUSE, TABLET, TABLET_RANGE, TouchPhase};
+ use guesthouse_app_core::library::save_thumbnail;
+ use guesthouse_app_core::log::write_log;
+ use guesthouse_app_core::machine::{Kind, Machine};
+@@ -133,6 +133,9 @@ pub struct ScreenSession {
+     qemu_gpu_disabled: bool,
+     pub guest_input: Option<Guest>,
+     pub guest_tablet_primed: bool,
++    android_touch: bool,
++    touch_down: bool,
++    input_release_pending: bool,
+     pub forwarded_input: Option<ForwardedInput>,
+     pub keys_down: BTreeSet<u32>,
+     pub buttons_down: BTreeSet<&'static str>,
+@@ -195,11 +198,17 @@ impl ScreenSession {
+         }
+         let route = FrameRoute::of(&machine);
+         let direct_frames = machine.direct_frames();
++        let android_touch =
++            machine.android() && std::env::var_os("TAPSHIFT_ANDROID_TOUCH").is_some_and(|value| value == "1");
+         let guest_card_pci = machine_card(&context, &machine);
+         let mem = machine.has_gpu() && memory_frames(&context, &machine);
+         let buttons = theme::pill_buttons(button_layout.as_deref(), false);
+         let mut bar = BarState::new(machine.name.clone(), machine.overlay, machine.bar_hides(), buttons);
+-        bar.hint = format!("{CAPTURE_KEYS} captures mouse · {FULLSCREEN_KEYS} fullscreen");
++        bar.hint = if android_touch {
++            format!("Left mouse button touches Android · {FULLSCREEN_KEYS} fullscreen")
++        } else {
++            format!("{CAPTURE_KEYS} captures mouse · {FULLSCREEN_KEYS} fullscreen")
++        };
+         let overlay_sampler = machine.overlay.then(|| {
+             let path = sensors_file(&context, &machine);
+             Sampler::start(Box::new(move || HostSensors::open_at(&path)), SAMPLE_INTERVAL)
+@@ -243,6 +252,9 @@ impl ScreenSession {
+             qemu_gpu_disabled: false,
+             guest_input: None,
+             guest_tablet_primed: false,
++            android_touch,
++            touch_down: false,
++            input_release_pending: false,
+             forwarded_input: None,
+             keys_down: BTreeSet::new(),
+             buttons_down: BTreeSet::new(),
+@@ -313,6 +325,8 @@ impl ScreenSession {
+         if self.guest_input.as_ref().is_some_and(|g| !g.alive()) {
+             self.guest_input = None;
+             self.guest_tablet_primed = false;
++            self.input_release_pending = true;
++            self.clear_pointer_motion();
+         }
+         if self.guest_input.is_none()
+             && let Ok(guest) = Guest::connect(&self.run_folder.join(INPUT_SOCKET))
+@@ -320,6 +334,9 @@ impl ScreenSession {
+             self.guest_input = Some(guest);
+             self.guest_tablet_primed = false;
+         }
++        if self.input_release_pending && self.guest_input.as_ref().is_some_and(Guest::knows_mice) {
++            self.release_all_input();
++        }
+         if !self.guest_tablet_primed
+             && !self.capture.held()
+             && let Some(guest) = self.guest_input.as_mut()
+@@ -328,6 +345,11 @@ impl ScreenSession {
+             guest.point_with(TABLET);
+             guest.flush();
+             self.guest_tablet_primed = true;
++            if self.android_touch && !guest.supports_touch() {
++                self.bar.hint =
++                    "Touch unavailable. Stop and restart Android to add its virtual touchscreen.".into();
++                let _ = write_log(&self.context, "input: Android virtual touchscreen is absent");
++            }
+         }
+         if self.route == FrameRoute::Forwarded {
+             if self.forwarded_input.as_ref().is_some_and(|f| !f.alive()) {
+@@ -466,7 +488,9 @@ impl ScreenSession {
+             self.bench.record_input_to_send(t0.elapsed());
+             return;
+         }
+-        if let Some(guest) = self.guest_input.as_mut()
++        if !self.input_release_pending
++            && let Some(guest) = self.guest_input.as_mut()
++            && guest.knows_mice()
+             && (down || self.keys_down.contains(&evdev_code))
+         {
+             guest.key(evdev_code, down);
+@@ -533,7 +557,7 @@ impl ScreenSession {
+         let Some(guest) = self.guest_input.as_mut() else {
+             return;
+         };
+-        if !guest.knows_mice() {
++        if self.input_release_pending || !guest.knows_mice() {
+             return;
+         }
+         self.pending_abs = None;
+@@ -543,9 +567,16 @@ impl ScreenSession {
+         }
+         if self.last_pointer != Some(pos) {
+             let t0 = Instant::now();
++            if self.touch_down {
++                if !guest.touch(TouchPhase::Move, pos.0, pos.1) {
++                    self.pending_abs = Some(pos);
++                    return;
++                }
++            } else {
++                guest.move_to(pos.0, pos.1);
++            }
+             self.last_pointer = Some(pos);
+             self.last_abs_sent = Some(t0);
+-            guest.move_to(pos.0, pos.1);
+             guest.flush();
+             self.bench.record_input_to_send(t0.elapsed());
+         }
+@@ -576,6 +607,7 @@ impl ScreenSession {
+         let (dx, dy) = std::mem::take(&mut self.pending_rel);
+         if (dx != 0 || dy != 0)
+             && self.capture.held()
++            && !self.input_release_pending
+             && let Some(guest) = self.guest_input.as_mut()
+         {
+             let t0 = Instant::now();
+@@ -597,14 +629,38 @@ impl ScreenSession {
+             self.bench.record_input_to_send(t0.elapsed());
+             return;
+         }
+-        if let Some(guest) = self.guest_input.as_mut() {
+-            guest.button(name, down);
+-            guest.flush();
+-            if down {
+-                self.buttons_down.insert(name);
++        if self.input_release_pending {
++            return;
++        }
++        if let Some(guest) = self.guest_input.as_mut().filter(|guest| guest.knows_mice()) {
++            if name == "left" && self.touch_down {
++                if !down {
++                    let (x, y) = self.last_pointer.unwrap_or_default();
++                    if guest.touch(TouchPhase::End, x, y) {
++                        self.touch_down = false;
++                    } else {
++                        self.input_release_pending = true;
++                    }
++                }
++                return;
++            }
++            if down == self.buttons_down.contains(name) {
++                return;
++            }
++            if name == "left" && down && self.android_touch && !self.capture.held() && guest.supports_touch()
++            {
++                if let Some((x, y)) = self.last_pointer {
++                    self.touch_down = guest.touch(TouchPhase::Begin, x, y);
++                }
+             } else {
+-                self.buttons_down.remove(name);
++                guest.button(name, down);
++                if down {
++                    self.buttons_down.insert(name);
++                } else {
++                    self.buttons_down.remove(name);
++                }
+             }
++            guest.flush();
+             self.bench.record_input_to_send(t0.elapsed());
+         }
+     }
+@@ -623,7 +679,9 @@ impl ScreenSession {
+             fwd.scroll(steps);
+             return;
+         }
+-        if let Some(guest) = self.guest_input.as_mut() {
++        if !self.input_release_pending
++            && let Some(guest) = self.guest_input.as_mut().filter(|guest| guest.knows_mice())
++        {
+             let name = if steps > 0 { "wheel-down" } else { "wheel-up" };
+             for _ in 0..steps.unsigned_abs() {
+                 guest.button(name, true);
+@@ -634,25 +692,45 @@ impl ScreenSession {
+     }
+ 
+     pub fn release_all_input(&mut self) {
+-        if let Some(guest) = self.guest_input.as_mut() {
+-            for &code in &self.keys_down {
++        if let Some(guest) = self.guest_input.as_mut().filter(|guest| guest.knows_mice()) {
++            for code in std::mem::take(&mut self.keys_down) {
+                 guest.key(code, false);
+             }
+-            for &btn in &self.buttons_down {
+-                guest.button(btn, false);
++            self.release_pointer_buttons();
++        }
++        self.input_release_pending =
++            !self.keys_down.is_empty() || !self.buttons_down.is_empty() || self.touch_down;
++        self.clear_pointer_motion();
++    }
++
++    fn release_pointer_buttons(&mut self) {
++        if let Some(guest) = self.guest_input.as_mut().filter(|guest| guest.knows_mice()) {
++            for button in std::mem::take(&mut self.buttons_down) {
++                guest.button(button, false);
++            }
++            if self.touch_down {
++                let (x, y) = self.last_pointer.unwrap_or_default();
++                self.touch_down = guest.supports_touch() && !guest.touch(TouchPhase::End, x, y);
++                self.input_release_pending |= self.touch_down;
+             }
+             guest.flush();
+         }
+-        self.keys_down.clear();
+-        self.buttons_down.clear();
++    }
++
++    fn clear_pointer_motion(&mut self) {
++        self.pending_abs = None;
++        self.last_pointer = None;
++        self.last_abs_sent = None;
++        self.pending_rel = (0, 0);
++        self.last_rel_sent = None;
++        self.wheel_rest = 0.0;
+     }
+ 
+     pub fn apply_capture_step(&mut self, step: Step) {
+         match step {
+             Step::Enter => {
+-                self.pending_abs = None;
+-                self.pending_rel = (0, 0);
+-                self.last_rel_sent = None;
++                self.release_pointer_buttons();
++                self.clear_pointer_motion();
+                 if let Some(guest) = self.guest_input.as_mut() {
+                     guest.point_with(MOUSE);
+                 }
+@@ -660,8 +738,8 @@ impl ScreenSession {
+                 self.bar.hint = format!("Mouse captured · {CAPTURE_KEYS} releases");
+             }
+             Step::Leave { had_mouse } => {
+-                self.pending_rel = (0, 0);
+-                self.last_rel_sent = None;
++                self.release_pointer_buttons();
++                self.clear_pointer_motion();
+                 if had_mouse && let Some(guest) = self.guest_input.as_mut() {
+                     guest.point_with(TABLET);
+                 }
+diff --git a/linux/screen/src/wayland/actions.rs b/linux/screen/src/wayland/actions.rs
+index cfbdcf6..55df57a 100644
+--- a/linux/screen/src/wayland/actions.rs
++++ b/linux/screen/src/wayland/actions.rs
+@@ -190,22 +190,35 @@ impl WaylandScreen {
+         }
+     }
+ 
++    fn request_pointer_lock(&mut self, qh: &QueueHandle<Self>) -> Result<(), &'static str> {
++        let Some(guest) = self.session.guest_input.as_ref().filter(|g| g.alive() && g.knows_mice()) else {
++            return Err("Guest input is starting. Try mouse capture again in a moment.");
++        };
++        if !guest.has_mouse() {
++            return Err("Mouse capture requires a relative mouse in this guest.");
++        }
++        let (Some(surface), Some(constraints), Some(relative)) =
++            (&self.surface, &self.pointer_constraints, &self.rel_pointer_mgr)
++        else {
++            return Err("Mouse capture requires Wayland pointer constraints and relative motion.");
++        };
++        if !self.seat.lock_pointer(constraints, relative, surface, qh) {
++            return Err("Mouse capture requires an active pointer.");
++        }
++        Ok(())
++    }
++
+     pub(super) fn apply_capture(&mut self, step: Step, qh: &QueueHandle<Self>) {
+         match step {
+             Step::Ask => {
+                 self.rel_rem_x = 0.0;
+                 self.rel_rem_y = 0.0;
+-                if let Some(surf) = &self.surface
+-                    && !self.seat.lock_pointer(
+-                        self.pointer_constraints.as_ref(),
+-                        self.rel_pointer_mgr.as_ref(),
+-                        surf,
+-                        qh,
+-                    )
+-                {
+-                    let (next, s2) = self.session.capture.dropped();
++                if let Err(message) = self.request_pointer_lock(qh) {
++                    let (next, leave) = self.session.capture.dropped();
+                     self.session.capture = next;
+-                    self.session.apply_capture_step(s2);
++                    self.session.apply_capture_step(leave);
++                    self.session.bar.show_toast(message.to_owned(), false, Instant::now());
++                    self.overlay_dirty = true;
+                 }
+             }
+             Step::Enter => {
+diff --git a/linux/screen/src/wayland/dispatch.rs b/linux/screen/src/wayland/dispatch.rs
+index d692425..6479638 100644
+--- a/linux/screen/src/wayland/dispatch.rs
++++ b/linux/screen/src/wayland/dispatch.rs
+@@ -2,6 +2,7 @@
+ //! Kept separate from `mod.rs` so both files stay compact and easy to navigate.
+ 
+ use super::{WaylandScreen, resize_edge_at};
++use crate::frames::screen_frame::Placement;
+ use crate::session::evdev_button_name;
+ use crate::wayland::clipboard::DataSourceKind;
+ use crate::wayland::output_colours::{OutputDescTag, handle_cm_output_event, handle_desc_event};
+@@ -511,6 +512,32 @@ impl Dispatch<WlKeyboard, ()> for WaylandScreen {
+     }
+ }
+ 
++fn picture_position(placement: Placement, x: f64, y: f64) -> Option<(f64, f64)> {
++    let x = x - f64::from(placement.x);
++    let y = y - f64::from(placement.y);
++    ((0.0..f64::from(placement.width)).contains(&x) && (0.0..f64::from(placement.height)).contains(&y))
++        .then_some((x, y))
++}
++
++#[cfg(test)]
++#[test]
++fn guest_picture_maps_local_position_and_rejects_letterbox() {
++    let placement = Placement { x: 16.5, y: 25.25, width: 800, height: 450 };
++
++    assert_eq!(picture_position(placement, 16.5, 25.25), Some((0.0, 0.0)));
++    assert_eq!(picture_position(placement, 816.25, 475.0), Some((799.75, 449.75)));
++    assert_eq!(picture_position(placement, 16.49, 30.0), None);
++    assert_eq!(picture_position(placement, 20.0, 25.24), None);
++    assert_eq!(picture_position(placement, 816.5, 30.0), None);
++    assert_eq!(picture_position(placement, 20.0, 475.25), None);
++    assert_eq!(picture_position(Placement { width: 0, ..placement }, 20.0, 30.0), None);
++    assert_eq!(picture_position(Placement { height: 0, ..placement }, 20.0, 30.0), None);
++    assert_eq!(
++        picture_position(Placement { x: 10.0, y: 20.0, width: 640, height: 360 }, 20.0, 30.0),
++        Some((10.0, 10.0))
++    );
++}
++
+ impl Dispatch<WlPointer, ()> for WaylandScreen {
+     fn event(
+         state: &mut Self,
+@@ -622,8 +649,18 @@ impl Dispatch<WlPointer, ()> for WaylandScreen {
+                     }
+                 }
+ 
+-                // Forward immediately to guest.
+                 if let Some(name) = evdev_button_name(button) {
++                    // A drag that began inside the picture still needs its button release.
++                    if down && !state.session.capture.held() {
++                        let placement = state.placement;
++                        let Some((x, y)) =
++                            picture_position(placement, state.seat.pointer_x, state.seat.pointer_y)
++                                .filter(|_| state.session.bar.has_picture)
++                        else {
++                            return;
++                        };
++                        state.session.send_abs_motion(x, y, placement.width, placement.height);
++                    }
+                     state.session.send_button(name, down);
+                 }
+             }
+@@ -680,8 +717,8 @@ impl Dispatch<ZwpLockedPointerV1, ()> for WaylandScreen {
+     ) {
+         match event {
+             zwp_locked_pointer_v1::Event::Locked => {
+-                let alive = state.session.guest_input.as_ref().is_some_and(|g| g.alive());
+-                let (next, step) = state.session.capture.followed(true, false, alive);
++                let ready = state.session.guest_input.as_ref().is_some_and(|g| g.alive() && g.has_mouse());
++                let (next, step) = state.session.capture.followed(true, false, ready);
+                 state.session.capture = next;
+                 state.apply_capture(step, qh);
+             }
+diff --git a/linux/screen/src/wayland/input.rs b/linux/screen/src/wayland/input.rs
+index 5108f3b..0002049 100644
+--- a/linux/screen/src/wayland/input.rs
++++ b/linux/screen/src/wayland/input.rs
+@@ -231,8 +231,8 @@ impl SeatInput {
+ 
+     pub fn lock_pointer<D>(
+         &mut self,
+-        constraints: Option<&ZwpPointerConstraintsV1>,
+-        rel_mgr: Option<&ZwpRelativePointerManagerV1>,
++        constraints: &ZwpPointerConstraintsV1,
++        rel_mgr: &ZwpRelativePointerManagerV1,
+         surface: &WlSurface,
+         qh: &QueueHandle<D>,
+     ) -> bool
+@@ -242,15 +242,15 @@ impl SeatInput {
+         if self.locked_pointer.is_some() {
+             return true;
+         }
+-        let (Some(mgr), Some(ptr)) = (constraints, &self.pointer) else {
++        let Some(ptr) = &self.pointer else {
+             return false;
+         };
+         if let Some(old_rel) = self.relative_pointer.take() {
+             old_rel.destroy();
+         }
+-        self.relative_pointer = rel_mgr.map(|m| m.get_relative_pointer(ptr, qh, ()));
++        self.relative_pointer = Some(rel_mgr.get_relative_pointer(ptr, qh, ()));
+         // Use Lifetime::Oneshot so the compositor never silently re-locks after focus returns.
+-        let locked = mgr.lock_pointer(surface, ptr, None, Lifetime::Oneshot, qh, ());
++        let locked = constraints.lock_pointer(surface, ptr, None, Lifetime::Oneshot, qh, ());
+         self.locked_pointer = Some(locked);
+         self.hide_pointer_cursor();
+         true

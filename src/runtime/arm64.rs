@@ -83,16 +83,20 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
         (Some("start"), Some(profile)) => {
             inspect_disks(&profile)?;
             let headless = detail == Some("--headless");
+            let touch = detail == Some("--touch");
             if !headless {
                 lifecycle::require_wayland()?;
             }
-            Guesthouse::prepare(&root, &host_runtime)?;
+            let tools = Guesthouse::prepare(&root, &host_runtime)?;
+            if touch && (tools.bin.is_none() || packaged_screen(&root)?.is_none()) {
+                return Err("Для сенсорного ввода нужен просмотрщик из AppImage TapShift.".into());
+            }
             vm(&profile, &host_runtime, &["start", &machine_id(&profile)])?;
             if headless {
                 wait_for_boot(&profile, &host_runtime, BOOT_TIMEOUT)?;
                 return Ok("Android 17 загрузился в фоновом режиме.".into());
             }
-            open_screen(&profile, &host_runtime)?;
+            open_screen(&profile, &host_runtime, touch)?;
             Ok("Guesthouse запустил профиль Android 17. Запрос на открытие окна передан.".into())
         }
         (Some("status"), Some(profile)) => {
@@ -1019,7 +1023,7 @@ fn vm_with_timeout(
     }
 }
 
-fn open_screen(profile: &Path, host_runtime: &Path) -> Result<(), String> {
+fn open_screen(profile: &Path, host_runtime: &Path, touch: bool) -> Result<(), String> {
     let root = profile
         .parent()
         .expect("profile directory inside data root");
@@ -1038,7 +1042,10 @@ fn open_screen(profile: &Path, host_runtime: &Path) -> Result<(), String> {
         }
     });
     let mut command = clean_command(&program);
-    command.arg(machine_id(profile)).stdout(Stdio::null());
+    command
+        .arg(machine_id(profile))
+        .env("TAPSHIFT_ANDROID_TOUCH", if touch { "1" } else { "0" })
+        .stdout(Stdio::null());
     environment(&mut command, profile, host_runtime)?;
     tools.apply(&mut command)?;
     if let Some(qemu) = qemu::selected(profile)? {
