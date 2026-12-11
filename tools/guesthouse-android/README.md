@@ -39,4 +39,23 @@ repo sync -c --detach
 bash "$tapshift_repo/tools/guesthouse-android/apply-source-patches.sh" "$PWD"
 ```
 
-`repo list --all` прочитал 1257 проектов. В чистом дереве проверена синхронизация `frameworks/native`, `external/minigbm-upstream` и трёх проектов `device/virt`. Патчи применились к закреплённым исходникам. Для сборки загрузочного диска используйте контейнер сборщика Guesthouse и его патчи. Для `virtio_x86_64` таргет `diskimage-vda` создаёт `disk-vda.img`. Полная сборка и выпуск этого дерева ещё не проверены. [Сборщик Guesthouse](https://github.com/ruxnlabs/guesthouse/blob/6afddf854a419fa19f6f19dc120952d07210cc07/guest/android/README.md) · [Таргет диска](https://github.com/LineageOS/android_device_virt_virt-common/blob/5da818292d9a66cf282e909287fdab14eb80711b/build/tasks/01-diskimage.mk)
+`repo list --all` прочитал 1257 проектов. В чистом дереве проверена синхронизация `frameworks/native`, `external/minigbm-upstream` и трёх проектов `device/virt`. Патчи применились к закреплённым исходникам.
+
+## Сборщик образа без microG
+
+Штатный сборщик Guesthouse загружает microG Services и Companion. Патч TapShift исключает обе загрузки и оба пакета из состава продукта. При загрузке Android приложение `GuesthouseSetup` настраивает выключение долгим нажатием кнопки питания. Установка официального Google Play требует отдельного разрешённого канала Google. [Исходный сборщик Guesthouse](https://github.com/ruxnlabs/guesthouse/blob/6afddf854a419fa19f6f19dc120952d07210cc07/guest/android/build.sh)
+
+После подготовки дерева LineageOS создайте отдельную копию сборщика. Переменная `tapshift_repo` из предыдущего шага указывает на корень TapShift.
+
+```bash
+guesthouse_src=$(mktemp -d)
+git -C "$guesthouse_src" init --quiet
+git -C "$guesthouse_src" fetch --quiet --depth=1 https://github.com/ruxnlabs/guesthouse.git \
+  6afddf854a419fa19f6f19dc120952d07210cc07
+git -C "$guesthouse_src" checkout --quiet --detach FETCH_HEAD
+patch_file="$tapshift_repo/tools/guesthouse-android/guesthouse-without-microg.patch"
+git -C "$guesthouse_src" apply --check "$patch_file"
+git -C "$guesthouse_src" apply "$patch_file"
+```
+
+Для контейнерной сборки используйте `$guesthouse_src/guest/android/Containerfile`. Смонтируйте подготовленное дерево LineageOS в `/src`, каталог `$guesthouse_src/guest/android` в `/guesthouse` и каталог собственных ключей в `/keys`. Два последних каталога доступны контейнеру для чтения. Команда `bash /guesthouse/build.sh` использует уже синхронизированное дерево. Целевой диск — `out/target/product/virtio_x86_64/disk-vda.img`. Полная сборка и загрузка этого варианта ещё не проверены. [Параметры контейнера и ключей](https://github.com/ruxnlabs/guesthouse/blob/6afddf854a419fa19f6f19dc120952d07210cc07/guest/android/README.md) · [Таргет диска](https://github.com/LineageOS/android_device_virt_virt-common/blob/5da818292d9a66cf282e909287fdab14eb80711b/build/tasks/01-diskimage.mk)

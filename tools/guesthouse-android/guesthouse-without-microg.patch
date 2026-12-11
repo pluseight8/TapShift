@@ -1,0 +1,216 @@
+diff --git a/guest/android/build.sh b/guest/android/build.sh
+index c15f3be..3a6a7d0 100755
+--- a/guest/android/build.sh
++++ b/guest/android/build.sh
+@@ -1,6 +1,6 @@
+ #!/bin/bash
+ # Builds Guesthouse's Android image: LineageOS 24 (Android 17) for VMs, as a userdebug build, with
+-# Guesthouse's setup app, microG and Digitalis's ARM64 translation. Runs inside the container made from
++# Guesthouse's setup app and Digitalis's ARM64 translation. Runs inside the container made from
+ # Containerfile, with the source tree at /src. See README.md.
+ #
+ # Needs the signing keys in /keys (see make-keys.sh).
+@@ -13,11 +13,6 @@ SRC=/src
+ JOBS=${JOBS:-12}
+
+ # What goes in the image from outside the tree, each checked against its SHA-256.
+-MICROG_RELEASE=v0.3.18.252432
+-MICROG_SERVICES=com.google.android.gms-252432036.apk
+-MICROG_SERVICES_SHA256=1094fa60ace2367ac52bd08d1bd4f33fa8144ba930e355121b28234b8ebbf382
+-MICROG_COMPANION=com.android.vending-84022636.apk
+-MICROG_COMPANION_SHA256=3f1bde2f72bca746fbb53b61a32c2a85fcb026f886ee96d6fe9a05de9a6c6d5b
+ DIGITALIS_RELEASE=android17-2026-11-23-5d66dd11
+ DIGITALIS_ARCHIVE=digitalis-prebuilts-$DIGITALIS_RELEASE.tar.gz
+ DIGITALIS_SHA256=682125b347789f65559669d3cfccb6ce84b59900c9923b89d3c092a19b8e7725
+@@ -52,16 +47,10 @@ repo manifest -r -o "$SRC/pinned-manifest.xml"
+
+ # Guesthouse's own layer.
+ rm -rf vendor/guesthouse
+-mkdir -p vendor/guesthouse/microg
++mkdir -p vendor/guesthouse
+ cp -a "$HERE/vendor-guesthouse/." vendor/guesthouse/
+ DOWNLOADS=$SRC/.guesthouse-downloads
+ mkdir -p "$DOWNLOADS"
+-fetch "https://github.com/microg/GmsCore/releases/download/$MICROG_RELEASE/$MICROG_SERVICES" \
+-    "$DOWNLOADS/$MICROG_SERVICES" "$MICROG_SERVICES_SHA256"
+-fetch "https://github.com/microg/GmsCore/releases/download/$MICROG_RELEASE/$MICROG_COMPANION" \
+-    "$DOWNLOADS/$MICROG_COMPANION" "$MICROG_COMPANION_SHA256"
+-cp "$DOWNLOADS/$MICROG_SERVICES" vendor/guesthouse/microg/GmsCore.apk
+-cp "$DOWNLOADS/$MICROG_COMPANION" vendor/guesthouse/microg/Companion.apk
+
+ # Digitalis, with its makefile pointed at where it sits, and its shared files given to the tree's modules.
+ fetch "https://github.com/DigitalisX64/digitalis_prebuilts/releases/download/$DIGITALIS_RELEASE/$DIGITALIS_ARCHIVE" \
+@@ -78,14 +67,11 @@ for file in $DIGITALIS_SHARED; do
+ done
+ echo 'PRODUCT_PACKAGES += ld.config.arm64.txt arm64_dyn arm64_exe berberis.rc' >> "$MAKEFILE"
+
+-# The device trees' changes: the layer inherited, the native bridge declared, GRUB reading Guesthouse's
+-# choices. Applied once; a tree that has them already is left as it is.
+-for patch in "$HERE"/patches/*.patch; do
+-    project=$(basename "$patch" .patch | sed 's|^device_virt_|device/virt/|')
+-    if git -C "$project" apply --check "$patch" 2>/dev/null; then
+-        git -C "$project" apply "$patch"
+-    fi
+-done
++# Only the x86-64 product and native bridge configuration is needed here.
++patch="$HERE/patches/device_virt_virtio_x86_64.patch"
++if ! git -C device/virt/virtio_x86_64 apply --reverse --check "$patch" 2>/dev/null; then
++    git -C device/virt/virtio_x86_64 apply "$patch"
++fi
+
+ # The keys the build signs with, for the platform's packages and the OTA, in place of the tree's defaults.
+ rm -rf vendor/lineage-priv/keys
+diff --git a/guest/android/patches/device_virt_virtio_x86_64.patch b/guest/android/patches/device_virt_virtio_x86_64.patch
+index 9658799..adeb1a9 100644
+--- a/guest/android/patches/device_virt_virtio_x86_64.patch
++++ b/guest/android/patches/device_virt_virtio_x86_64.patch
+@@ -21,7 +21,7 @@ index 8f056a4..46f7c07 100644
+ +# Guesthouse's SELinux rules: binfmt_misc for ARM64 programs.
+ +BOARD_VENDOR_SEPOLICY_DIRS += vendor/guesthouse/sepolicy/vendor
+ diff --git a/lineage_virtio_x86_64.mk b/lineage_virtio_x86_64.mk
+-index c29d747..d3041e5 100644
++index c29d747..05b89a5 100644
+ --- a/lineage_virtio_x86_64.mk
+ +++ b/lineage_virtio_x86_64.mk
+ @@ -22,3 +22,6 @@ PRODUCT_MODEL := VirtIO x86_64
+@@ -29,5 +29,5 @@ index c29d747..d3041e5 100644
+      ro.soc.manufacturer=$(PRODUCT_MANUFACTURER) \
+      ro.soc.model=$(PRODUCT_DEVICE)
+ +
+-+# What Guesthouse adds: its setup app, microG and ARM64 translation.
+++# What Guesthouse adds: its setup app and ARM64 translation.
+ +$(call inherit-product, vendor/guesthouse/guesthouse.mk)
+diff --git a/guest/android/vendor-guesthouse/Android.bp b/guest/android/vendor-guesthouse/Android.bp
+index 07babea..bb80f09 100644
+--- a/guest/android/vendor-guesthouse/Android.bp
++++ b/guest/android/vendor-guesthouse/Android.bp
+@@ -9,20 +9,3 @@ android_app {
+     privileged: true,
+     system_ext_specific: true,
+ }
+-
+-// microG keeps its own signature: Lineage only spoofs Google's for microG's real key.
+-android_app_import {
+-    name: "GmsCore",
+-    apk: "microg/GmsCore.apk",
+-    presigned: true,
+-    product_specific: true,
+-    dex_preopt: { enabled: false },
+-}
+-
+-android_app_import {
+-    name: "GuesthouseMicrogCompanion",
+-    apk: "microg/Companion.apk",
+-    presigned: true,
+-    product_specific: true,
+-    dex_preopt: { enabled: false },
+-}
+diff --git a/guest/android/vendor-guesthouse/guesthouse.mk b/guest/android/vendor-guesthouse/guesthouse.mk
+index da9bf23..f016859 100644
+--- a/guest/android/vendor-guesthouse/guesthouse.mk
++++ b/guest/android/vendor-guesthouse/guesthouse.mk
+@@ -1,9 +1,6 @@
+ # What Guesthouse adds to Android for VMs. Inherited by the virtio_x86_64 product.
+
+-PRODUCT_PACKAGES += \
+-    GuesthouseSetup \
+-    GmsCore \
+-    GuesthouseMicrogCompanion
++PRODUCT_PACKAGES += GuesthouseSetup
+
+ PRODUCT_COPY_FILES += \
+     vendor/guesthouse/setup/privapp-permissions-guesthouse.xml:$(TARGET_COPY_OUT_SYSTEM_EXT)/etc/permissions/privapp-permissions-guesthouse.xml
+diff --git a/guest/android/vendor-guesthouse/setup/AndroidManifest.xml b/guest/android/vendor-guesthouse/setup/AndroidManifest.xml
+index fa08757..140afa7 100644
+--- a/guest/android/vendor-guesthouse/setup/AndroidManifest.xml
++++ b/guest/android/vendor-guesthouse/setup/AndroidManifest.xml
+@@ -1,12 +1,10 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<!-- Applies the machine's choices from Guesthouse at each boot: Play services (microG) on or off, and a long press of power that shuts down. -->
++<!-- Configure the long press of power that Guesthouse uses to shut down Android. -->
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+     package="org.guesthouse.setup"
+     android:sharedUserId="android.uid.system">
+     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+-    <uses-permission android:name="android.permission.CHANGE_COMPONENT_ENABLED_STATE" />
+     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+-    <uses-permission android:name="android.permission.GRANT_RUNTIME_PERMISSIONS" />
+     <application android:label="Guesthouse Setup" android:persistent="false" android:directBootAware="true">
+         <receiver android:name=".BootReceiver" android:exported="true" android:directBootAware="true">
+             <intent-filter>
+diff --git a/guest/android/vendor-guesthouse/setup/privapp-permissions-guesthouse.xml b/guest/android/vendor-guesthouse/setup/privapp-permissions-guesthouse.xml
+index cbc8e1e..af58bd0 100644
+--- a/guest/android/vendor-guesthouse/setup/privapp-permissions-guesthouse.xml
++++ b/guest/android/vendor-guesthouse/setup/privapp-permissions-guesthouse.xml
+@@ -1,8 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <permissions>
+     <privapp-permissions package="org.guesthouse.setup">
+-        <permission name="android.permission.CHANGE_COMPONENT_ENABLED_STATE" />
+         <permission name="android.permission.WRITE_SECURE_SETTINGS" />
+-        <permission name="android.permission.GRANT_RUNTIME_PERMISSIONS" />
+     </privapp-permissions>
+ </permissions>
+diff --git a/guest/android/vendor-guesthouse/setup/src/org/guesthouse/setup/BootReceiver.java b/guest/android/vendor-guesthouse/setup/src/org/guesthouse/setup/BootReceiver.java
+index 22abbaa..cf7d556 100644
+--- a/guest/android/vendor-guesthouse/setup/src/org/guesthouse/setup/BootReceiver.java
++++ b/guest/android/vendor-guesthouse/setup/src/org/guesthouse/setup/BootReceiver.java
+@@ -4,57 +4,18 @@ package org.guesthouse.setup;
+ import android.content.BroadcastReceiver;
+ import android.content.Context;
+ import android.content.Intent;
+-import android.content.pm.PackageManager;
+-import android.os.SystemProperties;
+-import android.os.UserHandle;
+ import android.provider.Settings;
+ import android.util.Log;
+
+-/**
+- * Applies what Guesthouse chose for this machine. The app passes it in the VM's SMBIOS, GRUB puts it on
+- * the kernel's line as androidboot.guesthouse.*, and Android has it as ro.boot.guesthouse.*.
+- */
+ public class BootReceiver extends BroadcastReceiver {
+     private static final String TAG = "GuesthouseSetup";
+-    /** microG's services and its Play Store stand-in, which are on only when the machine has Play services. */
+-    private static final String[] MICROG = {"com.google.android.gms", "com.android.vending"};
+-    /** What microG asks for to work as Play services do. Granted when it's turned on, so nothing asks. */
+-    private static final String[] MICROG_PERMISSIONS = {
+-        "android.permission.ACCESS_COARSE_LOCATION",
+-        "android.permission.ACCESS_FINE_LOCATION",
+-        "android.permission.GET_ACCOUNTS",
+-        "android.permission.POST_NOTIFICATIONS",
+-        "android.permission.READ_PHONE_STATE",
+-    };
+     /** Settings.Global's long press of power: 3 shuts down with no question, which is how Guesthouse stops it. */
+     private static final String LONG_PRESS = "power_button_long_press";
+     private static final int SHUT_DOWN_NO_CONFIRM = 3;
+
+     @Override
+     public void onReceive(Context context, Intent intent) {
+-        boolean play = "1".equals(SystemProperties.get("ro.boot.guesthouse.microg"));
+-        PackageManager packages = context.getPackageManager();
+-        for (String name : MICROG) {
+-            try {
+-                int wanted = play ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+-                        : PackageManager.COMPONENT_ENABLED_STATE_DISABLED;
+-                if (packages.getApplicationEnabledSetting(name) != wanted) {
+-                    packages.setApplicationEnabledSetting(name, wanted, 0);
+-                }
+-                if (play && name.equals(MICROG[0])) {
+-                    for (String permission : MICROG_PERMISSIONS) {
+-                        try {
+-                            packages.grantRuntimePermission(name, permission, UserHandle.SYSTEM);
+-                        } catch (RuntimeException e) {
+-                            Log.w(TAG, "Could not grant " + permission, e);
+-                        }
+-                    }
+-                }
+-            } catch (IllegalArgumentException e) {
+-                Log.i(TAG, name + " isn't in this image");
+-            }
+-        }
+         Settings.Global.putInt(context.getContentResolver(), LONG_PRESS, SHUT_DOWN_NO_CONFIRM);
+-        Log.i(TAG, "Play services " + (play ? "on" : "off") + ", long press of power shuts down");
++        Log.i(TAG, "Long press of power shuts down");
+     }
+ }
