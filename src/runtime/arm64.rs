@@ -24,6 +24,14 @@ const IMAGE_HASH: &str = "d547bda57a11624e201bd6c4ea50f3e8da3f63997d5a2ffb575220
 const IMAGE_SIZE: u64 = 1_375_578_112;
 const IMAGE_CHUNK_BYTES: u64 = 32 * 1024 * 1024;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(180);
+const VM_TIMEOUT: Duration = Duration::from_secs(180);
+const SHUTDOWN_BOOT_GRACE: Duration = Duration::from_secs(105);
+// Guesthouse can take another 100 seconds to ask Android to shut down and
+// 20 seconds to confirm the VM exited after falling back to SIGTERM.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(235);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
+const FORCED_SHUTDOWN: &str =
+    "Note: The guest did not shut down in time, so the VM was turned off.";
 
 pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> {
     if env::consts::ARCH != "x86_64" {
@@ -43,7 +51,7 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
         && let Some(name) = detail
     {
         let profile = saved_profile(&root, name)?;
-        return vm(&profile, &host_runtime, &["stop", &machine_id(&profile)]);
+        return stop_profile(&profile, &host_runtime);
     }
     let profile = read_profile(&root);
     if action == Some("profiles") {
@@ -91,14 +99,12 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
             inspect_disks(&profile)?;
             vm(&profile, &host_runtime, &["status", &machine_id(&profile)])
         }
-        (Some("stop"), Some(profile)) => {
-            vm(&profile, &host_runtime, &["stop", &machine_id(&profile)])
-        }
+        (Some("stop"), Some(profile)) => stop_profile(&profile, &host_runtime),
         (Some("rollback"), Some(profile)) => {
-            vm(&profile, &host_runtime, &["stop", &machine_id(&profile)])?;
+            let shutdown = stop_profile(&profile, &host_runtime)?;
             fs::remove_file(root.join("active")).map_err(storage_error)?;
             Ok(format!(
-                "Профиль отключён. Диски и настройки сохранены в {}.",
+                "{shutdown}\nПрофиль отключён. Диски и настройки сохранены в {}.",
                 profile.display()
             ))
         }
@@ -552,21 +558,36 @@ fn replace_profile(
     let machine = machine_id(&replacement);
     let boot = vm(&replacement, host_runtime, &["start", &machine])
         .and_then(|_| wait_for_boot(&replacement, host_runtime, BOOT_TIMEOUT));
-    if let Err(error) = vm(&replacement, host_runtime, &["stop", &machine]) {
+    let shutdown = if boot.is_ok() {
+        stop_profile(&replacement, host_runtime)
+    } else {
+        vm(&replacement, host_runtime, &["stop", &machine])
+    };
+    let shutdown = shutdown.map_err(|error| {
         let name = replacement
             .file_name()
             .expect("profile directory name")
             .to_string_lossy();
-        return Err(format!(
+        let error = match &boot {
+            Ok(()) => error,
+            Err(boot_error) => format!("{boot_error}\n{error}"),
+        };
+        format!(
             "Не удалось остановить новый профиль {name}. {error}\nПовторите tapshift pc arm64 stop {name}."
-        ));
-    }
+        )
+    })?;
     boot.map_err(|error| {
         format!(
-            "Новый профиль не активирован. {}. {error}",
+            "Новый профиль не активирован. {}. {error}\n{shutdown}",
             replacement.display()
         )
     })?;
+    if shutdown.lines().any(|line| line.trim() == FORCED_SHUTDOWN) {
+        return Err(format!(
+            "Новый профиль не активирован после аварийного выключения. {}.\n{shutdown}",
+            replacement.display()
+        ));
+    }
     activate_when_stopped(root, host_runtime, &replacement)?;
     Ok(previous.map_or_else(
         || "Новый профиль активирован. Сохранённые профили доступны через tapshift pc arm64 profiles.".into(),
@@ -582,53 +603,133 @@ fn boot_confirmed(log: &str) -> bool {
     })
 }
 
+fn slot_runtime(profile: &Path, host_runtime: &Path, slot: u32) -> PathBuf {
+    let runs = profile_runtime(profile, host_runtime).join("guesthouse");
+    if slot == 0 {
+        runs.join("run")
+    } else {
+        runs.join(format!("run-{slot}"))
+    }
+}
+
+#[derive(Default)]
+struct BootLog {
+    previous_file: Option<(u64, u64)>,
+    offset: u64,
+}
+
+impl BootLog {
+    fn confirmed(&mut self, log: &Path) -> io::Result<bool> {
+        let mut file = File::open(log)?;
+        let metadata = file.metadata()?;
+        let identity = (metadata.dev(), metadata.ino());
+        if self.previous_file != Some(identity) || metadata.len() < self.offset {
+            self.offset = 0;
+            self.previous_file = Some(identity);
+        }
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut output = Vec::new();
+        file.take(2 * 1024 * 1024).read_to_end(&mut output)?;
+        // Keep enough bytes to match a message that spans two reads.
+        self.offset += output.len().saturating_sub(256) as u64;
+        Ok(boot_confirmed(&String::from_utf8_lossy(&output)))
+    }
+}
+
+fn stop_profile(profile: &Path, host_runtime: &Path) -> Result<String, String> {
+    let machine = machine_id(profile);
+    let started = Instant::now();
+    wait_for_shutdown_ready(
+        profile,
+        host_runtime,
+        &machine,
+        started + SHUTDOWN_BOOT_GRACE,
+    );
+    vm_with_timeout(
+        profile,
+        host_runtime,
+        &["stop", &machine],
+        SHUTDOWN_TIMEOUT.saturating_sub(started.elapsed()),
+    )
+    .map_err(|error| {
+        match vm_with_timeout(profile, host_runtime, &["status", &machine], STATUS_TIMEOUT) {
+            Ok(status) => format!("{error}\n{status}"),
+            Err(_) => error,
+        }
+    })
+}
+
+fn wait_for_shutdown_ready(profile: &Path, host_runtime: &Path, machine: &str, deadline: Instant) {
+    let mut slot = None;
+    let mut log = BootLog::default();
+    let mut waiting = false;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            eprintln!(
+                "Готовность Android к выключению не подтверждена. Guesthouse выполнит свою процедуру остановки."
+            );
+            return;
+        }
+        let Ok(status) = vm_with_timeout(
+            profile,
+            host_runtime,
+            &["status", machine],
+            remaining.min(STATUS_TIMEOUT),
+        ) else {
+            return;
+        };
+        if let Some(running) = running_slot(&status) {
+            if slot.is_some_and(|slot| slot != running) {
+                return;
+            }
+            slot = Some(running);
+            let path = slot_runtime(profile, host_runtime, running).join("serial.log");
+            match log.confirmed(&path) {
+                Ok(true) => {
+                    // The boot broadcast that configures the power key follows the init marker.
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(remaining.min(Duration::from_secs(1)));
+                    return;
+                }
+                Ok(false) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return,
+            }
+        } else if !matches!(vm_state(&status), Some("Starting" | "Stopping")) {
+            return;
+        }
+        if !waiting {
+            eprintln!("Ожидаем готовности Android к штатному выключению.");
+            waiting = true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(STATUS_TIMEOUT));
+    }
+}
+
 fn wait_for_boot(profile: &Path, host_runtime: &Path, timeout: Duration) -> Result<(), String> {
-    let name = profile.file_name().expect("profile directory name");
     let machine = machine_id(profile);
     let status = vm(profile, host_runtime, &["status", &machine])?;
     let slot = running_slot(&status)
         .ok_or_else(|| format!("Guesthouse не подтвердил запуск профиля Android 17.\n{status}"))?;
-    let run = if slot == 0 {
-        "run".into()
-    } else {
-        format!("run-{slot}")
-    };
-    let directory = host_runtime
-        .join("ts-arm64")
-        .join(name)
-        .join("guesthouse")
-        .join(run);
+    let directory = slot_runtime(profile, host_runtime, slot);
     let log = directory.join("serial.log");
     let qmp = directory.join("qmp.sock");
     let deadline = Instant::now() + timeout;
-    let mut previous_file = None;
-    let mut offset = 0;
+    let mut reader = BootLog::default();
     loop {
-        match File::open(&log) {
-            Ok(mut file) => {
-                let metadata = file.metadata().map_err(storage_error)?;
-                let identity = (metadata.dev(), metadata.ino());
-                if previous_file != Some(identity) || metadata.len() < offset {
-                    offset = 0;
-                    previous_file = Some(identity);
+        match reader.confirmed(&log) {
+            Ok(true) => {
+                if UnixStream::connect(&qmp).is_ok()
+                    && running_slot(&vm(profile, host_runtime, &["status", &machine])?)
+                        == Some(slot)
+                {
+                    return Ok(());
                 }
-                file.seek(SeekFrom::Start(offset)).map_err(storage_error)?;
-                let mut output = Vec::new();
-                file.take(2 * 1024 * 1024)
-                    .read_to_end(&mut output)
-                    .map_err(storage_error)?;
-                if boot_confirmed(&String::from_utf8_lossy(&output)) {
-                    if UnixStream::connect(&qmp).is_ok()
-                        && running_slot(&vm(profile, host_runtime, &["status", &machine])?)
-                            == Some(slot)
-                    {
-                        return Ok(());
-                    }
-                    return Err("Android 17 завершил загрузку, но Guesthouse больше не подтверждает работающую ВМ.".into());
-                }
-                // Preserve enough bytes to match a boot message split across two reads.
-                offset += output.len().saturating_sub(256) as u64;
+                return Err("Android 17 завершил загрузку, но Guesthouse больше не подтверждает работающую ВМ.".into());
             }
+            Ok(false) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(storage_error(error)),
         }
@@ -658,11 +759,18 @@ fn wait_for_boot(profile: &Path, host_runtime: &Path, timeout: Duration) -> Resu
 }
 
 fn stopped_status(status: &str) -> bool {
-    status.lines().any(|line| line.trim() == "State: Off")
+    vm_state(status) == Some("Off")
+}
+
+fn vm_state(status: &str) -> Option<&str> {
+    let state = status
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("State: "))?;
+    Some(state.split(':').next()?.trim())
 }
 
 fn running_slot(status: &str) -> Option<u32> {
-    if !status.lines().any(|line| line.trim() == "State: Running") {
+    if vm_state(status) != Some("Running") {
         return None;
     }
     status
@@ -855,6 +963,15 @@ fn environment(command: &mut Command, profile: &Path, host_runtime: &Path) -> Re
 }
 
 fn vm(profile: &Path, host_runtime: &Path, args: &[&str]) -> Result<String, String> {
+    vm_with_timeout(profile, host_runtime, args, VM_TIMEOUT)
+}
+
+fn vm_with_timeout(
+    profile: &Path,
+    host_runtime: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, String> {
     let root = profile
         .parent()
         .expect("profile directory inside data root");
@@ -863,7 +980,11 @@ fn vm(profile: &Path, host_runtime: &Path, args: &[&str]) -> Result<String, Stri
     let control = matches!(args.first(), Some(&("status" | "stop")));
     let tools = Guesthouse::find(root, !control)?;
     let mut command = clean_command("timeout");
-    command.arg("180s").arg(&tools.vm).args(args);
+    command
+        .arg("--kill-after=1s")
+        .arg(format!("{:.3}s", timeout.as_secs_f64().max(0.001)))
+        .arg(&tools.vm)
+        .args(args);
     environment(&mut command, profile, host_runtime)?;
     tools.apply(&mut command)?;
     let previous = qemu::selected(profile)?;
@@ -1097,6 +1218,27 @@ mod tests {
         ));
         assert_eq!(running_slot("State: Off\nSlot: 0"), None);
         assert_eq!(running_slot("State: Running\nSlot: 2"), Some(2));
+    }
+
+    #[test]
+    fn boot_log_keeps_partial_markers_and_restarts_at_rotation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("serial.log");
+        let mut reader = BootLog::default();
+        let beginning = "init: processing action (sys.boot_com";
+        let end = "pleted=1) from (/system/etc/init/hw/init.rc:1281)\n";
+        fs::write(&path, format!("{}{beginning}", "x\n".repeat(256))).unwrap();
+        assert!(!reader.confirmed(&path).unwrap());
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(end.as_bytes())
+            .unwrap();
+        assert!(reader.confirmed(&path).unwrap());
+        fs::rename(&path, directory.path().join("previous.log")).unwrap();
+        fs::write(&path, format!("{beginning}{end}{}", "x\n".repeat(256))).unwrap();
+        assert!(reader.confirmed(&path).unwrap());
     }
 
     #[test]
