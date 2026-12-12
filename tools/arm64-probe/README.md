@@ -8,6 +8,12 @@
 ANDROID_NDK_HOME=/path/to/android-ndk-r29 bash tools/arm64-probe/build.sh /tmp/tapshift-arm64-probe.apk
 ```
 
+По умолчанию Android распаковывает библиотеки при установке пробы. Для проверки прямой загрузки с `android:extractNativeLibs="false"` соберите второй вариант с несжатыми библиотеками и выравниванием 16 КиБ. Обе команды собирают собственный тестовый пакет TapShift из исходников.
+
+```sh
+ANDROID_NDK_HOME=/path/to/android-ndk-r29 bash tools/arm64-probe/build.sh /tmp/tapshift-direct.apk --no-extract
+```
+
 В тестовой сессии Waydroid с уже установленным ARM64-мостом подключите авторизованный локальный ADB. При необходимости используйте `waydroid adb connect` с установленными Android Platform Tools и подтвердите запрос в своей тестовой среде. В `adb devices` найдите адрес этой сессии. Значение `SERIAL` должно совпасть с IPv4 из `waydroid status` и портом `5555`.
 
 ```sh
@@ -27,6 +33,18 @@ am instrument -w -e jni registered -e seed 734126251 -e rounds 200000 io.github.
 При сборке без NDK с помощью `clang` и `ld.lld` доступен только вызов по имени без `-e jni registered`. Такой APK не проходит полную проверку.
 
 Время в выводе относится только к вычислению `fold`.
+
+## Изоляция данных потоков ARM64
+
+На Android 10 и новее запустите в Android shell отдельную проверку из сборки с NDK.
+
+```sh
+am instrument -w -e jni tls io.github.pluseight8.tapshiftarm64/.Arm64Probe
+```
+
+Два потока Java входят в ARM64 через JNI и создают по одному потоку через `pthread_create`. Все четыре потока сравнивают адреса `errno` и переменной ELF TLS, проверяют её начальное значение и выполняют по 4096 записей и чтений. Каждые 64 итерации они ждут друг друга. На ожидание в C отведено 8 секунд, на завершение потоков в Java — 15 секунд.
+
+Успешный запуск возвращает `tapshift_tls=pass`, `tls_threads=2 Java + 2 pthread`, `tls_rounds=4096` и `INSTRUMENTATION_CODE: -1`. При ошибке смотрите `tls_error`. В обычном режиме и в графических проверках библиотека ELF TLS не загружается.
 
 ## Графика из ARM64
 

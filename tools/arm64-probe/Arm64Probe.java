@@ -6,6 +6,8 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Process;
 import dalvik.annotation.optimization.CriticalNative;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 public final class Arm64Probe extends Instrumentation {
     private static final long STEP = 0x9e3779b97f4a7c15L;
@@ -25,6 +27,7 @@ public final class Arm64Probe extends Instrumentation {
     private static native long critical(long seed, int rounds);
     @CriticalNative
     private static native long criticalByName(long seed, int rounds);
+    private static native String tlsWorker(int index, int rounds);
     private static native boolean glesReadback(Bundle result);
     private static native boolean rgbaReadback(Bundle result);
     private static native boolean vulkanReadback(Bundle result, boolean prefill);
@@ -42,8 +45,12 @@ public final class Arm64Probe extends Instrumentation {
         Bundle result = new Bundle();
         String jni = options.getString("jni", "");
         String gpu = options.getString("gpu", "");
+        if (jni.equals("tls") && gpu.isEmpty()) {
+            runTls(result);
+            return;
+        }
         if (!jni.isEmpty() && (!jni.equals("registered") || !gpu.isEmpty())) {
-            result.putString("error", "Expected jni=registered without gpu");
+            result.putString("error", "Expected jni=registered or jni=tls without gpu");
             finish(Activity.RESULT_CANCELED, result);
             return;
         }
@@ -106,6 +113,51 @@ public final class Arm64Probe extends Instrumentation {
                     ? error.getMessage() : error.toString());
             finish(Activity.RESULT_CANCELED, result);
         }
+    }
+
+    private void runTls(Bundle result) {
+        final int rounds = 4096;
+        String[] errors = new String[2];
+        CountDownLatch done = new CountDownLatch(errors.length);
+        boolean passed = false;
+        try {
+            if (Build.VERSION.SDK_INT < 29 || !Process.is64Bit()) {
+                throw new IllegalStateException("ELF TLS requires a 64-bit probe on API 29+");
+            }
+            for (int i = 0; i < errors.length; ++i) {
+                final int index = i;
+                Thread worker = new Thread(() -> {
+                    try {
+                        System.loadLibrary("tapshift_arm64_tls");
+                        errors[index] = tlsWorker(index, rounds);
+                    } catch (RuntimeException | LinkageError error) {
+                        errors[index] = error.toString();
+                    } finally {
+                        done.countDown();
+                    }
+                }, "tls-" + index);
+                worker.setDaemon(true);
+                worker.start();
+            }
+            if (!done.await(15, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("TLS workers timed out");
+            }
+            for (String status : errors) {
+                if (!"pass".equals(status)) {
+                    throw new IllegalStateException(status == null ? "TLS worker failed" : status);
+                }
+            }
+            result.putString("tls_rounds", Integer.toString(rounds));
+            result.putString("tls_threads", "2 Java + 2 pthread");
+            passed = true;
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            result.putString("tls_error", "Interrupted");
+        } catch (RuntimeException error) {
+            result.putString("tls_error", error.toString());
+        }
+        result.putString("tapshift_tls", passed ? "pass" : "fail");
+        finish(passed ? Activity.RESULT_OK : Activity.RESULT_CANCELED, result);
     }
 
     private void runGraphics(String gpu, Bundle result) {

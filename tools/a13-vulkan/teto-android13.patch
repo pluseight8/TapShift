@@ -1,0 +1,301 @@
+diff --git a/guest_os_primitives/guest_thread.cc b/guest_os_primitives/guest_thread.cc
+index fe6a6c6..f69ab02 100644
+--- a/guest_os_primitives/guest_thread.cc
++++ b/guest_os_primitives/guest_thread.cc
+@@ -1,5 +1,5 @@
+ /*
+  * Copyright (C) 2023 The Android Open Source Project
+- *
++ * Modified by TapShift for Android 13.
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -358,4 +358,6 @@ void GuestThread::InitStaticTls() {
+   void** tls =
+       reinterpret_cast<void**>(reinterpret_cast<char*>(static_tls_) + g_static_tls_config.tpoff);
++#if defined(TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE)
++  static_assert(TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE <= MAX_TLS_SLOT);
+   // region digitalis
+   // On a glibc host running the translator under a bionic compatibility layer,
+@@ -367,8 +369,15 @@ void GuestThread::InitStaticTls() {
+                                          ? TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE
+                                          : TLS_SLOT_THREAD_ID;
++#else
++  // Android 13 x86-64 has no slot for publishing guest state.
++  CHECK(!IsConfigFlagSet(kGlibcHostThreadIdHandoff));
++  constexpr size_t host_thread_id_slot = TLS_SLOT_THREAD_ID;
++#endif
+   tls[g_static_tls_config.tls_slot_thread_id] = GetTls()[host_thread_id_slot];
+   // endregion
+   tls[g_static_tls_config.tls_slot_bionic_tls] = GetTls()[TLS_SLOT_BIONIC_TLS];
++#if defined(TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE)
+   GetTls()[TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE] = GetThreadStateStorage(*state_);
++#endif
+   SetTlsAddr(*state_, ToGuestAddr(tls));
+ #else
+diff --git a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+index 9b4b973..7dc71f6 100644
+--- a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
++++ b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+@@ -1,4 +1,4 @@
+ // Modified by the Droidloom contributors in 2026; see Git history and NOTICE.
+-
++// Modified by TapShift for Android 13.
+ /*
+  * Copyright (C) 2018 The Android Open Source Project
+@@ -22,4 +22,5 @@
+ #include <array>
+ #include <atomic>
++#include <cstddef>
+ #include <cstdint>
+
+@@ -41,8 +42,4 @@ struct ThreadState {
+   alignas(config::kScratchAreaAlign) uint8_t intrinsics_scratch_area[config::kScratchAreaSize];
+
+-  // ExclusiveMonitor version the last load-exclusive saw. Belongs with
+-  // cpu.reservation_address, but the AOSP header defines CPUState.
+-  uint64_t reservation_version;
+-
+   // Guest thread pointer.
+   GuestThread* thread;
+@@ -66,6 +63,20 @@ struct ThreadState {
+   // Point to the guest thread memory start position.
+   void* thread_state_storage;
++
++  // Keep the exclusive monitor version in the old tail padding. The Android
++  // 13 proxies access the preceding fields directly, including pthread_join.
++  uint64_t reservation_version;
+ };
+
++#if defined(__x86_64__) && defined(__BIONIC__)
++static_assert(offsetof(ThreadState, thread) == 0x350);
++static_assert(offsetof(ThreadState, tls) == 0x358);
++static_assert(offsetof(ThreadState, pending_signals_status) == 0x360);
++static_assert(offsetof(ThreadState, residence) == 0x361);
++static_assert(offsetof(ThreadState, thread_state_storage) == 0x370);
++static_assert(offsetof(ThreadState, reservation_version) == 0x378);
++static_assert(sizeof(ThreadState) == 0x380);
++#endif
++
+ inline constexpr unsigned kNumGuestRegs = std::size(CPUState{}.x);
+ inline constexpr unsigned kNumGuestSimdRegs = std::size(CPUState{}.v);
+diff --git a/intrinsics/include/berberis/intrinsics/intrinsics_args.h b/intrinsics/include/berberis/intrinsics/intrinsics_args.h
+index a1a79f0..d6f0381 100644
+--- a/intrinsics/include/berberis/intrinsics/intrinsics_args.h
++++ b/intrinsics/include/berberis/intrinsics/intrinsics_args.h
+@@ -1,5 +1,5 @@
+ /*
+  * Copyright (C) 2015 The Android Open Source Project
+- *
++ * Modified by TapShift for Android 13.
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -178,35 +178,35 @@ constexpr bool IsCompatible(const ArgInfo* arguments) {
+       if ((arguments[argument].arg_type == ArgInfo::IN_ARG) &&
+           MachineInsn::RegKindAt(reg_arguments).IsDef()) {
+-        fprintf(stderr, "Incorrect use of InArg for argument %d", argument);
++        fprintf(stderr, "Incorrect use of InArg for argument %zu", argument);
+         return false;
+       } else if ((arguments[argument].arg_type == ArgInfo::IN_TMP_ARG) &&
+                  !MachineInsn::RegKindAt(reg_arguments).IsDef() &&
+                  !IsFixedRegClass(MachineInsn::RegKindAt(reg_arguments).RegClass())) {
+-        fprintf(stderr, "Inefficient use of InTmpArg for argument %d", argument);
++        fprintf(stderr, "Inefficient use of InTmpArg for argument %zu", argument);
+         return false;
+       } else if ((arguments[argument].arg_type == ArgInfo::OUT_ARG) &&
+                  IsFixedRegClass(MachineInsn::RegKindAt(reg_arguments).RegClass())) {
+-        fprintf(stderr, "Incorrect use of OutArg for argument %d", argument);
++        fprintf(stderr, "Incorrect use of OutArg for argument %zu", argument);
+         return false;
+       } else if ((arguments[argument].arg_type == ArgInfo::OUT_TMP_ARG) &&
+                  !IsFixedRegClass(MachineInsn::RegKindAt(reg_arguments).RegClass())) {
+-        fprintf(stderr, "Inefficient use of OutTmpArg for argument %d", argument);
++        fprintf(stderr, "Inefficient use of OutTmpArg for argument %zu", argument);
+         return false;
+       } else if ((arguments[argument].arg_type == ArgInfo::IN_OUT_ARG) &&
+                  IsFixedRegClass(MachineInsn::RegKindAt(reg_arguments).RegClass())) {
+-        fprintf(stderr, "Incorrect use of InOutArg for argument %d", argument);
++        fprintf(stderr, "Incorrect use of InOutArg for argument %zu", argument);
+         return false;
+       } else if ((arguments[argument].arg_type == ArgInfo::IN_OUT_TMP_ARG) &&
+                  !IsFixedRegClass(MachineInsn::RegKindAt(reg_arguments).RegClass())) {
+-        fprintf(stderr, "Inefficient use of InOutTmpArg for argument %d", argument);
++        fprintf(stderr, "Inefficient use of InOutTmpArg for argument %zu", argument);
+         return false;
+       }
+       if (HaveInput(arguments[argument]) &&
+           !MachineInsn::RegKindAt(reg_arguments).IsInput()) {
+-        fprintf(stderr, "Argument %d does not accept input!", argument);
++        fprintf(stderr, "Argument %zu does not accept input!", argument);
+         return false;
+       } else if (!HaveInput(arguments[argument]) &&
+                  MachineInsn::RegKindAt(reg_arguments).IsInput()) {
+-        fprintf(stderr, "Argument %d requires valid input!", argument);
++        fprintf(stderr, "Argument %zu requires valid input!", argument);
+         return false;
+       }
+diff --git a/kernel_api/arm64/ptrace_regset.cc b/kernel_api/arm64/ptrace_regset.cc
+index 6331815..eb10428 100644
+--- a/kernel_api/arm64/ptrace_regset.cc
++++ b/kernel_api/arm64/ptrace_regset.cc
+@@ -1,5 +1,5 @@
+ // Copyright 2026 The Droidloom Authors
+ // SPDX-License-Identifier: Apache-2.0
+-
++// Modified by TapShift for Android 13.
+ #include "ptrace_regset.h"
+
+@@ -20,8 +20,12 @@
+ #include "native_bridge_support/guest_state_accessor/accessor.h"
+
+-#if defined(__x86_64__)
+-#include <sys/user.h>
+ #if defined(__BIONIC__)
+ #include "bionic/tls_defines.h"
++#endif
++
++// Use the existing unsupported-platform path if Bionic has no guest-state slot.
++#if defined(__x86_64__) && (!defined(__BIONIC__) || defined(TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE))
++#include <sys/user.h>
++#if defined(__BIONIC__)
+ static_assert(TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE == 10);
+ #endif
+diff --git a/native_bridge/native_bridge.cc b/native_bridge/native_bridge.cc
+index 19ca01d..ad650bf 100644
+--- a/native_bridge/native_bridge.cc
++++ b/native_bridge/native_bridge.cc
+@@ -1,5 +1,5 @@
+ /*
+  * Copyright (C) 2023 The Android Open Source Project
+- *
++ * Modified by TapShift for Android 13.
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -22,4 +22,5 @@
+ #include <sys/system_properties.h>
+
++#include <cstring>
+ #include <deque>
+ #include <map>
+@@ -31,22 +32,4 @@
+ #include "procinfo/process_map.h"
+
+-// region digitalis
+-#include <android/log.h>
+-#define DIGITALIS_LOG(...) __android_log_print(ANDROID_LOG_DEBUG, "berberis", __VA_ARGS__)
+-
+-#include <cstring>
+-
+-// arm64-guest-only prebuilt-app support (in-APK guest-lib extract fallback +
+-// Qt plugin-path injection) lives in a dedicated arm64-only translation unit
+-// (arm64/digitalis_app_support.cc) so its libziparchive dependency and code
+-// never enter the riscv64 native bridge. fdsan demotion below is likewise
+-// arm64-only.
+-#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+-#include <android/fdsan.h>
+-
+-#include "arm64/digitalis_app_support.h"
+-#endif
+-// endregion
+-
+ #include "berberis/base/algorithm.h"
+ #include "berberis/base/bit_util.h"
+@@ -66,4 +49,5 @@
+
+ #define LOG_NB TRACE
++#define DIGITALIS_LOG TRACE
+
+ extern "C" {
+@@ -180,30 +164,4 @@ void* NdktNativeBridge::LoadLibrary(const char* libpath,
+   UNUSED(init_finalized);
+
+-  // region digitalis
+-  // In-APK path fast path: when libpath is "<apk>!/<entry>" (Qt 6 apps that
+-  // ship native libs inside base.apk), the guest linker's own load of that
+-  // path is known to either fail fast (sister Qt 6 libs) or hang for >30 s
+-  // (observed with libQt6Widgets in VulkanCapsViewer 4.11 — first-launch
+-  // extraction inside the guest linker). Either way, the eventual successful
+-  // load is via our host-side ExtractInApkLibToCache + cache-path reload.
+-  // Skip the broken guest-linker `!/` attempt entirely and extract first.
+-  // This also turns the previously-hanging Widgets case into a one-time
+-  // host-side ZIP extract + a normal cache-path dlopen.
+-#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+-  if (libpath != nullptr && strstr(libpath, "!/") != nullptr) {
+-    std::string extracted = berberis::ExtractInApkLibToCache(libpath);
+-    if (!extracted.empty()) {
+-      void* cached = LoadGuestLibrary(extracted.c_str(), flags, ns);
+-      if (cached != nullptr) {
+-        return cached;
+-      }
+-      const char* cache_err = guest_loader_->DlError();
+-      DIGITALIS_LOG("LoadGuestLibrary for extracted %s failed: %s",
+-                    extracted.c_str(), cache_err ? cache_err : "(no error)");
+-    }
+-  }
+-#endif  // defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+-  // endregion
+-
+   void* handle = LoadGuestLibrary(libpath, flags, ns);
+   if (handle != nullptr) {
+@@ -211,11 +169,4 @@ void* NdktNativeBridge::LoadLibrary(const char* libpath,
+   }
+
+-  // region digitalis
+-  {
+-    const char* guest_err = guest_loader_->DlError();
+-    DIGITALIS_LOG("LoadGuestLibrary FAILED for %s: %s", libpath, guest_err ? guest_err : "(no error)");
+-  }
+-  // endregion
+-
+   // http://b/206676167: Do not fallback to host for libRS.so
+   if (berberis::Basename(libpath) == "libRS.so") {
+@@ -466,11 +417,4 @@ bool NdktNativeBridge::FinalizeInit() {
+   memcpy(berberis::ToHostAddr<char*>(addr), &__progname, sizeof(__progname));
+
+-  // region digitalis
+-#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+-  berberis::DigitalisInjectQtPluginPath(
+-      libc, [this](void* handle, const char* name) { return DlSym(handle, name); });
+-#endif  // defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+-  // endregion
+-
+   // Now, when guest libc and proxy-libc are loaded,
+   // remember mappings which guest code must not tamper with.
+@@ -533,25 +477,5 @@ bool native_bridge_initialize(const android::NativeBridgeRuntimeCallbacks* runti
+   berberis::InitBerberis();
+
+-  // region digitalis
+-#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+-  // bionic's fdsan enforces, per host file descriptor, that the object holding
+-  // it (a unique_fd, Parcel, Fence, DIR*, …) is the one that closes it. That
+-  // invariant assumes a single party owns the fd table. Under translation the
+-  // table is shared between host code and the guest, which issues raw close /
+-  // close_range / dup3 syscalls (often aggressively, e.g. anti-tamper SDKs
+-  // sweeping every fd) and so can close, replace, or reuse an fd a live host
+-  // object still owns. The kernel-level syscall does not update the host
+-  // fdsan owner table, so the host object's eventual close trips fdsan and a
+-  // FATAL level aborts the whole process. The per-syscall emulation
+-  // (RunGuestSyscall___NR_close / _close_range / _dup3) already avoids
+-  // destroying live host-owned fds, but it cannot close every race or
+-  // host-internal path. Demote fdsan to warn-once for the guest process so a
+-  // genuine cross-boundary ownership mismatch logs instead of killing the app
+-  // — matching the non-FATAL default real Android apps run with, while keeping
+-  // the diagnostic. Host-only proxy bugs still surface as the logged warning.
+-  android_fdsan_set_error_level(ANDROID_FDSAN_ERROR_LEVEL_WARN_ONCE);
+-#endif
+-  // endregion
+-
++  // Keep the host Android runtime's descriptor ownership checks unchanged.
+   char version[PROP_VALUE_MAX];
+   if (__system_property_get("ro.berberis.version", version)) {
+@@ -771,9 +695,5 @@ void* native_bridge_loadLibraryExt(const char* libpath, int flag, native_bridge_
+   LOG_NB("native_bridge_loadLibraryExt(path=%s)", libpath);
+
+-  // region digitalis
+-  void* result = g_ndkt_native_bridge.LoadLibrary(libpath, flag, ns);
+-  DIGITALIS_LOG("loadLibraryExt: result=%p dlerror=%s", result,
+-                result ? "ok" : (g_ndkt_native_bridge.DlError() ? g_ndkt_native_bridge.DlError() : "(null)"));
+-  return result;
+-  // endregion
++  // Leave the loader error available to native_bridge_getError.
++  return g_ndkt_native_bridge.LoadLibrary(libpath, flag, ns);
+ }

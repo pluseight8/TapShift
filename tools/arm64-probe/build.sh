@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# != 1 ]]; then
-    printf 'Usage: %s <output.apk>\n' "$0" >&2
+if [[ $# != 1 && ( $# != 2 || $2 != --no-extract ) ]]; then
+    printf 'Usage: %s <output.apk> [--no-extract]\n' "$0" >&2
     exit 2
 fi
 
@@ -25,6 +25,9 @@ if [[ -n ${ANDROID_NDK_HOME:-} ]]; then
         -Wl,-soname,libtapshift_arm64_probe.so "$src/arm64.c" -o "$lib/libtapshift_arm64_probe.so"
     "$cc" "${flags[@]}" -Wl,-soname,libregistered.so \
         "$src/registered.c" -o "$lib/libregistered.so"
+    # API 29 enables ELF TLS in the NDK. Earlier targets use emulated TLS.
+    "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang" \
+        "${flags[@]}" -Wl,-soname,libtapshift_arm64_tls.so "$src/tls.c" -o "$lib/libtapshift_arm64_tls.so"
     "$cc" "${flags[@]}" -Wl,-soname,libtapshift_arm64_gles.so \
         "$src/gles.c" -landroid -lEGL -lGLESv2 -o "$lib/libtapshift_arm64_gles.so"
     "$cc" "${flags[@]}" -Wl,-soname,libtapshift_arm64_vulkan.so -DTAPSHIFT_VK_LIBRARY \
@@ -38,16 +41,27 @@ fi
 javac --release 8 -cp "$jar" -d "$work/classes" "$src/Arm64Probe.java"
 "$tools/d8" --min-api 26 --lib "$jar" --output "$work/dex" \
     "$work/classes/io/github/pluseight8/tapshiftarm64/Arm64Probe.class"
-"$tools/aapt2" link -I "$jar" --manifest "$src/AndroidManifest.xml" \
+manifest="$src/AndroidManifest.xml"
+compression=()
+if [[ ${2:-} == --no-extract ]]; then
+    sed 's/android:extractNativeLibs="true"/android:extractNativeLibs="false"/' \
+        "$manifest" > "$work/AndroidManifest.xml"
+    manifest="$work/AndroidManifest.xml"
+    grep -Fq 'android:extractNativeLibs="false"' "$manifest"
+    compression=(-0)
+fi
+"$tools/aapt2" link -I "$jar" --manifest "$manifest" \
     --min-sdk-version 26 --target-sdk-version 33 -o "$work/base.apk"
 (
     cd "$work"
     zip -q -j base.apk dex/classes.dex
-    zip -q base.apk lib/arm64-v8a/*.so
+    zip -q "${compression[@]}" base.apk lib/arm64-v8a/*.so
 )
-"$tools/zipalign" -f -p 4 "$work/base.apk" "$work/aligned.apk"
+"$tools/zipalign" -P 16 -f 4 "$work/base.apk" "$work/aligned.apk"
 keytool -genkeypair -keystore "$work/probe.p12" -storetype PKCS12 \
     -storepass android -keypass android -alias local-probe -keyalg RSA -keysize 2048 \
     -validity 365 -dname 'CN=TapShift Local ARM64 Probe' >/dev/null 2>&1
 "$tools/apksigner" sign --ks "$work/probe.p12" --ks-pass pass:android --out "$output" "$work/aligned.apk"
+"$tools/apksigner" verify "$output"
+"$tools/zipalign" -c -P 16 4 "$output"
 printf 'ARM64-only diagnostic APK: %s\n' "$output"

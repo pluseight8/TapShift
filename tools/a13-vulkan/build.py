@@ -12,6 +12,9 @@ from pathlib import Path
 
 NBS_REVISION = '3d6ed1bcc2f0be54f92cf40458253647e8891176'
 TETO_REVISION = 'b58cc4b6143cc4e93f3cf6b62d549616c9c4fcee'
+STATE_HEADER = Path('guest_state/arm64/include/berberis/guest_state/guest_state_arch.h')
+STATE_SHA256 = '0cc4b1a4f6357f05306e9741a37e23c81d8190dd24bd2fb4fbfcd59dc6f52afd'
+BRIDGE_SHA256 = '98f7daba500e15dd6e660ee94b87fd28b940b3f50fa437fadafb094829e13682'
 REGISTRY_SHA256 = '8b739be4639e84de793b92325072a1e0c5db57d8f007f2989d9183d86070e58a'
 VULKAN = 'libvulkan.so'
 VDSO = 'libnative_bridge_vdso.so'
@@ -149,12 +152,26 @@ def build_guest(llvm, nbs, directory, symbols):
                     unit, directory / VDSO, '-o', directory / VULKAN], check=True)
 
 
+def proxy_headers(teto, root):
+    # Compile against the same ThreadState layout as the runtime and the
+    # pinned companion proxies, even when building inside the project tree.
+    dest = root / STATE_HEADER
+    dest.parent.mkdir(parents=True)
+    dest.write_bytes((teto / STATE_HEADER).read_bytes())
+    patch = Path(__file__).resolve().with_name('teto-android13.patch')
+    subprocess.run(['git', 'apply', f'--include={STATE_HEADER}', patch], cwd=root,
+                   env=os.environ | {'GIT_CEILING_DIRECTORIES': str(root.parent)}, check=True)
+    require(sha256(dest) == STATE_SHA256, 'Unexpected Android 13 thread layout')
+    return root / 'guest_state/arm64/include'
+
+
 def build_host(args, llvm, directory, symbols):
     source = args.nbs / 'android_api/libvulkan/proxy'
     generate_host(args, source, directory, symbols)
     version_map = directory / 'exports.map'
     version_map.write_text('{\n  global: InitProxyLibrary;\n  local: *;\n};\n')
-    directories = [directory, args.include, source, *sorted(args.teto.glob('*/include')),
+    headers = proxy_headers(args.teto, directory.parent.parent / 'headers')
+    directories = [directory, headers, args.include, source, *sorted(args.teto.glob('*/include')),
                    args.teto / 'guest_state/arm64/include', args.teto / 'guest_abi/arm64/include',
                    *sorted(args.nbs.glob('*/include'))]
     includes = [f'-I{path}' for path in directories]
@@ -192,6 +209,7 @@ def build(args):
     require(not args.output.exists(), f'Output directory already exists: {args.output}')
     check_revision(args.nbs, NBS_REVISION)
     check_revision(args.teto, TETO_REVISION)
+    require(sha256(args.teto_runtime) == BRIDGE_SHA256, 'Expected the Android 13 build from build-bridge.sh')
     require(sha256(args.registry) == REGISTRY_SHA256, 'Unexpected vk.xml revision')
     revision = (args.ndk / 'source.properties').read_text()
     require('Pkg.Revision = 29.0.14206865' in revision, 'Android NDK r29 (29.0.14206865) is required')

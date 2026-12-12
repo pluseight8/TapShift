@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import zipfile
 
-from build import VULKAN, elf_symbols, exports, output, require, sha256
+from build import BRIDGE_SHA256, VULKAN, elf_symbols, exports, output, require, sha256
 from stage import stage, verified_port
 
 
@@ -20,10 +20,10 @@ DISPATCH = {
     'NativeBridgeGetTrampolineForFunctionPointer',
     'NativeBridgeIsNativeBridgeFunctionPointer',
 }
-# The A13 adapter and libvk2.so must never enter this tree. Use the actual
-# bridge under its own SONAME, so libart is the only owner of RegisterNatives.
+# The legacy adapter and prebuilt bridge are both excluded. ART owns JNI
+# dispatch and the system keeps its own descriptor-checking policy.
 BRIDGE = 'lib64/libberberis_arm64.so'
-BRIDGE_SHA256 = '574998811309753e7e610260cb4749d1bc9899d85b044b0402e4e6487f5446b6'
+NOTICE_SHA256 = 'c9816e864e70b9717df3e10dc61382dc2f48e434082fc3a8a565b5d409cf463f'
 COMMON = (
     'bin/arm64/app_process64', 'bin/arm64/linker64', 'etc/ld.config.arm64.txt',
     'lib64/libberberis_exec_region.so', 'lib64/libcxx.so',
@@ -52,24 +52,40 @@ def check_art(libdir):
                     'libnativebridge lacks typed JNI callbacks')
 
 
-def stage_bridge(archive, system):
+def check_bridge(path, proxies=None):
+    require(sha256(path) == BRIDGE_SHA256, 'Unexpected Teto build, check the pinned inputs and toolchain')
+    dynamic = output('readelf', '-dW', path)
+    require(f'Library soname: [{path.name}]' in dynamic, 'Unexpected bridge SONAME')
+    imports = {name for name, _, _, _, section in elf_symbols(path) if section == 'UND'}
+    require('android_fdsan_set_error_level' not in imports, 'Bridge must preserve Android fdsan')
+    provided = exports(path)
+    require('NativeBridgeItf' in provided, 'Missing Native Bridge entry point')
+    if proxies is None:
+        return
+    libraries = sorted(proxies.glob('libberberis_proxy_*.so'))
+    require(len(libraries) == 21, 'Expected all 21 host proxies')
+    for proxy in libraries:
+        required = {name for name, _, binding, _, section in elf_symbols(proxy)
+                    if section == 'UND' and binding == 'GLOBAL' and '8berberis' in name}
+        require(required <= provided, f'Missing Teto exports for {proxy.name}: {sorted(required - provided)}')
+
+
+def stage_guest(archive, system):
     sources = {path: 'teto-a13/system/' + path for path in COMMON}
-    sources[BRIDGE] = 'teto-a13/system/lib64/libberberis_arm64_real.so'
     for name in archive.namelist():
         guest = GUEST_PATH.fullmatch(name)
         if guest and guest[1] != 'lib64/arm64/' + VULKAN:
             sources[guest[1]] = name
-    require(len(sources) == len(COMMON) + 1 + 42, 'Incomplete Android 13 guest libraries')
+    require(len(sources) == len(COMMON) + 42, 'Incomplete Android 13 guest libraries')
     for relative, name in sources.items():
         dest = system / relative
         dest.parent.mkdir(parents=True, exist_ok=True)
         with dest.open('xb') as f:
             f.write(archive.read(name))
         dest.chmod(0o755 if relative.startswith('bin/') else 0o644)
-    require(sha256(system / BRIDGE) == BRIDGE_SHA256, 'Unexpected Teto implementation')
 
 
-def assemble(port, vulkan, art, destination):
+def assemble(port, vulkan, art, bridge, destination):
     require(not os.path.lexists(destination), f'Output already exists: {destination}')
     with tempfile.TemporaryDirectory(prefix='a13-art-', dir=destination.parent) as tmp:
         result = Path(tmp) / 'result'
@@ -82,10 +98,22 @@ def assemble(port, vulkan, art, destination):
 
         proxies = Path(tmp) / 'proxies'
         stage(port, vulkan, proxies)
+        target = system / BRIDGE
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(bridge / target.name, target)
+        check_bridge(target, proxies / 'host')
         with verified_port(port) as archive:
-            stage_bridge(archive, system)
+            stage_guest(archive, system)
             for name in ('NOTICE', 'LICENSE.teto'):
                 (result / name).write_bytes(archive.read('teto-a13/' + name))
+        require(sha256(bridge / 'LICENSE.teto') == sha256(result / 'LICENSE.teto'),
+                'Different Teto licenses in source tree and Android port')
+        shutil.copyfile(bridge / 'NOTICE.teto', result / 'NOTICE.teto')
+        require(sha256(result / 'NOTICE.teto') == NOTICE_SHA256, 'Unexpected Teto notice')
+        with (result / 'NOTICE').open('a', encoding='utf-8') as notice:
+            notice.write('\nTapShift Android 13 build changes are in teto-android13.patch.\n'
+                         'The prebuilt bridge and RegisterNatives shim are excluded.\n'
+                         'See NOTICE.teto and LICENSE.teto for the rebuilt bridge.\n')
         shutil.copyfile(Path(__file__).resolve().parents[1] / 'a13-art/LICENSE',
                         result / 'LICENSE.art')
         for path in (proxies / 'host').iterdir():
@@ -107,12 +135,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', required=True, type=Path, help='Pinned Teto A13 v1.0.0 ZIP')
     parser.add_argument('--vulkan', required=True, type=Path, help='Output directory of build.py')
+    parser.add_argument('--bridge', required=True, type=Path, help='Output of build-bridge.sh')
     parser.add_argument('--art', required=True, type=Path,
                         help='Trusted local API 33 build with patched libart.so and libnativebridge.so')
     parser.add_argument('--output', required=True, type=Path, help='New directory under an existing parent')
     args = parser.parse_args()
     try:
-        assemble(args.port, args.vulkan, args.art, args.output)
+        assemble(args.port, args.vulkan, args.art, args.bridge, args.output)
     except (OSError, ValueError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         parser.exit(1, f'{parser.prog}: {error}\n')
 
