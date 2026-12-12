@@ -74,6 +74,13 @@ select_android_gl() {
 
 # Guesthouse identifies its VM by the configured executable's argv[0].
 launch() {
+    # Venus needs the server staged with this QEMU. The fallback in
+    # libvirglrenderer is an absolute build path outside the runtime.
+    export RENDER_SERVER_EXEC_PATH="${0%/*}/virgl_render_server"
+    if [[ ! -x "$RENDER_SERVER_EXEC_PATH" ]]; then
+        echo "Missing virgl_render_server in the TapShift QEMU package." >&2
+        exit 1
+    fi
     android=0
     for argument do
         if [ "$argument" = virtconsole,chardev=android-shell ]; then

@@ -719,9 +719,19 @@ mod linux {
         {
             return Err("Android заявляет arm64-v8a, но Native Bridge на x86-64 отключён.".into());
         }
+        let sdk = property("ro.build.version.sdk", deadline)?
+            .parse::<u32>()
+            .ok()
+            .filter(|&sdk| sdk > 0)
+            .ok_or("Android не сообщил корректный уровень API для проверки JNI.")?;
         let user = AndroidUser::from_existing_transport(serial.as_deref(), deadline)?.ok_or(
             "Для проверки выполнения ARM64 нужен уже авторизованный локальный ADB этой сессии.",
         )?;
+        let critical = if sdk >= abi::NAMED_CRITICAL_SDK {
+            "CriticalNative через регистрацию и по имени"
+        } else {
+            "CriticalNative через регистрацию"
+        };
         let rounds = 200_000;
         let mut report = String::new();
         for seed in [734_126_251, 7_019_232_145_678_901_234] {
@@ -742,7 +752,7 @@ mod linux {
             let output = adb::shell(&user.transport, &command, deadline)
                 .map_err(|error| format!("Проверка ARM64 прервана: {error}"))?;
             user.require_current(deadline)?;
-            let elapsed = abi::arm64_probe_result(&output, seed, rounds).ok_or_else(|| {
+            let elapsed = abi::arm64_probe_result(&output, seed, rounds, sdk).ok_or_else(|| {
                 if output.lines().any(|line| line == "INSTRUMENTATION_RESULT: shortMsg=Process crashed.") {
                     return "Процесс ARM64-пробы аварийно завершился. Проверьте поддержку JNI в Native Bridge этой версии Android.".into();
                 }
@@ -753,16 +763,21 @@ mod linux {
                 match details {
                     Some("normal") => "ARM64 вернул неверный результат для обычного метода RegisterNatives.".into(),
                     Some("critical") => "ARM64 вернул неверный результат для метода @CriticalNative через RegisterNatives.".into(),
+                    Some("critical_by_name") => "ARM64 вернул неверный результат для метода @CriticalNative при поиске по имени.".into(),
                     Some(details) => format!(
                         "Android не подтвердил выполнение ARM64. {}",
                         details.chars().filter(|ch| !ch.is_control()).take(300).collect::<String>()
                     ),
+                    None if sdk >= abi::NAMED_CRITICAL_SDK
+                        && output.lines().any(|line| line == "INSTRUMENTATION_RESULT: tapshift_jni=pass")
+                        && !output.lines().any(|line| line.starts_with("INSTRUMENTATION_RESULT: critical_by_name=")) =>
+                        "Нет результата @CriticalNative по имени. Обновите ARM64-пробу из tools/arm64-probe с NDK.".into(),
                     None => "Android не подтвердил все вызовы ARM64. Проверьте версию пробы с NDK и результаты RegisterNatives и CriticalNative.".into(),
                 }
             })?;
             let _ = writeln!(
                 report,
-                "ARM64 JNI · seed {seed} · {rounds} итераций за {elapsed} нс · fold, RegisterNatives и CriticalNative совпали с эталоном"
+                "ARM64 JNI · seed {seed} · {rounds} итераций за {elapsed} нс · fold, RegisterNatives и {critical} совпали с эталоном"
             );
         }
         Ok(report.trim_end().into())

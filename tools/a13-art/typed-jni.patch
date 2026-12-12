@@ -1,0 +1,276 @@
+TapShift changes for Android 13 ART, based on android-13.0.0_r75.
+Copyright (C) The Android Open Source Project
+Copyright (C) 2026 TapShift contributors
+SPDX-License-Identifier: Apache-2.0
+
+Forward the call convention decided by ArtMethod at resolution time. Use
+v8 for guest pointer classification so RegisterNatives never needs to be
+replaced and a host method keeps its original pointer.
+
+diff --git a/libnativebridge/include/nativebridge/native_bridge.h b/libnativebridge/include/nativebridge/native_bridge.h
+index 2199bab5521f140b840c4f33888bd18a94ececb9..281f549b0c7273d0b2bd69a8afbccf2086b7a492 100644
+--- a/libnativebridge/include/nativebridge/native_bridge.h
++++ b/libnativebridge/include/nativebridge/native_bridge.h
+@@ -83,6 +83,24 @@ void* NativeBridgeLoadLibrary(const char* libpath, int flag);
+ // Get a native bridge trampoline for specified native method.
+ void* NativeBridgeGetTrampoline(void* handle, const char* name, const char* shorty, uint32_t len);
+
++// ART-internal typed JNI lookup. Keep the platform entry point above unchanged.
++enum JNICallType {
++  kJNICallTypeRegular = 1,
++  kJNICallTypeCriticalNative = 2,
++};
++
++void* NativeBridgeGetTrampoline2(void* handle,
++                                 const char* name,
++                                 const char* shorty,
++                                 uint32_t len,
++                                 enum JNICallType type);
++
++bool NativeBridgeIsNativeBridgeFunctionPointer(const void* method);
++void* NativeBridgeGetTrampolineForFunctionPointer(const void* method,
++                                                  const char* shorty,
++                                                  uint32_t len,
++                                                  enum JNICallType type);
++
+ // True if native library paths are valid and is for an ABI that is supported by native bridge.
+ // The *libpath* must point to a library.
+ //
+@@ -387,6 +405,20 @@ struct NativeBridgeCallbacks {
+   // If native bridge is used in app-zygote (in doPreload()) this callback is
+   // required to clean-up the environment before the fork (see b/146904103).
+   void (*preZygoteFork)();
++
++  // Version 7. Field order and call types match the AOSP Native Bridge ABI.
++  void* (*getTrampolineWithJNICallType)(void* handle,
++                                        const char* name,
++                                        const char* shorty,
++                                        uint32_t len,
++                                        enum JNICallType type);
++  void* (*getTrampolineForFunctionPointer)(const void* method,
++                                           const char* shorty,
++                                           uint32_t len,
++                                           enum JNICallType type);
++
++  // Version 8. RegisterNatives may receive both host and translated functions.
++  bool (*isNativeBridgeFunctionPointer)(const void* method);
+ };
+
+ // Runtime interfaces to native bridge.
+diff --git a/libnativebridge/native_bridge.cc b/libnativebridge/native_bridge.cc
+index fb13d62be00298afa8333e954d07b24c6464018c..141b117afcb421a763bc6b9b76501cebaa2a131c 100644
+--- a/libnativebridge/native_bridge.cc
++++ b/libnativebridge/native_bridge.cc
+@@ -131,6 +131,8 @@ enum NativeBridgeImplementationVersion {
+   RUNTIME_NAMESPACE_VERSION = 5,
+   // The version with pre-zygote-fork hook to support app-zygotes.
+   PRE_ZYGOTE_FORK_VERSION = 6,
++  TYPED_JNI_VERSION = 7,
++  FUNCTION_POINTER_CHECK_VERSION = 8,
+ };
+
+ // Whether we had an error at some point.
+@@ -214,12 +216,26 @@ static bool isCompatibleWith(const uint32_t version) {
+
+   // If this is a v2+ bridge, it may not be forwards- or backwards-compatible. Check.
+   if (callbacks->version >= SIGNAL_VERSION) {
+-    return callbacks->isCompatibleWith(version);
++    return callbacks->isCompatibleWith != nullptr && callbacks->isCompatibleWith(version);
+   }
+
+   return true;
+ }
+
++// API 33's legacy bridges keep their original dispatch. For a typed bridge,
++// v7 alone is insufficient: this runtime must be able to tell host and guest
++// RegisterNatives pointers apart, including in the same class loader.
++static bool HasJniDispatch() {
++  if (callbacks->version < TYPED_JNI_VERSION) {
++    return callbacks->getTrampoline != nullptr;
++  }
++  return callbacks->version >= FUNCTION_POINTER_CHECK_VERSION &&
++         isCompatibleWith(FUNCTION_POINTER_CHECK_VERSION) &&
++         callbacks->isNativeBridgeFunctionPointer != nullptr &&
++         callbacks->getTrampolineWithJNICallType != nullptr &&
++         callbacks->getTrampolineForFunctionPointer != nullptr;
++}
++
+ static void CloseNativeBridge(bool with_error) {
+   state = NativeBridgeState::kClosed;
+   had_error |= with_error;
+@@ -259,12 +275,12 @@ bool LoadNativeBridge(const char* nb_library_filename,
+         callbacks = reinterpret_cast<NativeBridgeCallbacks*>(dlsym(handle,
+                                                                    kNativeBridgeInterfaceSymbol));
+         if (callbacks != nullptr) {
+-          if (isCompatibleWith(NAMESPACE_VERSION)) {
++          if (isCompatibleWith(NAMESPACE_VERSION) && HasJniDispatch()) {
+             // Store the handle for later.
+             native_bridge_handle = handle;
+           } else {
+-            ALOGW("Unsupported native bridge API in %s (is version %d not compatible with %d)",
+-                  nb_library_filename, callbacks->version, NAMESPACE_VERSION);
++            ALOGW("Unsupported native bridge API or incomplete JNI callbacks in %s (version %u)",
++                  nb_library_filename, callbacks->version);
+             callbacks = nullptr;
+             dlclose(handle);
+           }
+@@ -569,10 +585,39 @@ void* NativeBridgeLoadLibrary(const char* libpath, int flag) {
+
+ void* NativeBridgeGetTrampoline(void* handle, const char* name, const char* shorty,
+                                 uint32_t len) {
+-  if (NativeBridgeInitialized()) {
+-    return callbacks->getTrampoline(handle, name, shorty, len);
++  return NativeBridgeGetTrampoline2(handle, name, shorty, len, kJNICallTypeRegular);
++}
++
++void* NativeBridgeGetTrampoline2(void* handle,
++                                 const char* name,
++                                 const char* shorty,
++                                 uint32_t len,
++                                 JNICallType type) {
++  if (!NativeBridgeInitialized()) {
++    return nullptr;
+   }
+-  return nullptr;
++  if (callbacks->version >= FUNCTION_POINTER_CHECK_VERSION) {
++    return callbacks->getTrampolineWithJNICallType(handle, name, shorty, len, type);
++  }
++  if (type == kJNICallTypeCriticalNative) {
++    return nullptr;  // A regular JNI wrapper would prepend two invalid arguments.
++  }
++  return callbacks->getTrampoline(handle, name, shorty, len);
++}
++
++bool NativeBridgeIsNativeBridgeFunctionPointer(const void* method) {
++  return NativeBridgeInitialized() && callbacks->version >= FUNCTION_POINTER_CHECK_VERSION &&
++         callbacks->isNativeBridgeFunctionPointer(method);
++}
++
++void* NativeBridgeGetTrampolineForFunctionPointer(const void* method,
++                                                  const char* shorty,
++                                                  uint32_t len,
++                                                  JNICallType type) {
++  if (!NativeBridgeInitialized() || callbacks->version < FUNCTION_POINTER_CHECK_VERSION) {
++    return nullptr;
++  }
++  return callbacks->getTrampolineForFunctionPointer(method, shorty, len, type);
+ }
+
+ bool NativeBridgeIsSupported(const char* libpath) {
+diff --git a/runtime/jni/java_vm_ext.cc b/runtime/jni/java_vm_ext.cc
+index f41b6c06fa8f9a558422d1c0f26f32c5221f4bcc..cf475012d3f79e094005bacd59216cf54c0ce406 100644
+--- a/runtime/jni/java_vm_ext.cc
++++ b/runtime/jni/java_vm_ext.cc
+@@ -162,10 +162,12 @@ class SharedLibrary {
+   }
+
+   // No mutator lock since dlsym may block for a while if another thread is doing dlopen.
+-  void* FindSymbol(const std::string& symbol_name, const char* shorty = nullptr)
++  void* FindSymbol(const std::string& symbol_name,
++                   const char* shorty,
++                   android::JNICallType type = android::kJNICallTypeRegular)
+       REQUIRES(!Locks::mutator_lock_) {
+     return NeedsNativeBridge()
+-        ? FindSymbolWithNativeBridge(symbol_name, shorty)
++        ? FindSymbolWithNativeBridge(symbol_name, shorty, type)
+         : FindSymbolWithoutNativeBridge(symbol_name);
+   }
+
+@@ -177,12 +179,17 @@ class SharedLibrary {
+     return dlsym(handle_, symbol_name.c_str());
+   }
+
+-  void* FindSymbolWithNativeBridge(const std::string& symbol_name, const char* shorty)
++  void* FindSymbolWithNativeBridge(const std::string& symbol_name,
++                                   const char* shorty,
++                                   android::JNICallType type)
+       REQUIRES(!Locks::mutator_lock_) {
+     CHECK(NeedsNativeBridge());
+
+-    uint32_t len = 0;
+-    return android::NativeBridgeGetTrampoline(handle_, symbol_name.c_str(), shorty, len);
++    if (shorty == nullptr) {  // JNI_OnLoad / JNI_OnUnload.
++      return android::NativeBridgeGetTrampoline(handle_, symbol_name.c_str(), nullptr, 0);
++    }
++    return android::NativeBridgeGetTrampoline2(
++        handle_, symbol_name.c_str(), shorty, strlen(shorty), type);
+   }
+
+  private:
+@@ -283,6 +290,8 @@ class Libraries {
+     CHECK(declaring_class_loader_allocator != nullptr);
+     // TODO: Avoid calling GetShorty here to prevent dirtying dex pages?
+     const char* shorty = m->GetShorty();
++    const auto type = m->IsCriticalNative() ? android::kJNICallTypeCriticalNative
++                                            : android::kJNICallTypeRegular;
+     void* native_code = nullptr;
+     if (can_suspend) {
+       // Go to suspended since dlsym may block for a long time if other threads are using dlopen.
+@@ -290,12 +299,14 @@ class Libraries {
+       native_code = FindNativeMethodInternal(self,
+                                              declaring_class_loader_allocator,
+                                              shorty,
++                                             type,
+                                              jni_short_name,
+                                              jni_long_name);
+     } else {
+       native_code = FindNativeMethodInternal(self,
+                                              declaring_class_loader_allocator,
+                                              shorty,
++                                             type,
+                                              jni_short_name,
+                                              jni_long_name);
+     }
+@@ -313,6 +324,7 @@ class Libraries {
+   void* FindNativeMethodInternal(Thread* self,
+                                  void* declaring_class_loader_allocator,
+                                  const char* shorty,
++                                 android::JNICallType type,
+                                  const std::string& jni_short_name,
+                                  const std::string& jni_long_name)
+       REQUIRES(!Locks::jni_libraries_lock_) {
+@@ -326,9 +338,9 @@ class Libraries {
+       }
+       // Try the short name then the long name...
+       const char* arg_shorty = library->NeedsNativeBridge() ? shorty : nullptr;
+-      void* fn = library->FindSymbol(jni_short_name, arg_shorty);
++      void* fn = library->FindSymbol(jni_short_name, arg_shorty, type);
+       if (fn == nullptr) {
+-        fn = library->FindSymbol(jni_long_name, arg_shorty);
++        fn = library->FindSymbol(jni_long_name, arg_shorty, type);
+       }
+       if (fn != nullptr) {
+         VLOG(jni) << "[Found native code for " << jni_long_name
+diff --git a/runtime/jni/jni_internal.cc b/runtime/jni/jni_internal.cc
+index e3153fdacea86909aa566da557c5e5d2240748c9..426ce35e7aa61a98e23a739edf1e4743c2047f9e 100644
+--- a/runtime/jni/jni_internal.cc
++++ b/runtime/jni/jni_internal.cc
+@@ -57,6 +57,7 @@
+ #include "mirror/string-alloc-inl.h"
+ #include "mirror/string-inl.h"
+ #include "mirror/throwable.h"
++#include "nativebridge/native_bridge.h"
+ #include "nativehelper/scoped_local_ref.h"
+ #include "parsed_options.h"
+ #include "reflection.h"
+@@ -2680,6 +2681,20 @@ class JNI {
+         // TODO: make this a hard register error in the future.
+       }
+
++      // Only a v8 bridge can identify guest code without guessing from a class
++      // loader. Host methods in a translated process still use their own ABI.
++      if (UNLIKELY(android::NativeBridgeIsNativeBridgeFunctionPointer(fnPtr))) {
++        uint32_t length;
++        const char* shorty = m->GetShorty(&length);
++        const auto type = m->IsCriticalNative() ? android::kJNICallTypeCriticalNative
++                                                : android::kJNICallTypeRegular;
++        fnPtr = android::NativeBridgeGetTrampolineForFunctionPointer(fnPtr, shorty, length, type);
++        if (UNLIKELY(fnPtr == nullptr)) {
++          soa.Self()->ThrowNewExceptionF("Ljava/lang/UnsatisfiedLinkError;",
++                                         "Native bridge failed to register %s%s", name, sig);
++          return JNI_ERR;
++        }
++      }
+       const void* final_function_ptr = class_linker->RegisterNative(soa.Self(), m, fnPtr);
+       UNUSED(final_function_ptr);
+     }

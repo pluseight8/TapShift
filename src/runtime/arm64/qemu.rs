@@ -509,9 +509,45 @@ mod tests {
         fs::create_dir_all(source).unwrap();
         write_program(
             &source.join(QEMU),
-            b"#!/bin/sh\ncase \"$*\" in *tapshift-probe*) echo \"Parameter 'honor-guest-pat' does not accept value 'tapshift-probe'\" >&2; exit 1 ;; esac\nprintf '%s\\n' \"$@\"",
+            br#"#!/bin/sh
+case "$*" in
+    *tapshift-probe*) echo "Parameter 'honor-guest-pat' does not accept value 'tapshift-probe'" >&2; exit 1 ;;
+    *show-renderer*) printf %s "$RENDER_SERVER_EXEC_PATH" ;;
+    *) printf '%s\n' "$@" ;;
+esac
+"#,
         );
         write_program(&source.join(RENDERER), b"#!/bin/sh\n");
+    }
+
+    #[test]
+    fn venus_uses_the_staged_server_even_after_environment_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("input");
+        let root = dir.path().join("data with spaces");
+        write_input_package(&source);
+        let launcher = stage_launcher(&root, &source, None, None, false).unwrap();
+        let server = launcher.with_file_name(RENDERER);
+        let mut command = std::process::Command::new(&launcher);
+        command.args([
+            "-name",
+            "show-renderer",
+            "-device",
+            "virtconsole,chardev=android-shell",
+        ]);
+        for inherited in [None, Some("/not/the/package")] {
+            command.env_remove("RENDER_SERVER_EXEC_PATH");
+            if let Some(path) = inherited {
+                command.env("RENDER_SERVER_EXEC_PATH", path);
+            }
+            let result = command.output().unwrap();
+            assert!(result.status.success());
+            assert_eq!(result.stdout, server.as_os_str().as_encoded_bytes());
+        }
+        fs::remove_file(server).unwrap();
+        let missing = command.output().unwrap();
+        assert!(!missing.status.success());
+        assert!(String::from_utf8_lossy(&missing.stderr).contains(RENDERER));
     }
 
     #[test]

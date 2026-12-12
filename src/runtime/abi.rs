@@ -58,7 +58,9 @@ pub(super) fn gles_version(value: &str) -> Option<(u32, u32)> {
     (major != 0).then_some((major, value & 0xffff))
 }
 
-pub(super) fn arm64_probe_result(output: &str, seed: u64, rounds: u32) -> Option<u64> {
+pub(super) const NAMED_CRITICAL_SDK: u32 = 33;
+
+pub(super) fn arm64_probe_result(output: &str, seed: u64, rounds: u32, sdk: u32) -> Option<u64> {
     if !(1..=1_000_000).contains(&rounds) {
         return None;
     }
@@ -88,15 +90,18 @@ pub(super) fn arm64_probe_result(output: &str, seed: u64, rounds: u32) -> Option
     }
     // Both registered functions have the same Java signature. ART passes
     // JNIEnv* and jclass only to the non-critical one.
+    const STEP: u64 = 0x9e3779b97f4a7c15;
     const MULTIPLIER: u64 = 0xd6e8feb86659fd93;
     let mix = |input: u64, i: u32| {
         input
-            .wrapping_add(0x9e3779b97f4a7c15 + u64::from(i))
+            .wrapping_add(STEP + u64::from(i))
             .rotate_right(17)
             .wrapping_mul(MULTIPLIER)
     };
     let hex = |key| u64::from_str_radix(value(key)?, 16).ok();
-    if hex("registered")? != mix(seed, rounds) || hex("critical")? != mix(seed ^ MULTIPLIER, rounds)
+    if hex("registered")? != mix(seed, rounds)
+        || hex("critical")? != mix(seed ^ MULTIPLIER, rounds)
+        || (sdk >= NAMED_CRITICAL_SDK && hex("critical_by_name")? != mix(seed ^ STEP, rounds))
     {
         return None;
     }
@@ -194,14 +199,24 @@ mod tests {
             INSTRUMENTATION_RESULT: tapshift_jni=pass\n\
             INSTRUMENTATION_RESULT: registered=22de775b7c40785\n\
             INSTRUMENTATION_RESULT: critical=6cfc05e05a0cfd76\n\
+            INSTRUMENTATION_RESULT: critical_by_name=c5e82870fe320e84\n\
             INSTRUMENTATION_RESULT: abis=x86_64,arm64-v8a\n\
             INSTRUMENTATION_RESULT: seed=734126251\nINSTRUMENTATION_RESULT: rounds=200000\n\
             INSTRUMENTATION_RESULT: actual=3c7d294ee20d2b08\n\
             INSTRUMENTATION_RESULT: expected=3c7d294ee20d2b08\n\
             INSTRUMENTATION_RESULT: native_elapsed_ns=1000\nINSTRUMENTATION_CODE: -1";
-        let parse = |output: &str| arm64_probe_result(output, 734_126_251, 200_000);
+        let parse = |output: &str| arm64_probe_result(output, 734_126_251, 200_000, 33);
         assert_eq!(parse(good), Some(1000));
-        assert!(arm64_probe_result(good, 1, 200_000).is_none());
+        assert!(arm64_probe_result(good, 1, 200_000, 33).is_none());
+        let older = good.replace(
+            "INSTRUMENTATION_RESULT: critical_by_name=c5e82870fe320e84\n",
+            "",
+        );
+        assert_eq!(
+            arm64_probe_result(&older, 734_126_251, 200_000, 32),
+            Some(1000)
+        );
+        assert!(arm64_probe_result(&older, 734_126_251, 200_000, 34).is_none());
         assert!(parse(&good.replace("actual=3c7d294ee20d2b08", "actual=1")).is_none());
         assert!(parse(&good.replace("CODE: -1", "CODE: 0")).is_none());
         assert!(parse(&good.replace("arm64-v8a", "arm64-v8a-extra")).is_none());
@@ -209,11 +224,13 @@ mod tests {
             "tapshift_jni=pass",
             "registered=22de775b7c40785",
             "critical=6cfc05e05a0cfd76",
+            "critical_by_name=c5e82870fe320e84",
         ] {
             assert!(parse(&good.replace(field, "")).is_none());
             assert!(parse(&format!("INSTRUMENTATION_RESULT: {field}\n{good}")).is_none());
         }
         assert!(parse(&good.replace("6cfc05e05a0cfd76", "22de775b7c40785")).is_none());
+        assert!(parse(&good.replace("c5e82870fe320e84", "6cfc05e05a0cfd76")).is_none());
         assert!(parse(&good.replace("22de775b7c40785", "0")).is_none());
     }
 

@@ -78,6 +78,7 @@ case "$program $1" in
         case "$*" in
             'prop get ro.product.cpu.abilist') echo 'x86_64,arm64-v8a,x86' ;;
             'prop get ro.dalvik.vm.native.bridge') echo 'libberberis_arm64.so' ;;
+            'prop get ro.build.version.sdk') echo "${TEST_ANDROID_SDK:-33}" ;;
             'prop get sys.boot_completed')
                 if [ -f "$XDG_DATA_HOME/booting" ]; then
                     echo 1

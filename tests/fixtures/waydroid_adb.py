@@ -42,10 +42,11 @@ def probe_output(mode, seed):
 
     # Reproduce the Java probe's overflow and unsigned rotate in Python.
     mask = (1 << 64) - 1
+    step = 0x9e3779b97f4a7c15
     multiplier = 0xd6e8feb86659fd93
 
     def mix(state, i):
-        state = (state + 0x9e3779b97f4a7c15 + i) & mask
+        state = (state + step + i) & mask
         return ((state >> 17 | state << 47) * multiplier) & mask
 
     folded = seed
@@ -59,6 +60,10 @@ def probe_output(mode, seed):
     if mode != "arm64-legacy":
         fields.update(registered=f"{mix(seed, ROUNDS):x}",
                       critical=f"{mix(seed ^ multiplier, ROUNDS):x}", tapshift_jni="pass")
+        if mode not in ("arm64-api32", "arm64-missing-named"):
+            fields["critical_by_name"] = f"{mix(seed ^ step, ROUNDS):x}"
+            if mode == "arm64-wrong-named" and seed == 7_019_232_145_678_901_234:
+                fields["critical_by_name"] = fields["critical"]
     return "".join(f"INSTRUMENTATION_RESULT: {k}={v}\n" for k, v in fields.items()) + "INSTRUMENTATION_CODE: -1\n"
 
 
@@ -243,6 +248,8 @@ def run_case(server, binary, root, mode, action, expected):
                WAYLAND_DISPLAY=str(root / "wayland-test"),
                TEST_LAUNCHABLE_PACKAGE=STORE if mode.removeprefix("verify-") in ("unauthorized", "offline") else "com.android.deskclock",
                TEST_SESSION="stopped" if cold else "running")
+    if action == "check-arm64":
+        env["TEST_ANDROID_SDK"] = {"arm64-api32": "32", "arm64-invalid-sdk": "unknown"}.get(mode, "33")
     if mode in ("late-lease", "replaced-lease", "window-reconnect", "verify-late"):
         env["TEST_LEASE"] = "replaced" if mode == "replaced-lease" else "late"
         if not cold:
@@ -256,9 +263,11 @@ def run_case(server, binary, root, mode, action, expected):
     evidence = f"{mode}: {result.stdout}{result.stderr}\nWaydroid: {calls}\nADB: {case.shell}"
     assert not case.errors, (case.errors, evidence)
     if action == "check-arm64":
-        assert result.returncode == (0 if mode == "arm64-pass" else 1), evidence
+        assert result.returncode == (0 if mode in ("arm64-pass", "arm64-api32") else 1), evidence
         assert case.shell == expected, evidence
         assert all(c == "status" or c.startswith("prop get ") for c in calls), evidence
+        if mode == "arm64-missing-named":
+            assert "@CriticalNative по имени" in result.stderr, evidence
         return
     assert (result.returncode == 0) == (bool(expected) and mode != "game-exit"), evidence
     assert "app list" in calls, evidence
@@ -390,8 +399,13 @@ def main():
             first, second = PROBE_COMMANDS
             before = [CURRENT, PROBE_DUMP, CURRENT]
             once = before + [first, CURRENT]
+            twice = once + [PROBE_DUMP, CURRENT, second, CURRENT]
             for mode, commands in [
-                ("arm64-pass", once + [PROBE_DUMP, CURRENT, second, CURRENT]),
+                ("arm64-pass", twice),
+                ("arm64-api32", twice),
+                ("arm64-invalid-sdk", []),
+                ("arm64-missing-named", once),
+                ("arm64-wrong-named", twice),
                 ("arm64-legacy", once),
                 ("arm64-crash", once),
                 ("arm64-wrong-abi", [CURRENT, PROBE_DUMP]),

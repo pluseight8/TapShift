@@ -22,7 +22,9 @@ adb -s "$SERIAL" uninstall io.github.pluseight8.tapshiftarm64
 am instrument -w -e jni registered -e seed 734126251 -e rounds 200000 io.github.pluseight8.tapshiftarm64/.Arm64Probe
 ```
 
-Для этих аргументов ожидаются `tapshift_arm64=pass`, `tapshift_jni=pass`, одинаковые `actual` и `expected`, `registered=22de775b7c40785`, `critical=6cfc05e05a0cfd76` и `INSTRUMENTATION_CODE: -1`. При сборке без NDK с помощью `clang` и `ld.lld` доступен только вызов по имени без `-e jni registered`. Такой APK не проходит полную проверку.
+Для этих аргументов ожидаются `tapshift_arm64=pass`, `tapshift_jni=pass`, одинаковые `actual` и `expected`, `registered=22de775b7c40785`, `critical=6cfc05e05a0cfd76` и `INSTRUMENTATION_CODE: -1`. На Android 13 и новее проба дополнительно вызывает `@CriticalNative` по имени без `RegisterNatives`. Java и Rust независимо проверяют результат `critical_by_name=c5e82870fe320e84`.
+
+При сборке без NDK с помощью `clang` и `ld.lld` доступен только вызов по имени без `-e jni registered`. Такой APK не проходит полную проверку.
 
 Время в выводе относится только к вычислению `fold`.
 

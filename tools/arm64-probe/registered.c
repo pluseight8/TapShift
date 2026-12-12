@@ -24,6 +24,12 @@ static jlong critical(jlong seed, jint rounds) {
     return mix((uint64_t)seed ^ MULTIPLIER, rounds);
 }
 
+// Leave this method out of RegisterNatives so ART must resolve it by name.
+JNIEXPORT jlong JNICALL
+Java_io_github_pluseight8_tapshiftarm64_Arm64Probe_criticalByName(jlong seed, jint rounds) {
+    return mix((uint64_t)seed ^ STEP, rounds);
+}
+
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)reserved;
     JNIEnv *env;

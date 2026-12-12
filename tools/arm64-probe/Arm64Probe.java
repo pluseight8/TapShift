@@ -23,6 +23,8 @@ public final class Arm64Probe extends Instrumentation {
     private static native long registered(long seed, int rounds);
     @CriticalNative
     private static native long critical(long seed, int rounds);
+    @CriticalNative
+    private static native long criticalByName(long seed, int rounds);
     private static native boolean glesReadback(Bundle result);
     private static native boolean rgbaReadback(Bundle result);
     private static native boolean vulkanReadback(Bundle result, boolean prefill);
@@ -84,6 +86,13 @@ public final class Arm64Probe extends Instrumentation {
                     throw new IllegalStateException("critical");
                 }
                 result.putString("critical", Long.toHexString(fast));
+                if (Build.VERSION.SDK_INT >= 33) {
+                    long named = criticalByName(seed, rounds);
+                    if (named != Long.rotateRight((seed ^ STEP) + STEP + rounds, 17) * MULTIPLIER) {
+                        throw new IllegalStateException("critical_by_name");
+                    }
+                    result.putString("critical_by_name", Long.toHexString(named));
+                }
                 result.putString("tapshift_jni", "pass");
             }
             result.putString("tapshift_arm64", "pass");

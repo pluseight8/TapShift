@@ -1,9 +1,11 @@
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
 
+import assemble
 import stage
 
 
@@ -62,6 +64,36 @@ class StageTest(unittest.TestCase):
         guest.write_bytes(b'guest!')
         with self.assertRaisesRegex(ValueError, 'guest-libvulkan'):
             stage.verify_reference(self.root, self.result)
+
+    def test_art_pair_is_checked_before_any_output_is_published(self):
+        for name in assemble.ART_LIBS:
+            (self.root / name).write_bytes(b'wrong architecture')
+        with self.assertRaisesRegex(ValueError, 'x86-64'):
+            assemble.assemble(self.port, self.root, self.root, self.result)
+        self.assertEqual({p.name for p in self.root.iterdir()}, set(assemble.ART_LIBS))
+        self.result.symlink_to(self.root / 'absent')
+        with self.assertRaisesRegex(ValueError, 'already exists'):
+            assemble.assemble(self.port, self.root, self.root, self.result)
+
+    def test_assembly_excludes_adapter_stubs_and_incompatible_vulkan(self):
+        prefix = 'teto-a13/system/'
+        real = 'lib64/libberberis_arm64_real.so'
+        with ZipFile(self.port, 'w') as archive:
+            for path in (*assemble.COMMON, real):
+                archive.writestr(prefix + path, path)
+            for i in range(42):
+                archive.writestr(prefix + f'lib64/arm64/lib{i}.so', b'guest')
+            for path in (assemble.BRIDGE, 'lib64/libvk2.so', 'lib64/arm64/libvulkan.so',
+                         'lib64/arm64/../unexpected.so', 'lib64/libberberis_proxy_test.so'):
+                archive.writestr(prefix + path, b'forbidden')
+        with ZipFile(self.port) as archive, patch.object(
+                assemble, 'BRIDGE_SHA256', hashlib.sha256(real.encode()).hexdigest()):
+            assemble.stage_bridge(archive, self.result)
+        files = [p for p in self.result.rglob('*') if p.is_file()]
+        self.assertEqual((self.result / assemble.BRIDGE).read_text(), real)
+        self.assertFalse((self.result / real).exists())
+        self.assertTrue(all(path.read_bytes() != b'forbidden' for path in files))
+        self.assertTrue((self.result / 'bin/arm64/linker64').stat().st_mode & 0o111)
 
 
 if __name__ == '__main__':

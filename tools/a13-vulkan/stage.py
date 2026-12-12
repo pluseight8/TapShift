@@ -21,12 +21,16 @@ QA_SHA256 = '070103494d4f23a19732ac34325fdcc0b14898c60350f06c1bba200446a01c45'
 PORT_PROXY = re.compile(r'teto-a13/system/lib64/(libberberis_proxy_\w+\.so)')
 
 
-def companions(port, host):
+def verified_port(port):
     # Hash the same bytes we will open. Never extract paths or run tools from the port.
     with port.open('rb') as source:
         data = source.read(7_755_889 + 1)
     require(hashlib.sha256(data).hexdigest() == PORT_SHA256, 'Unexpected Teto A13 archive')
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+    return zipfile.ZipFile(io.BytesIO(data))
+
+
+def companions(port, host):
+    with verified_port(port) as archive:
         for item in archive.infolist():
             match = PORT_PROXY.fullmatch(item.filename)
             if not match or match[1] == PROXY:

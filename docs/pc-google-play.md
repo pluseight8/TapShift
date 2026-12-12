@@ -30,6 +30,8 @@ Android 13 (API 33) и окно 1280×800 удовлетворяют опубл�
 
 В установленном образе Waydroid модуль ART распакован в каталог `/system/apex/com.android.art/` с `apex_manifest.pb`, `bin` и `lib64`. [Такой формат APEX](https://source.android.com/docs/core/ota/apex#flattened-apex) обновляется только вместе с ОС. Обновление системы через Google Play не заменит этот ART отдельно. В [ART Android 15](https://android.googlesource.com/platform/art/+/android15-release/runtime/jni/jni_internal.cc#2931) при регистрации метода Native Bridge получает тип вызова. В ART Android 13 этого механизма нет.
 
+В новой офлайн-копии Android 13 устранили сбой пробы. [Патч ART](../tools/a13-art/README.md) передаёт тип JNI-вызова напрямую в Teto v8. Сторонний адаптер исключён. Для обычного JNI и `@CriticalNative` проверены регистрация и поиск по имени. В той же загрузке прошли ARM64-пробы GLES и Vulkan. TapShift проверил подпись магазина и передал запрос карточки `com.supercell.brawlstars`. Google Play открыл `UnauthenticatedMainActivity`. До карточки с решением об установке проверка не дошла. Статус сертификации этого профиля и причина отказа на пользовательском устройстве остаются неизвестными.
+
 В Android 17 с Digitalis тот же APK на том же ПК прошёл все три вызова через Android Instrumentation. В первом испытании стенд не дождался выключения за 45 секунд. При повторе с лимитом Guesthouse в 100 секунд QEMU сообщил `guest-shutdown`, ядро Android записало `reboot: Power down`. Причина первого тайм-аута не установлена. Официального магазина в профиле нет. Проверки прошли офлайн без входа в аккаунт и без изменений пользовательского Waydroid.
 
 ## Публичный каталог Windows
