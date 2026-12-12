@@ -57,12 +57,32 @@ fi
 profile=$(mktemp -d "$base/session.XXXXXXXX")
 chmod 0711 "$profile"
 "$binary" pc arm64 prepare-waydroid "$images" "$base/layer" "$profile/work"
+# On GNOME the first launch otherwise boots all of Android twice to change
+# HWC mode. Provide the default on every freshly staged system, including
+# resumes. Android loads saved settings and TapShift checks the live value.
+desktop=${XDG_CURRENT_DESKTOP:-}
+if [[ -z $desktop ]]; then
+    display=$(loginctl show-user "$desktop_uid" -p Display --value 2>/dev/null || true)
+    if [[ $display =~ ^[a-zA-Z0-9]+$ ]]; then
+        desktop=$(loginctl show-session "$display" -p Desktop --value 2>/dev/null || true)
+    fi
+fi
+case ":${desktop,,}:" in
+    *:gnome:*|*:gnome-classic:*)
+        echo 'persist.waydroid.use_subsurface = false' >>"$profile/work/waydroid.cfg" ;;
+esac
 if [[ $# == 1 ]]; then
     data=$profile/user
     install -d -o "$desktop_uid" -m 0700 "$data"
 fi
 work_id=$(stat -c %d:%i "$profile/work")
 image_id=$(stat -c %d:%i "$images")
+# Waydroid can silently continue with its stock system.img if overlayfs
+# failed. Check the actual merged root on every start before Android init.
+notice=$profile/work/notice
+sed -n 's|  system/|  /var/lib/waydroid/rootfs/system/|p' "$notice/SHA256SUMS" >"$notice/mounted.sha256"
+[[ $(wc -l <"$notice/mounted.sha256") == 72 ]] || die 'incomplete system manifest'
+echo 'exec /usr/bin/sha256sum --strict --quiet -c /var/lib/waydroid/notice/mounted.sha256' >"$notice/verify.sh"
 unit=tapshift-waydroid-a13.service
 systemd-run --collect --unit="$unit" --service-type=exec \
     -p WorkingDirectory=/ -p UMask=0022 \
@@ -81,6 +101,9 @@ systemd-run --collect --unit="$unit" --service-type=exec \
         /usr/bin/waydroid init
         grep -Fxq "images_path = /etc/waydroid-extra/images" /var/lib/waydroid/waydroid.cfg
         grep -Fxq "ro.dalvik.vm.native.bridge=libberberis_arm64.so" /var/lib/waydroid/waydroid_base.prop
+        lxc=/var/lib/waydroid/lxc/waydroid/config
+        test -f "$lxc"
+        echo "lxc.hook.pre-start = /usr/bin/bash /var/lib/waydroid/notice/verify.sh" >>"$lxc"
         ln -s "$3" /run/tapshift-waydroid-a13/data
         exec /usr/bin/waydroid container start
     ' tapshift-a13 "$work_id" "$image_id" "$data"
