@@ -422,8 +422,14 @@ impl App {
                 Some("Настраиваем окно и перезапускаем Android…")
             }
             #[cfg(target_os = "linux")]
-            (_, Action::CheckGame) if !pending.cancel.pending() && !pending.cancel.cancelled() => {
-                Some("Проверяем запуск Brawl Stars…")
+            (_, action @ (Action::ConnectPlay { .. } | Action::CheckGame))
+                if !pending.cancel.pending() && !pending.cancel.cancelled() =>
+            {
+                Some(if action == Action::CheckGame {
+                    "Проверяем запуск Brawl Stars…"
+                } else {
+                    "Проверяем открытие Google Play…"
+                })
             }
             #[cfg(target_os = "linux")]
             (_, Action::ConnectPlay { .. } | Action::CheckGame) => Some(

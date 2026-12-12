@@ -59,6 +59,7 @@ mod linux {
     const READY_TIMEOUT: Duration = Duration::from_secs(90);
     const INSPECT_TIMEOUT: Duration = Duration::from_secs(12);
     const SOURCE_TIMEOUT: Duration = Duration::from_secs(2);
+    const ADDRESS_REQUIRED: &str = "Waydroid не сообщил локальный адрес. Проверьте сеть Android.";
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum GameState {
@@ -115,6 +116,49 @@ mod linux {
             self.startup
                 .as_ref()
                 .and_then(|startup| startup.owned_session(deadline))
+        }
+
+        fn refresh_address(
+            &mut self,
+            deadline: Instant,
+            check: impl Fn() -> Result<(), String>,
+        ) -> Result<(), String> {
+            if self.serial.is_some() {
+                return Ok(());
+            }
+            // Waydroid reads its address from the DHCP lease. Android can
+            // finish booting and list apps before the lease becomes visible.
+            check()?;
+            let until = deadline.min(Instant::now() + SOURCE_TIMEOUT);
+            let owner =
+                session_manager_owner(until).ok_or("Не удалось проверить сессию Waydroid.")?;
+            while Instant::now() < until {
+                check()?;
+                let current = session(until);
+                if Instant::now() >= until {
+                    break;
+                }
+                let current = current?;
+                let current_owner = session_manager_owner(until);
+                if current_owner.is_none() && Instant::now() >= until {
+                    break;
+                }
+                if current_owner.as_ref() != Some(&owner) {
+                    return Err("Сессия Waydroid изменилась. Подключение прервано.".into());
+                }
+                check()?;
+                let Session::Running { serial } = current else {
+                    return Err("Сессия Waydroid временно недоступна.".into());
+                };
+                if serial.is_some() {
+                    self.serial = serial;
+                    return Ok(());
+                }
+                pause(until);
+            }
+            // The inventory is still useful if no address was assigned.
+            // Only a verified connection can authorize a game launch.
+            check()
         }
     }
 
@@ -925,8 +969,13 @@ mod linux {
         if let Some(owner) = owner {
             let setup = WindowSetup::inspect(deadline)?;
             if !setup.is_ready() {
-                let (apps, user) =
-                    restart_window_session(setup, user.as_ref(), Some(&owner), deadline)?;
+                let (apps, user) = restart_window_session(
+                    setup,
+                    user.as_ref(),
+                    Some(&owner),
+                    deadline,
+                    || Ok(()),
+                )?;
                 if !ready_store(&apps, user.as_ref(), deadline)? {
                     return Err("После перезапуска Waydroid не нашёл Google Play.".into());
                 }
@@ -970,24 +1019,57 @@ mod linux {
         previous: Option<&AndroidUser>,
         owner: Option<&str>,
         deadline: Instant,
+        check: impl Fn() -> Result<(), String>,
     ) -> Result<(ReadyApps, Option<AndroidUser>), String> {
-        let apps = restart_for_windows(setup, owner, deadline)?;
-        let user = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline)?;
-        if let Some(previous) = previous
-            && user.as_ref().map(|user| user.id) != Some(previous.id)
-        {
-            return Err("Активный профиль Android изменился после перезапуска Waydroid.".into());
+        let mut apps = restart_for_windows(setup, owner, deadline)?;
+        check()?;
+        let Some(previous) = previous else {
+            let user = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline)?;
+            return Ok((apps, user));
+        };
+        apps.refresh_address(deadline, &check)?;
+        let serial = apps.serial.as_deref().ok_or(ADDRESS_REQUIRED)?;
+        let owner = session_manager_owner(deadline)
+            .ok_or("Не удалось проверить сессию Waydroid после перезапуска.")?;
+        let until = deadline.min(Instant::now() + SOURCE_TIMEOUT);
+        // A registered transport can disappear during the controlled restart.
+        // Retry only its absence, never an unauthorized/offline transport.
+        while Instant::now() < until {
+            check()?;
+            if let Some(transport) = adb::connected_transport(serial, until)? {
+                require_instance(&owner, serial, deadline)?;
+                check()?;
+                let user =
+                    AndroidUser::new(transport, deadline.min(Instant::now() + SOURCE_TIMEOUT))?;
+                if user.id != previous.id {
+                    return Err(
+                        "Активный профиль Android изменился после перезапуска Waydroid.".into(),
+                    );
+                }
+                return Ok((apps, Some(user)));
+            }
+            pause(until);
+            check()?;
+            if Instant::now() >= until {
+                break;
+            }
+            require_instance(&owner, serial, deadline)?;
         }
-        Ok((apps, user))
+        Err("После перезапуска Waydroid подключение ADB не восстановилось.".into())
     }
 
     fn prepare_store(
         enable_windows: bool,
+        require_signed: bool,
         deadline: Instant,
         check: impl Fn() -> Result<(), String>,
     ) -> Result<Option<(ReadyApps, Option<AndroidUser>)>, String> {
         let mut apps = wait_for_apps(deadline, &check)?;
         check()?;
+        if require_signed {
+            apps.refresh_address(deadline, &check)?;
+            apps.serial.as_ref().ok_or(ADDRESS_REQUIRED)?;
+        }
         let mut user = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline)?;
         if !store_available(&apps.list, user.as_ref(), deadline)? {
             return Err("В этой среде Waydroid нет запускаемого Google Play.".into());
@@ -1000,7 +1082,7 @@ mod linux {
             }
             check()?;
             (apps, user) =
-                restart_window_session(setup, user.as_ref(), owner.as_deref(), deadline)?;
+                restart_window_session(setup, user.as_ref(), owner.as_deref(), deadline, &check)?;
             if !store_available(&apps.list, user.as_ref(), deadline)? {
                 return Err("После перезапуска Waydroid не нашёл Google Play.".into());
             }
@@ -1024,7 +1106,9 @@ mod linux {
 
     pub fn open_store(enable_windows: bool, require_signed: bool) -> Result<PlayOpen, String> {
         let (deadline, _lock) = action()?;
-        let Some((apps, user)) = prepare_store(enable_windows, deadline, || Ok(()))? else {
+        let Some((apps, user)) =
+            prepare_store(enable_windows, require_signed, deadline, || Ok(()))?
+        else {
             return Ok(PlayOpen::NeedsWindows);
         };
         let serial = apps.serial.as_deref();
@@ -1099,6 +1183,7 @@ mod linux {
         let (deadline, _lock) = action()?;
         let mut apps = wait_for_apps(deadline, check)?;
         check()?;
+        apps.refresh_address(deadline, check)?;
         let connected = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline)?;
         if connected.is_none()
             && let Some(request) = request
@@ -1108,6 +1193,7 @@ mod linux {
             if !game_candidate(&apps.list)? {
                 return Ok(GameLaunch::NotListed);
             }
+            apps.serial.as_ref().ok_or(ADDRESS_REQUIRED)?;
             let setup = WindowSetup::inspect(deadline)?;
             if !setup.is_ready() {
                 let owner = apps
@@ -1137,7 +1223,7 @@ mod linux {
             user.require_current(deadline)?;
             check()?;
             let (restarted, connected) =
-                restart_window_session(setup, Some(&user), Some(&owner), deadline)?;
+                restart_window_session(setup, Some(&user), Some(&owner), deadline, check)?;
             apps = restarted;
             user = verified_game_user(&apps, connected, deadline)?;
         }
@@ -1304,7 +1390,8 @@ mod linux {
     ) -> Result<(PlayLink, PlayOpen), String> {
         request.check()?;
         let (deadline, _lock) = action()?;
-        let Some((apps, connected)) = prepare_store(enable_windows, deadline, || request.check())?
+        let Some((apps, connected)) =
+            prepare_store(enable_windows, true, deadline, || request.check())?
         else {
             return Err("Для настройки окна Waydroid нужен перезапуск. Обновите статус.".into());
         };
@@ -1314,21 +1401,23 @@ mod linux {
             );
         }
         with_private_link(apps, deadline, request, |link, deadline| {
+            request.dispatch()?;
             signed_store(&link.user, Some(&link.serial), deadline)
         })
     }
 
     fn with_private_link<T>(
-        apps: ReadyApps,
+        mut apps: ReadyApps,
         deadline: Instant,
         request: &Verification,
         action: impl FnOnce(&PlayLink, Instant) -> Result<T, String>,
     ) -> Result<(PlayLink, T), String> {
         let check = || request.check();
         check()?;
+        apps.refresh_address(deadline, check)?;
         let owner =
             session_manager_owner(deadline).ok_or("Не удалось проверить сессию Waydroid.")?;
-        let serial = apps.serial.ok_or("Waydroid не сообщил локальный адрес.")?;
+        let serial = apps.serial.ok_or(ADDRESS_REQUIRED)?;
         if property("ro.adb.secure", deadline)? != "1" {
             return Err(
                 "Waydroid не подтвердил обязательную авторизацию ADB. Подключение отменено.".into(),

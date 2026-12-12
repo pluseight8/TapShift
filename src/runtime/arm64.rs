@@ -31,8 +31,7 @@ const SHUTDOWN_BOOT_GRACE: Duration = Duration::from_secs(105);
 // 20 seconds to confirm the VM exited after falling back to SIGTERM.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(235);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
-const FORCED_SHUTDOWN: &str =
-    "Note: The guest did not shut down in time, so the VM was turned off.";
+const FORCED_SHUTDOWN: &str = "did not shut down in time, so the VM was turned off.";
 const TOUCH_VIEWER_REQUIRED: &str = "Для сенсорного ввода нужен просмотрщик из AppImage TapShift.";
 const IMPORT_STATE: &str = "image-import-state";
 
@@ -156,6 +155,7 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
                 // A second viewer must never stop an existing Android session.
                 if secure && started_here(&report, &machine)
                     && let Err(stop_error) = vm(&profile, &host_runtime, &["stop", &machine])
+                        .and_then(|report| shutdown_state(&report, &machine))
                 {
                     return Err(format!("{error}\n{stop_error}"));
                 }
@@ -201,7 +201,6 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
             require_ready_image(&profile)?;
             inspect_disks(&profile)?;
             Guesthouse::prepare(&root, &host_runtime)?;
-            vm(&profile, &host_runtime, &["status", &machine_id(&profile)])?;
             activate_when_stopped(&root, &host_runtime, &profile)?;
             Ok(format!("Профиль {name} восстановлен."))
         }
@@ -288,15 +287,8 @@ fn prepare_pinned_profile(
     tools.check_qemu_img()?;
     qemu::launcher_for_mode(root, &tools.program, secure_seed.is_some())?;
     image::ensure_standalone_qcow2(&disk, &tools.qemu_img())?;
-    if let Some(previous) = &previous
-        && !stopped_status(&vm_with_timeout(
-            previous,
-            host_runtime,
-            &["status", &machine_id(previous)],
-            STATUS_TIMEOUT,
-        )?)
-    {
-        return Err("Перед импортом образа остановите активный профиль Android 17.".into());
+    if let Some(previous) = &previous {
+        require_stopped(previous, host_runtime)?;
     }
     let mode = if secure_seed.is_some() {
         ProfileImage::Secure(sha256)
@@ -869,25 +861,41 @@ fn check_stopped_profiles(host_runtime: &Path) -> Result<(), String> {
 }
 
 fn running_qmp(runtime: &Path) -> Result<bool, String> {
+    Ok(monitor_state(runtime)? == Monitor::Connected)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Monitor {
+    NoSlots,
+    Disconnected,
+    Connected,
+}
+
+fn monitor_state(runtime: &Path) -> Result<Monitor, String> {
     let entries = match fs::read_dir(runtime.join("guesthouse")) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Monitor::NoSlots),
         Err(error) => return Err(storage_error(error)),
     };
+    let mut state = Monitor::NoSlots;
     for entry in entries {
         let entry = entry.map_err(storage_error)?;
-        if !entry.file_name().to_string_lossy().starts_with("run")
-            || !entry.file_type().map_err(storage_error)?.is_dir()
-        {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("run") || !entry.file_type().map_err(storage_error)?.is_dir() {
             continue;
         }
+        // Guesthouse also creates run-notes, outside the run and run-N slots.
+        if name != "run-notes" {
+            state = Monitor::Disconnected;
+        }
         match UnixStream::connect(entry.path().join("qmp.sock")) {
-            Ok(_) => return Ok(true),
+            Ok(_) => return Ok(Monitor::Connected),
             Err(error) if qmp_disconnected(&error) => {}
             Err(error) => return Err(storage_error(error)),
         }
     }
-    Ok(false)
+    Ok(state)
 }
 
 fn qmp_disconnected(error: &io::Error) -> bool {
@@ -899,7 +907,50 @@ fn qmp_disconnected(error: &io::Error) -> bool {
 
 fn activate_when_stopped(root: &Path, host_runtime: &Path, path: &Path) -> Result<(), String> {
     check_stopped_profiles(host_runtime)?;
+    require_stopped(path, host_runtime)?;
+    if let Ok(Some(active)) = read_profile(root)
+        && active != path
+    {
+        check_previous_slot(&active, host_runtime)?;
+    }
     activate(root, path)
+}
+
+fn check_previous_slot(previous: &Path, host_runtime: &Path) -> Result<(), String> {
+    // Even list/new creates an XDG runtime directory. A damaged machine
+    // that never acquired a slot must remain replaceable by repair.
+    if monitor_state(&profile_runtime(previous, host_runtime))? != Monitor::NoSlots {
+        require_stopped(previous, host_runtime)?;
+    }
+    Ok(())
+}
+
+fn stopped_machine_name<'a>(status: &'a str, machine: &str) -> Option<&'a str> {
+    let field = |key: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .map(str::trim)
+    };
+    if !stopped_status(status) || field("Id:") != Some(machine) {
+        return None;
+    }
+    field("Name:").filter(|name| !name.is_empty())
+}
+
+// A disconnected monitor alone doesn't prove that the VM has released
+// the disks. Keep the active profile pointer until both checks agree.
+fn require_stopped(profile: &Path, host_runtime: &Path) -> Result<String, String> {
+    let machine = machine_id(profile);
+    let status = vm_with_timeout(profile, host_runtime, &["status", &machine], STATUS_TIMEOUT)?;
+    if let Some(name) = stopped_machine_name(&status, &machine)
+        && !running_qmp(&profile_runtime(profile, host_runtime))?
+    {
+        return Ok(name.to_owned());
+    }
+    Err(format!(
+        "Остановка {machine} не подтверждена. Активный профиль не изменён."
+    ))
 }
 
 fn set_network(profile: &Path, host_runtime: &Path, network: Network) -> Result<(), String> {
@@ -936,6 +987,9 @@ fn replace_profile(
     network: Network,
 ) -> Result<String, String> {
     check_stopped_profiles(host_runtime)?;
+    if let Some(previous) = previous {
+        check_previous_slot(previous, host_runtime)?;
+    }
     let replacement = create_profile(root, host_runtime)?;
     activate_verified_profile(root, host_runtime, replacement, network, false)?;
     Ok(previous.map_or_else(
@@ -951,15 +1005,7 @@ fn update_legacy_profile(
     network: Network,
 ) -> Result<String, String> {
     check_stopped_profiles(host_runtime)?;
-    let machine = machine_id(previous);
-    if !stopped_status(&vm_with_timeout(
-        previous,
-        host_runtime,
-        &["status", &machine],
-        STATUS_TIMEOUT,
-    )?) {
-        return Err("Перед обновлением остановите активный профиль Android 17.".into());
-    }
+    require_stopped(previous, host_runtime)?;
     let tools = Guesthouse::prepare(root, host_runtime)?;
     tools.check_vm()?;
     tools.check_qemu_img()?;
@@ -1071,17 +1117,7 @@ fn activate_verified_profile(
                 Ok(Some(ImageImport::SecurePending))
             )
             && read_profile(root).is_ok_and(|active| active.as_ref() != Some(&replacement))
-            && vm_with_timeout(
-                &replacement,
-                host_runtime,
-                &["status", &machine_id(&replacement)],
-                STATUS_TIMEOUT,
-            )
-            .is_ok_and(|status| stopped_status(&status))
-            && matches!(
-                running_qmp(&profile_runtime(&replacement, host_runtime)),
-                Ok(false)
-            )
+            && require_stopped(&replacement, host_runtime).is_ok()
         {
             staging
                 .close()
@@ -1122,7 +1158,7 @@ fn test_profile_boot<T>(
         Ok::<_, io::Error>(file)
     });
     let shutdown = if boot.is_ok() {
-        stop_profile(replacement, host_runtime)
+        request_stop(replacement, host_runtime)
     } else {
         vm(replacement, host_runtime, &["stop", &machine])
     };
@@ -1142,7 +1178,7 @@ fn test_profile_boot<T>(
     if let Err(error) = boot {
         return Err(format!("{error}\n{shutdown}"));
     }
-    if !clean_shutdown(&shutdown, &machine) {
+    if shutdown_state(&shutdown, &machine)? != Shutdown::Stopped {
         return Err(format!(
             "Guesthouse не подтвердил штатное выключение.\n{shutdown}"
         ));
@@ -1165,10 +1201,30 @@ fn started_here(report: &str, machine: &str) -> bool {
         .is_some_and(|line| line.trim() == started)
 }
 
-fn clean_shutdown(report: &str, machine: &str) -> bool {
-    let stopped = format!("{machine} is off.");
-    report.lines().any(|line| line.trim() == stopped)
-        && !report.lines().any(|line| line.trim() == FORCED_SHUTDOWN)
+#[derive(Debug, PartialEq, Eq)]
+enum Shutdown {
+    Stopped,
+    AlreadyOff,
+}
+
+fn shutdown_state(report: &str, machine: &str) -> Result<Shutdown, String> {
+    // Guesthouse 0.19.1 returns success even after terminating QEMU. The
+    // warning can be part of a longer note and precedes "NAME is off.".
+    if report.contains(FORCED_SHUTDOWN) {
+        return Err(format!(
+            "Guesthouse принудительно выключил {machine}. Android мог не сохранить последние изменения.\n{report}"
+        ));
+    }
+    let last = report.trim_end().lines().next_back().unwrap_or("").trim();
+    if last == format!("{machine} is off.") {
+        Ok(Shutdown::Stopped)
+    } else if last == format!("{machine} is already off.") {
+        Ok(Shutdown::AlreadyOff)
+    } else {
+        Err(format!(
+            "Guesthouse не подтвердил остановку {machine}.\n{report}"
+        ))
+    }
 }
 
 fn guest_powered_down(log: File) -> io::Result<bool> {
@@ -1242,6 +1298,15 @@ impl BootLog {
 }
 
 fn stop_profile(profile: &Path, host_runtime: &Path) -> Result<String, String> {
+    let report = request_stop(profile, host_runtime)?;
+    // The human-readable stop message uses the display name, not the id.
+    let name =
+        require_stopped(profile, host_runtime).map_err(|error| format!("{error}\n{report}"))?;
+    shutdown_state(&report, &name)?;
+    Ok(report)
+}
+
+fn request_stop(profile: &Path, host_runtime: &Path) -> Result<String, String> {
     let machine = machine_id(profile);
     let started = Instant::now();
     wait_for_shutdown_ready(
@@ -1885,28 +1950,61 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_matches_the_display_name_only_after_checking_the_machine_id() {
+        let id = "tapshift-profile-abc123";
+        let status = format!("Name:  Android 17\nId:    {id}\nKind:  plain\nState: Off");
+        let name = stopped_machine_name(&status, id).unwrap();
+        assert_eq!(
+            shutdown_state("Android 17 is off.", name),
+            Ok(Shutdown::Stopped)
+        );
+        assert_eq!(
+            stopped_machine_name(&status, "tapshift-profile-abc124"),
+            None
+        );
+        assert_eq!(
+            stopped_machine_name(&status.replace("Off", "Running"), id),
+            None
+        );
+        assert_eq!(stopped_machine_name("State: Off", id), None);
+    }
+
+    #[test]
+    fn shutdown_requires_the_requested_machine_and_rejects_forced_power_loss() {
+        let machine = "tapshift-profile-abc123";
+        let reported = |text: &str| shutdown_state(text, machine);
+        assert_eq!(
+            reported(&format!("{machine} is already off.")),
+            Ok(Shutdown::AlreadyOff)
+        );
+        let stopped = format!("Shutting down\n{machine} is off.\n");
+        assert_eq!(reported(&stopped), Ok(Shutdown::Stopped));
+        for warning in [
+            "Note: The guest did not shut down in time, so the VM was turned off.",
+            "Note: Other message. The guest did not shut down in time, so the VM was turned off.",
+        ] {
+            for output in [
+                format!("{warning}\n{stopped}"),
+                format!("{stopped}{warning}"),
+            ] {
+                assert!(reported(&output).unwrap_err().contains("принудительно"));
+            }
+        }
+        assert!(reported("tapshift-profile-other1 is off.").is_err());
+        assert!(reported(&format!("{stopped}{machine} is running.")).is_err());
+        assert!(reported("Shutting down").is_err());
+    }
+
+    #[test]
     fn an_import_without_clean_shutdown_cannot_be_restored() {
         let root = tempfile::tempdir().unwrap();
         let hash = "1".repeat(64);
         let profile = new_profile_directory(root.path(), ProfileImage::Imported(&hash)).unwrap();
-        let machine = machine_id(profile.path());
         assert_eq!(image_hash(profile.path()).unwrap(), hash);
         assert!(import_state(profile.path()).unwrap() == Some(ImageImport::Pending));
         assert!(require_ready_image(profile.path()).is_err());
         assert!(require_built_in_image(profile.path()).is_err());
 
-        assert!(!clean_shutdown(
-            &format!("{machine} is already off."),
-            &machine
-        ));
-        assert!(!clean_shutdown(
-            &format!("{machine} is off.\n{FORCED_SHUTDOWN}"),
-            &machine
-        ));
-        assert!(clean_shutdown(
-            &format!("Shutting down\n{machine} is off.\n"),
-            &machine
-        ));
         let mut serial = tempfile::tempfile().unwrap();
         serial
             .write_all(b"[    4.010][ T1] reboot: Power down\n")
@@ -2059,6 +2157,23 @@ mod tests {
         fs::rename(&path, directory.path().join("previous.log")).unwrap();
         fs::write(&path, format!("{beginning}{end}{}", "x\n".repeat(256))).unwrap();
         assert!(reader.confirmed(&path).unwrap());
+    }
+
+    #[test]
+    fn repair_distinguishes_an_unused_runtime_from_a_disconnected_monitor() {
+        let runtime = tempfile::tempdir().unwrap();
+        let previous = runtime.path().join("profile-ABC123");
+        let path = profile_runtime(&previous, runtime.path());
+        fs::create_dir_all(&path).unwrap();
+        check_previous_slot(&previous, runtime.path()).unwrap();
+        fs::create_dir_all(path.join("guesthouse/run-notes")).unwrap();
+        check_previous_slot(&previous, runtime.path()).unwrap();
+        for slot in [0, 3] {
+            let directory = slot_runtime(&previous, runtime.path(), slot);
+            fs::create_dir(&directory).unwrap();
+            assert_eq!(monitor_state(&path).unwrap(), Monitor::Disconnected);
+            fs::remove_dir(directory).unwrap();
+        }
     }
 
     #[test]

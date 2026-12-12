@@ -28,7 +28,9 @@ Android 13 (API 33) и окно 1280×800 удовлетворяют опубл�
 
 На Bazzite с Arc B390 в изолированной копии Waydroid GAPPS с Teto и прокси API 33 обычный вызов JNI по имени, OpenGL ES и Vulkan прошли. Расширенная [проба ARM64](../tools/arm64-probe/README.md) с двумя методами `RegisterNatives` завершилась аварийно. В стеке транслятора был `berberis::ToGuestJNIEnv`. У методов одинаковая сигнатура, но [`@CriticalNative` меняет порядок передачи аргументов](https://developer.android.com/ndk/guides/jni-tips#faster-native-calls). Для Android 13 этот порт не подходит для автоматической установки. Какие вызовы использует Brawl Stars и почему Google Play отклонил профиль, по этой пробе определить нельзя.
 
-В Android 17 с Digitalis тот же APK на том же ПК прошёл все три вызова через Android Instrumentation. При выключении этого тестового профиля истекло время ожидания QEMU. Официального магазина в профиле нет. Обе проверки прошли офлайн без входа в аккаунт и без изменений пользовательского Waydroid.
+В установленном образе Waydroid модуль ART распакован в каталог `/system/apex/com.android.art/` с `apex_manifest.pb`, `bin` и `lib64`. [Такой формат APEX](https://source.android.com/docs/core/ota/apex#flattened-apex) обновляется только вместе с ОС. Обновление системы через Google Play не заменит этот ART отдельно. В [ART Android 15](https://android.googlesource.com/platform/art/+/android15-release/runtime/jni/jni_internal.cc#2931) при регистрации метода Native Bridge получает тип вызова. В ART Android 13 этого механизма нет.
+
+В Android 17 с Digitalis тот же APK на том же ПК прошёл все три вызова через Android Instrumentation. В первом испытании стенд не дождался выключения за 45 секунд. При повторе с лимитом Guesthouse в 100 секунд QEMU сообщил `guest-shutdown`, ядро Android записало `reboot: Power down`. Причина первого тайм-аута не установлена. Официального магазина в профиле нет. Проверки прошли офлайн без входа в аккаунт и без изменений пользовательского Waydroid.
 
 ## Публичный каталог Windows
 

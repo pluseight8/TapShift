@@ -80,6 +80,7 @@ class Case:
         self.on_transport = {17: [], 18: []}
         self.errors = []
         self.transport_lost = False
+        self.reconnect_polls = 0
 
     def transport(self):
         return 18 if self.owner.exists() and self.owner.read_text().strip() == ":1.43" else 17
@@ -195,8 +196,15 @@ class AdbRequest(socketserver.StreamRequestHandler):
             request = self.service()
             transport = case.transport()
             if request == "host:devices-l":
+                if transport == 18 and case.mode == "window-replaced":
+                    case.owner.write_text(":1.99\n")
+                    transport = case.transport()
                 state = case.mode if case.mode in ("unauthorized", "offline") else "device"
                 devices = f"phone device transport_id:5\n{ADDRESS}:5555 {state} transport_id:{transport}\n".encode()
+                if transport == 18 and case.mode in ("window-reconnect", "window-disconnected"):
+                    case.reconnect_polls += 1
+                    if case.reconnect_polls == 1 or case.mode == "window-disconnected":
+                        devices = b"phone device transport_id:5\n"
                 self.wfile.write(b"OKAY" + f"{len(devices):04x}".encode() + devices)
                 return
             if request != f"host:transport-id:{transport}":
@@ -221,7 +229,8 @@ def run_case(server, binary, root, mode, action, expected):
     case = Case(mode, home)
     server.case = case
     cold = mode in REJECTED_STORES or mode in REJECTED_GAMES or mode in (
-        "window-owned", "window-installer", "window-switch", "window-signature", "window-game-signature"
+        "window-owned", "window-installer", "window-switch", "window-signature", "window-game-signature",
+        "window-reconnect", "window-disconnected", "window-replaced"
     )
     (home / "prepared").touch()
     (home / "booting").touch()
@@ -232,6 +241,10 @@ def run_case(server, binary, root, mode, action, expected):
                WAYLAND_DISPLAY=str(root / "wayland-test"),
                TEST_LAUNCHABLE_PACKAGE=STORE if mode in ("unauthorized", "offline") else "com.android.deskclock",
                TEST_SESSION="stopped" if cold else "running")
+    if mode in ("late-lease", "replaced-lease", "window-reconnect"):
+        env["TEST_LEASE"] = "replaced" if mode == "replaced-lease" else "late"
+        if not cold:
+            case.owner.write_text(":1.42\n")
     args = ["pc", action] if action == "check-arm64" else [action]
     result = subprocess.run([binary, *args], env=env, capture_output=True,
                             text=True, timeout=24)
@@ -251,6 +264,11 @@ def run_case(server, binary, root, mode, action, expected):
     assert starts == expected, evidence
     if not expected:
         assert not any(c.startswith("prop set waydroid.active_apps ") for c in calls), evidence
+    if "TEST_LEASE" in env:
+        assert (home / "lease").exists() and calls.count("app list") == (2 if cold else 1), evidence
+    if mode == "replaced-lease":
+        assert not case.shell and not changes and "Сессия Waydroid изменилась" in result.stderr, evidence
+        return
     if mode in ("unauthorized", "offline"):
         assert not case.shell and not changes and "ADB" in result.stderr, evidence
         return
@@ -279,6 +297,16 @@ def run_case(server, binary, root, mode, action, expected):
                            "gdbus call --session --dest :1.42 --object-path /SessionManager --method id.waydro.SessionManager.Stop",
                            "session start"], evidence
         assert case.on_transport[17] == inventory + [CURRENT], evidence
+        if mode == "window-replaced":
+            assert "Сессия Waydroid изменилась" in result.stderr, evidence
+            assert not case.on_transport[18], evidence
+            return
+        if mode == "window-disconnected":
+            assert case.reconnect_polls >= 2 and not case.on_transport[18], evidence
+            assert "подключение ADB не восстановилось" in result.stderr, evidence
+            return
+        if mode == "window-reconnect":
+            assert case.reconnect_polls == 2, evidence
         if mode == "window-switch":
             assert case.on_transport[18] == [CURRENT], evidence
             return
@@ -365,6 +393,8 @@ def main():
                 run_case(server, binary, Path(root), mode, "check-arm64", commands)
             for mode, action, expected in [
                 ("game", "launch", [start_main(GAME)]),
+                ("late-lease", "launch", [start_main(GAME)]),
+                ("replaced-lease", "launch", []),
                 ("game-exit", "launch", [start_main(GAME)]),
                 ("game-splash", "launch", [start_main(GAME)]),
                 ("long-history", "launch", [start_main(GAME)]),
@@ -386,6 +416,9 @@ def main():
                 ("resolver", "launch", []),
                 ("disconnect", "launch", []),
                 ("window-owned", "launch", [start_main(GAME)]),
+                ("window-reconnect", "launch", [start_main(GAME)]),
+                ("window-disconnected", "launch", []),
+                ("window-replaced", "launch", []),
                 ("window-external", "launch", []),
                 ("window-installer", "launch", []),
                 ("window-signature", "launch", []),

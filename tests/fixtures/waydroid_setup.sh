@@ -38,7 +38,18 @@ case "$program $1" in
         elif [ "$TEST_SESSION" != running ] && [ ! -f "$manager" ]; then
             echo 'Session: STOPPED'
         else
-            printf 'Session: RUNNING\nContainer: RUNNING\nSession user: test(%s)\nIP address: %s\n' "$(id -u)" "${TEST_WAYDROID_IP:-UNKNOWN}"
+            address=${TEST_WAYDROID_IP:-UNKNOWN}
+            if [ -n "${TEST_LEASE:-}" ] && [ -f "$windows" ]; then
+                if [ ! -f "$XDG_DATA_HOME/listed" ]; then
+                    address=UNKNOWN
+                elif [ ! -f "$XDG_DATA_HOME/lease" ]; then
+                    touch "$XDG_DATA_HOME/lease"
+                    address=UNKNOWN
+                elif [ "$TEST_LEASE" = replaced ]; then
+                    echo ':1.99' > "$owner"
+                fi
+            fi
+            printf 'Session: RUNNING\nContainer: RUNNING\nSession user: test(%s)\nIP address: %s\n' "$(id -u)" "$address"
         fi ;;
     "waydroid session")
         [ "$TEST_SESSION" != running ]
@@ -90,6 +101,9 @@ case "$program $1" in
         esac ;;
     "waydroid app")
         [ "$*" = "app list" ]
+        if [ -n "${TEST_LEASE:-}" ] && [ -f "$windows" ]; then
+            touch "$XDG_DATA_HOME/listed"
+        fi
         printf 'packageName: %s\ncategories:\n\tandroid.intent.category.LAUNCHER\n' "$TEST_LAUNCHABLE_PACKAGE" ;;
     *) exit 64 ;;
 esac
