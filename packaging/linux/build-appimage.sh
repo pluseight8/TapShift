@@ -159,7 +159,13 @@ find "$app" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
     cd -- "$work"
     ./appimagetool --appimage-extract >/dev/null
     ./squashfs-root/usr/bin/desktop-file-validate "$app/$desktop"
+    # appimagetool's optional validator otherwise waits on external project
+    # URLs twice per build. Validate the final metadata locally instead.
+    if command -v appstreamcli >/dev/null; then
+        appstreamcli validate-tree --no-net "$app"
+    fi
     ARCH=x86_64 ./squashfs-root/AppRun \
+        --no-appstream \
         --runtime-file "$work/runtime-x86_64" --mksquashfs-opt=-no-xattrs \
         --mksquashfs-opt=-processors --mksquashfs-opt=2 \
         "${update[@]}" \

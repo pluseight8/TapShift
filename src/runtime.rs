@@ -39,6 +39,7 @@ mod linux {
         env,
         fs::File,
         net::Ipv4Addr,
+        sync::atomic::{AtomicU8, Ordering},
         time::{Duration, Instant},
     };
 
@@ -1012,7 +1013,7 @@ mod linux {
     }
 
     const GAME_MISSING: &str =
-        "Brawl Stars недоступна в активном профиле. Проверьте игру в Google Play.";
+        "Brawl Stars не найдена в активном профиле. Проверьте установку в Google Play.";
 
     fn verified_game_user(
         apps: &ReadyApps,
@@ -1051,9 +1052,56 @@ mod linux {
     }
 
     pub fn launch_game() -> Result<(), String> {
+        match launch(None)? {
+            GameLaunch::Active => Ok(()),
+            GameLaunch::NotListed => Err(GAME_MISSING.into()),
+        }
+    }
+
+    pub enum GameLaunch {
+        Active,
+        NotListed,
+    }
+
+    pub fn check_and_launch(request: &Verification) -> Result<GameLaunch, String> {
+        launch(Some(request))
+    }
+
+    fn launch(request: Option<&Verification>) -> Result<GameLaunch, String> {
+        let check = || request.map_or(Ok(()), Verification::check);
+        check()?;
         let (deadline, _lock) = action()?;
-        let mut apps = ready_apps(deadline)?;
+        let mut apps = wait_for_apps(deadline, check)?;
+        check()?;
         let connected = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline)?;
+        if connected.is_none()
+            && let Some(request) = request
+        {
+            // A launcher entry is only a reason to ask for Android's approval.
+            // It cannot establish the active user, installer or signing key.
+            if !game_candidate(&apps.list)? {
+                return Ok(GameLaunch::NotListed);
+            }
+            let setup = WindowSetup::inspect(deadline)?;
+            if !setup.is_ready() {
+                let owner = apps
+                    .owned_session(deadline)
+                    .ok_or("Настройте окно Waydroid в разделе Google Play.")?;
+                check()?;
+                apps = restart_for_windows(setup, Some(&owner), deadline)?;
+                if !game_candidate(&apps.list)? {
+                    return Ok(GameLaunch::NotListed);
+                }
+            }
+            // The one-shot launch never opens Play, and releases the private
+            // server once the foreground activity has been checked.
+            return with_private_link(apps, deadline, request, |link, deadline| {
+                verify_game(&link.user, deadline)?;
+                request.dispatch()?;
+                start_game(&link.user, Some(&link.serial), deadline)
+            })
+            .map(|_| GameLaunch::Active);
+        }
         let mut user = verified_game_user(&apps, connected, deadline)?;
         let setup = WindowSetup::inspect(deadline)?;
         if !setup.is_ready() {
@@ -1061,12 +1109,23 @@ mod linux {
                 .owned_session(deadline)
                 .ok_or("Настройте окно Waydroid в разделе Google Play.")?;
             user.require_current(deadline)?;
+            check()?;
             let (restarted, connected) =
                 restart_window_session(setup, Some(&user), Some(&owner), deadline)?;
             apps = restarted;
             user = verified_game_user(&apps, connected, deadline)?;
         }
-        start_game(&user, apps.serial.as_deref(), deadline)
+        if let Some(request) = request {
+            request.dispatch()?;
+        }
+        start_game(&user, apps.serial.as_deref(), deadline).map(|()| GameLaunch::Active)
+    }
+
+    fn game_candidate(apps: &str) -> Result<bool, String> {
+        if !listed_launcher(apps, STORE) {
+            return Err("В этой среде Waydroid нет запускаемого Google Play.".into());
+        }
+        Ok(listed(apps, BRAWL_STARS.package))
     }
 
     fn start_game(
@@ -1149,20 +1208,62 @@ mod linux {
         }
     }
 
-    pub fn connect_play(
-        enable_windows: bool,
-        cancel: &std::sync::atomic::AtomicBool,
-    ) -> Result<(PlayLink, PlayOpen), String> {
-        let check = || {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                Err("Разовая проверка отменена.".to_owned())
+    // The GUI may cancel a pending authorization, but cannot take back an
+    // activity start. Only one of these two transitions may win the race.
+    #[derive(Default)]
+    pub struct Verification(AtomicU8);
+
+    impl Verification {
+        const PENDING: u8 = 0;
+        const CANCELLED: u8 = 1;
+        const DISPATCHED: u8 = 2;
+
+        pub fn pending(&self) -> bool {
+            self.0.load(Ordering::Relaxed) == Self::PENDING
+        }
+
+        pub fn cancelled(&self) -> bool {
+            self.0.load(Ordering::Relaxed) == Self::CANCELLED
+        }
+
+        pub fn cancel(&self) {
+            let _ = self.0.compare_exchange(
+                Self::PENDING,
+                Self::CANCELLED,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+
+        fn dispatch(&self) -> Result<(), String> {
+            self.0
+                .compare_exchange(
+                    Self::PENDING,
+                    Self::DISPATCHED,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .map(|_| ())
+                .map_err(|_| "Разовая проверка отменена.".to_owned())
+        }
+
+        fn check(&self) -> Result<(), String> {
+            if self.cancelled() {
+                Err("Разовая проверка отменена.".into())
             } else {
                 Ok(())
             }
-        };
-        check()?;
+        }
+    }
+
+    pub fn connect_play(
+        enable_windows: bool,
+        request: &Verification,
+    ) -> Result<(PlayLink, PlayOpen), String> {
+        request.check()?;
         let (deadline, _lock) = action()?;
-        let Some((apps, connected)) = prepare_store(enable_windows, deadline, check)? else {
+        let Some((apps, connected)) = prepare_store(enable_windows, deadline, || request.check())?
+        else {
             return Err("Для настройки окна Waydroid нужен перезапуск. Обновите статус.".into());
         };
         if connected.is_some() {
@@ -1170,6 +1271,19 @@ mod linux {
                 "Waydroid уже подключён к ADB. Обновите статус и откройте Google Play.".into(),
             );
         }
+        with_private_link(apps, deadline, request, |link, deadline| {
+            signed_store(&link.user, Some(&link.serial), deadline)
+        })
+    }
+
+    fn with_private_link<T>(
+        apps: ReadyApps,
+        deadline: Instant,
+        request: &Verification,
+        action: impl FnOnce(&PlayLink, Instant) -> Result<T, String>,
+    ) -> Result<(PlayLink, T), String> {
+        let check = || request.check();
+        check()?;
         let owner =
             session_manager_owner(deadline).ok_or("Не удалось проверить сессию Waydroid.")?;
         let serial = apps.serial.ok_or("Waydroid не сообщил локальный адрес.")?;
@@ -1214,7 +1328,7 @@ mod linux {
             };
             link.check(deadline)?;
             check()?;
-            let result = signed_store(&link.user, Some(&link.serial), deadline)?;
+            let result = action(&link, deadline)?;
             check()?;
             Ok((link, result))
         })();
@@ -1271,12 +1385,35 @@ mod linux {
 
         #[test]
         fn cancelled_connection_never_starts_waydroid() {
-            let cancelled = std::sync::atomic::AtomicBool::new(true);
+            let cancelled = Verification::default();
+            cancelled.cancel();
+            assert!(check_and_launch(&cancelled).is_err());
+            assert!(cancelled.dispatch().is_err());
             assert!(matches!(connect_play(false,&cancelled),Err(msg) if msg.contains("отменена")));
             let result = wait_for_apps(Instant::now() + Duration::from_secs(2), || {
                 Err("cancelled".to_owned())
             });
             assert!(matches!(result,Err(msg) if msg=="cancelled"));
+        }
+
+        #[test]
+        fn cancelling_after_dispatch_cannot_report_a_cancelled_launch() {
+            let request = Verification::default();
+            assert!(request.pending());
+            request.dispatch().unwrap();
+            request.cancel();
+            assert!(!request.pending() && !request.cancelled());
+            assert!(request.dispatch().is_err());
+        }
+
+        #[test]
+        fn only_request_game_authorization_for_an_exact_game_and_play_launcher() {
+            let store = "packageName: com.android.vending\ncategories:\n\tandroid.intent.category.LAUNCHER\n";
+            let game = "packageName: com.supercell.brawlstars";
+            assert!(!game_candidate(store).unwrap());
+            assert!(game_candidate(game).is_err());
+            assert!(!game_candidate(&format!("{store}{game}.extra")).unwrap());
+            assert!(game_candidate(&format!("{store}{game}")).unwrap());
         }
 
         #[test]
@@ -1396,8 +1533,9 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    Availability, GameState, PlayLink, PlayOpen, PlayState, availability, check_arm64,
-    connect_play, launch_game, open_setup, open_store, report, run_probe, start_pc,
+    Availability, GameLaunch, GameState, PlayLink, PlayOpen, PlayState, Verification, availability,
+    check_and_launch, check_arm64, connect_play, launch_game, open_setup, open_store, report,
+    run_probe, start_pc,
 };
 
 #[cfg(windows)]

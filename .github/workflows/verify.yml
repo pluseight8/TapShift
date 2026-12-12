@@ -46,7 +46,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libdrm-dev libwayland-dev libudev-dev libvulkan-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config unzip zstd
+          sudo apt-get install -y --no-install-recommends appstream libdrm-dev libwayland-dev libudev-dev libvulkan-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config unzip zstd
       - name: Test Android buffer allocation with standard and extended VirtIO layouts
         run: |
           recipe="$PWD/tools/guesthouse-android"
@@ -71,7 +71,8 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: cc -fsyntax-only -Wall -Wextra -Werror tools/android-probe/vk_probe.c &&
-          python3 -m unittest discover -s tools -p 'test_measure_android.py' -v
+          python3 -m unittest discover -s tools -p 'test_measure_android.py' -v &&
+          python3 tools/a13-vulkan/test_stage.py -v
       - name: Build both AppImages and check the packaged executable
         run: |
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"

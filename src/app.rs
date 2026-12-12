@@ -1,5 +1,5 @@
 #[cfg(target_os = "linux")]
-use crate::runtime::{self, PlayLink};
+use crate::runtime::{self, PlayLink, Verification};
 use crate::{
     controls::Controls,
     desktop::{self, Store, Target},
@@ -11,10 +11,7 @@ use crate::{
 use desktop::WindowsStore;
 use eframe::egui::{self, Align, Button, Frame, Layout, Margin, RichText, Stroke, pos2, vec2};
 #[cfg(target_os = "linux")]
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use std::{
     panic::catch_unwind,
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -54,6 +51,8 @@ enum Action {
     ConnectPlay {
         enable_windows: bool,
     },
+    #[cfg(target_os = "linux")]
+    CheckGame,
     PreparePhone,
     Inspect,
     LaunchGame,
@@ -65,7 +64,7 @@ impl Action {
     fn run(
         self,
         target: Target,
-        #[cfg(target_os = "linux")] cancel: &AtomicBool,
+        #[cfg(target_os = "linux")] cancel: &Verification,
     ) -> Result<Outcome, String> {
         match self {
             Self::OpenWeb => desktop::open_web().map(|()| Outcome::WebOpened),
@@ -82,6 +81,11 @@ impl Action {
                 let message = desktop::linked_store_message(opened)?;
                 Ok(Outcome::PlayConnected(Arc::new(link), message))
             }
+            #[cfg(target_os = "linux")]
+            Self::CheckGame => runtime::check_and_launch(cancel).map(|result| match result {
+                runtime::GameLaunch::Active => Outcome::LaunchRequested,
+                runtime::GameLaunch::NotListed => Outcome::GameNotListed,
+            }),
             Self::PreparePhone => phone::prepare().map(|()| Outcome::PhonePrepared),
             Self::Inspect => target.inspect().map(Outcome::Inspected),
             Self::LaunchGame => target.launch().map(|()| Outcome::LaunchRequested),
@@ -93,7 +97,7 @@ impl Action {
     }
 
     #[cfg(target_os = "linux")]
-    fn run_linked(self, link: &PlayLink, cancel: &AtomicBool) -> Result<Outcome, String> {
+    fn run_linked(self, link: &PlayLink, cancel: &Verification) -> Result<Outcome, String> {
         // Never fall back to a different transport when this connection fails.
         match self {
             Self::Inspect => link
@@ -127,6 +131,8 @@ enum Outcome {
     PlayConnected(Arc<PlayLink>, &'static str),
     PhonePrepared,
     Inspected(desktop::Status),
+    #[cfg(target_os = "linux")]
+    GameNotListed,
     LaunchRequested,
     #[cfg(target_os = "linux")]
     Arm64TouchOpened,
@@ -134,7 +140,7 @@ enum Outcome {
 
 struct Pending {
     #[cfg(target_os = "linux")]
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<Verification>,
     action: Action,
     receiver: Receiver<Result<Outcome, String>>,
     started: Instant,
@@ -221,7 +227,7 @@ impl App {
         match action {
             Action::LaunchGame => self.game_notice = None,
             #[cfg(target_os = "linux")]
-            Action::OpenArm64Touch => self.game_notice = None,
+            Action::OpenArm64Touch | Action::CheckGame => self.game_notice = None,
             Action::Inspect => self.status_error = None,
             _ => self.store_notice = None,
         }
@@ -239,7 +245,7 @@ impl App {
                 )
             });
         #[cfg(target_os = "linux")]
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(Verification::default());
         #[cfg(target_os = "linux")]
         let canceled = cancel.clone();
         let task = thread::Builder::new()
@@ -298,7 +304,7 @@ impl App {
         };
         let action = pending.action;
         #[cfg(target_os = "linux")]
-        let result = if pending.cancel.load(Ordering::Relaxed) {
+        let result = if pending.cancel.cancelled() {
             // The final ADB response and a click can arrive on the same frame.
             drop(result);
             Err("Разовая проверка отменена.".into())
@@ -309,7 +315,10 @@ impl App {
         let refresh_pc = match action {
             Action::OpenStore => self.target == Target::Desktop,
             #[cfg(target_os = "linux")]
-            Action::PreparePc | Action::EnablePlayWindows | Action::ConnectPlay { .. } => true,
+            Action::PreparePc
+            | Action::EnablePlayWindows
+            | Action::ConnectPlay { .. }
+            | Action::CheckGame => true,
             #[cfg(windows)]
             Action::OpenWindowsStore(_) => true,
             _ => false,
@@ -349,6 +358,10 @@ impl App {
                 self.status = Some(status);
                 self.status_error = None;
             }
+            // The refresh after a cold start now supplies the actual install
+            // state. No store verification was requested or failed.
+            #[cfg(target_os = "linux")]
+            Ok(Outcome::GameNotListed) => self.status = None,
             Ok(Outcome::LaunchRequested) => {
                 self.game_notice = Some(Notice::Info(match self.target {
                     Target::Phone => {
@@ -371,6 +384,11 @@ impl App {
                     self.store_notice = Some(Notice::Error(error));
                 }
                 Action::LaunchGame => self.game_notice = Some(Notice::Error(error)),
+                #[cfg(target_os = "linux")]
+                Action::CheckGame => {
+                    self.verification_failed = true;
+                    self.game_notice = Some(Notice::Error(error));
+                }
                 #[cfg(target_os = "linux")]
                 Action::OpenArm64Touch => self.game_notice = Some(Notice::Error(error)),
                 Action::Inspect => {
@@ -404,7 +422,11 @@ impl App {
                 Some("Настраиваем окно и перезапускаем Android…")
             }
             #[cfg(target_os = "linux")]
-            (_, Action::ConnectPlay { .. }) => Some(
+            (_, Action::CheckGame) if !pending.cancel.pending() && !pending.cancel.cancelled() => {
+                Some("Проверяем запуск Brawl Stars…")
+            }
+            #[cfg(target_os = "linux")]
+            (_, Action::ConnectPlay { .. } | Action::CheckGame) => Some(
                 "Если Android запросит разрешение на отладку, подтвердите его в течение минуты. Оставьте «Всегда разрешать» выключенным.",
             ),
             (Page::Play, action) if action.opens_store() => Some(if slow {
@@ -639,20 +661,29 @@ impl App {
     }
 
     #[cfg(target_os = "linux")]
+    fn connection_pending(&self, ui: &mut egui::Ui) -> bool {
+        let Some(task) = &self.pending else {
+            return false;
+        };
+        if !matches!(task.action, Action::ConnectPlay { .. } | Action::CheckGame) {
+            return false;
+        }
+        if task.cancel.cancelled() {
+            ui.label("Закрываем подключение…");
+        } else if task.cancel.pending() {
+            ui.label("Проверяем установку в Waydroid…");
+            if secondary(ui, true, "Отменить проверку") {
+                task.cancel.cancel();
+            }
+        }
+        true
+    }
+
+    #[cfg(target_os = "linux")]
     fn desktop_store_actions(&mut self, ui: &mut egui::Ui, colors: &Palette) {
         let busy = self.pending.is_some();
         let store = self.status.as_ref().map(|status| status.store);
-        if let Some(task) = &self.pending
-            && matches!(task.action, Action::ConnectPlay { .. })
-        {
-            if task.cancel.load(Ordering::Relaxed) {
-                ui.label("Закрываем подключение…");
-            } else {
-                ui.label("Подключаем ADB к Waydroid и проверяем подпись Google Play…");
-                if secondary(ui, true, "Отменить подключение") {
-                    task.cancel.store(true, Ordering::Relaxed);
-                }
-            }
+        if self.connection_pending(ui) {
             return;
         }
         let offer_check = self.play_link.is_none()
@@ -805,6 +836,13 @@ impl App {
         ui.label(heading(BRAWL_STARS.title, 31.0, colors.ink));
         panel(ui, colors, |ui| {
             let busy = self.pending.is_some();
+            #[cfg(target_os = "linux")]
+            if self.connection_pending(ui) {
+                if let Some(message) = self.pending_text(Page::Game) {
+                    Notice::Info(message).show(ui, colors);
+                }
+                return;
+            }
             let has_status = self.status.is_some() || self.status_error.is_some();
             let launch = self.status.as_ref().and_then(|status| status.launch_label);
             if let Some(status) = &self.status {
@@ -814,6 +852,21 @@ impl App {
             } else if let Some(message) = self.pending_text(Page::Game) {
                 Notice::Info(message).show(ui, colors);
             }
+            let launch_action = Action::LaunchGame;
+            #[cfg(target_os = "linux")]
+            let launch_action = if self.play_link.is_none()
+                && launch.is_some()
+                && self.target == Target::Desktop
+                && self
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.store == Store::CheckOnOpen)
+            {
+                ui.label("Если игра найдена, Android может запросить разовую отладку ADB. Оставьте «Всегда разрешать» выключенным.");
+                Action::CheckGame
+            } else {
+                launch_action
+            };
             ui.horizontal_wrapped(|ui| {
                 let open_local = cfg!(target_os = "linux")
                     && self.target == Target::Desktop
@@ -823,7 +876,7 @@ impl App {
                         .is_some_and(|status| status.store == Store::Open);
                 if let Some(label) = launch {
                     if primary(ui, !busy, label, colors) {
-                        self.request(Action::LaunchGame, ui.ctx());
+                        self.request(launch_action, ui.ctx());
                     }
                     if open_local && secondary(ui, !busy, "Открыть Google Play") {
                         self.switch_page(Page::Play, ui.ctx());

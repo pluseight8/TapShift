@@ -141,36 +141,43 @@ fn waydroid_status(availability: runtime::Availability) -> Status {
             game,
             windows,
         } => {
-            let (message, ready) = if store == PlayState::Missing {
-                ("В этой Android-среде нет Google Play.", false)
+            let (message, launch_label) = if store == PlayState::Missing {
+                ("В этой Android-среде нет Google Play.", None)
             } else {
                 match game {
-                    GameState::Missing => ("Игра недоступна. Проверьте её в Google Play.", false),
+                    GameState::Missing => (
+                        "В этом профиле Android игра не найдена. Проверьте установку в Google Play.",
+                        None,
+                    ),
                     GameState::Play if windows && store == PlayState::Signed => (
                         "Подписи игры и магазина подтверждены. Игра установлена через Google Play.",
-                        true,
+                        Some("Запустить Brawl Stars"),
                     ),
                     GameState::Play => (
                         "Игра установлена. Настройте окно Waydroid в разделе Google Play.",
-                        false,
+                        None,
+                    ),
+                    GameState::Unverified if store == PlayState::LauncherOnly && windows => (
+                        "Waydroid видит Brawl Stars. Перед запуском проверим подписи и источник установки.",
+                        Some("Проверить и запустить"),
                     ),
                     GameState::Unverified => (
                         "Источник установки не подтверждён. Проверьте игру в официальном Google Play.",
-                        false,
+                        None,
                     ),
                     GameState::UnknownSigner => (
                         "Не удалось подтвердить подпись Brawl Stars. Запуск недоступен.",
-                        false,
+                        None,
                     ),
                     GameState::OtherInstaller => (
                         "Среда указала другой источник установки. Нужна версия из Google Play.",
-                        false,
+                        None,
                     ),
                 }
             };
             Status {
                 game: message.into(),
-                launch_label: ready.then_some("Запустить Brawl Stars"),
+                launch_label,
                 store: match (store, windows) {
                     (PlayState::Missing, _) => Store::Unavailable,
                     (_, false) => Store::EnableWindows {
@@ -343,6 +350,24 @@ mod tests {
                 .is_none()
             );
         }
+    }
+
+    #[test]
+    fn only_a_launcher_candidate_with_ready_windows_offers_a_temporary_game_check() {
+        let candidate = |game, windows| {
+            waydroid_status(Availability::Running {
+                store: PlayState::LauncherOnly,
+                game,
+                windows,
+            })
+            .launch_label
+        };
+        assert_eq!(
+            candidate(GameState::Unverified, true),
+            Some("Проверить и запустить")
+        );
+        assert_eq!(candidate(GameState::Unverified, false), None);
+        assert_eq!(candidate(GameState::Missing, true), None);
     }
 
     #[test]
