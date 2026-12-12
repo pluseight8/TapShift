@@ -172,7 +172,12 @@ class Case:
             component = f"{GAME}/.Splash"
             if self.shell.count(command) > 1:
                 component = f"{GAME}/.Main" if self.mode == "game-splash" else f"{STORE}/.Details"
-            dump = f"    topResumedActivity=ActivityRecord{{a1 u10 {component} t12}}\n"
+            # A different task can remain resumed in Waydroid. Its first
+            # record must neither hide a launch nor mask an early exit.
+            background = STORE if self.mode == "game-splash" else GAME
+            dump = (f"    topResumedActivity=ActivityRecord{{b0 u10 {background}/.Main t11}}\n"
+                    f"    topResumedActivity=ActivityRecord{{a1 u10 {component} t12}}\n"
+                    f"  ResumedActivity: ActivityRecord{{a1 u10 {component} t12}}\n")
         else:
             package = GAME if start_main(GAME) in self.shell else STORE
             dump = f"    topResumedActivity=ActivityRecord{{a1 u10 {package}/.Main t12}}\n"

@@ -6,7 +6,7 @@
 2. Откройте скачанный файл в **Gear Lever** и нажмите **Move to the app menu** («Добавить в меню приложений»). На Bazzite Gear Lever доступен в Bazaar. На Fedora и Arch его можно установить из Flathub через графический менеджер приложений с подключённым Flathub. [Gear Lever на Flathub](https://flathub.org/apps/it.mijorus.gearlever) · [Инструкция Bazzite](https://docs.bazzite.gg/Installing_and_Managing_Software/AppImage/)
 3. Запустите TapShift из меню приложений. Для запуска переносимой копии достаточно разрешить исполнение файла в его свойствах и открыть его в файловом менеджере. [Инструкция AppImage](https://docs.appimage.org/user-guide/run-appimages.html)
 
-Пакет рассчитан на обычный рабочий стол Linux x86-64 с драйвером Vulkan, библиотеками udev и системным обработчиком веб-ссылок. Для локального запуска Android-приложений TapShift использует Waydroid хоста в сессии Wayland.
+Пакет рассчитан на Linux x86-64 с библиотеками udev и системным обработчиком веб-ссылок. Для окна TapShift рекомендуется Vulkan. Если драйвер не может вывести окно через Vulkan, доступен резервный вывод через EGL и OpenGL ES. При программном рендеринге нагрузка на процессор может вырасти. Настройки графики Android при этом не меняются. Для локального запуска Android-приложений TapShift использует Waydroid хоста в сессии Wayland.
 
 Для обычного запуска нужен системный FUSE и помощник монтирования. В минимальной системе Arch его предоставляет пакет `fuse3`. Если FUSE недоступен, откройте настройки установленного TapShift в Gear Lever и добавьте аргумент запуска `--appimage-extract-and-run`. В этом режиме AppImage распаковывается во временную папку при каждом запуске. [Документация AppImage о FUSE](https://docs.appimage.org/user-guide/troubleshooting/fuse.html)
 

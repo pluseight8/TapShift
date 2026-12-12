@@ -193,16 +193,26 @@ pub(super) fn shell(transport: &Transport, command: &str, deadline: Instant) -> 
 pub(super) fn resumed_activity<'a>(text: &'a str, user: u32, package: &str) -> Option<&'a str> {
     let parse = |record: &'a str| {
         let record = record.trim_start().strip_prefix("ActivityRecord{")?;
+        // Android 13 can close the component record before the task number.
+        let (record, _) = record.split_once('}')?;
         let mut fields = record.split_whitespace();
         let owner = fields.nth(1)?.strip_prefix('u')?.parse::<u32>().ok()?;
         let (name, activity) = fields.next()?.split_once('/')?;
-        // Android 13 can close the component record before the task number.
-        let activity = activity.strip_suffix('}').unwrap_or(activity);
         (owner == user && name == package && !activity.is_empty()).then_some(activity)
     };
-    // Waydroid also lists resumed activities in the launcher and other tasks.
-    // Only fall back to per-task records on versions without a top marker.
+    // Android 13's Task.dump prints topResumedActivity for each task.
+    // ActivityTaskManagerService.dumpActivitiesLocked also prints one global
+    // ResumedActivity for the focused root task, after the per-task records.
     let mut lines = text.lines().map(str::trim_start);
+    let mut focused = lines
+        .clone()
+        .filter_map(|s| s.strip_prefix("ResumedActivity:"));
+    if let Some(record) = focused.next() {
+        if focused.next().is_some() {
+            return None;
+        }
+        return parse(record);
+    }
     if let Some(record) = lines
         .clone()
         .find_map(|s| s.strip_prefix("topResumedActivity="))
@@ -291,7 +301,36 @@ mod tests {
     }
 
     #[test]
-    fn focused_activity_wins_over_resumed_background_tasks() {
+    fn focused_store_overrides_a_resumed_game_in_another_window() {
+        let task = "    topResumedActivity=ActivityRecord{a u10 com.game/.Game t1}";
+        let store = "  ResumedActivity: ActivityRecord{b u10 com.android.vending/.Details} t2}";
+        for dump in [format!("{task}\r\n{store}"), format!("{store}\n{task}")] {
+            assert_eq!(
+                resumed_activity(&dump, 10, "com.android.vending"),
+                Some(".Details")
+            );
+            assert!(resumed_activity(&dump, 10, "com.game").is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_or_ambiguous_focus_never_falls_back_to_another_window() {
+        let task = "topResumedActivity=ActivityRecord{a u10 com.game/.Game t1}";
+        for focus in [
+            "null",
+            "ActivityRecord{b u0 com.game/.Game t2}",
+            "ActivityRecord{b u10 com.game.other/.Game t2}",
+            "ActivityRecord{b u10",
+            "ActivityRecord{b u10 com.game/.Game",
+            "ActivityRecord{b u10 com.game/.Game t2}\nResumedActivity: null",
+        ] {
+            let dump = format!("{task}\n  ResumedActivity: {focus}");
+            assert!(resumed_activity(&dump, 10, "com.game").is_none());
+        }
+    }
+
+    #[test]
+    fn without_global_focus_the_top_task_wins_over_legacy_records() {
         let background = "    mResumedActivity: ActivityRecord{a u0 com.game/.Main t5}";
         for top in [
             "topResumedActivity=ActivityRecord{c u0 com.other/.Main} t9}",

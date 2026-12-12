@@ -206,13 +206,14 @@ struct Pending {
 
 enum Notice {
     Info(&'static str),
+    StoreRequest(&'static str),
     Error(String),
 }
 
 impl Notice {
     fn show(&self, ui: &mut egui::Ui, colors: &Palette) {
         let (text, color) = match self {
-            Self::Info(message) => (*message, colors.muted),
+            Self::Info(message) | Self::StoreRequest(message) => (*message, colors.muted),
             Self::Error(error) => (error.as_str(), colors.error),
         };
         ui.label(RichText::new(text).color(color));
@@ -234,6 +235,8 @@ struct App {
     #[cfg(target_os = "linux")]
     play_verification: PlayVerification,
     #[cfg(target_os = "linux")]
+    package_watch: Option<runtime::PackageWatch>,
+    #[cfg(target_os = "linux")]
     private_waydroid: bool,
     inspect_when_idle: bool,
     mirror_running: bool,
@@ -251,12 +254,19 @@ impl App {
             let info = state.adapter.get_info();
             eprintln!("TapShift · {:?} · {}", info.backend, info.name);
         }
-        let mut app = Self {
+        let target = match settings::read("target").as_deref().map(str::trim) {
+            Ok("phone") => Target::Phone,
+            _ => Target::Desktop,
+        };
+        let mut app = Self::initial(target, appearance, appearance_error);
+        app.request(Action::Inspect, &cc.egui_ctx);
+        app
+    }
+
+    fn initial(target: Target, appearance: Appearance, appearance_error: Option<String>) -> Self {
+        Self {
             page: Page::Play,
-            target: match settings::read("target").as_deref().map(str::trim) {
-                Ok("phone") => Target::Phone,
-                _ => Target::Desktop,
-            },
+            target,
             appearance,
             appearance_error,
             controls: None,
@@ -269,21 +279,21 @@ impl App {
             #[cfg(target_os = "linux")]
             play_verification: PlayVerification::Optional,
             #[cfg(target_os = "linux")]
+            package_watch: None,
+            #[cfg(target_os = "linux")]
             private_waydroid: false,
             inspect_when_idle: false,
             mirror_running: false,
             store_notice: None,
             game_notice: None,
             focused: true,
-        };
-        app.request(Action::Inspect, &cc.egui_ctx);
-        app
+        }
     }
 
     fn request(&mut self, action: Action, ctx: &egui::Context) {
-        if let Some(pending) = &self.pending {
-            self.inspect_when_idle |=
-                action == Action::Inspect && pending.action != Action::Inspect;
+        if self.pending.is_some() {
+            // The inventory in flight can predate an install, update or removal.
+            self.inspect_when_idle |= action == Action::Inspect;
             return;
         }
         match action {
@@ -380,12 +390,26 @@ impl App {
             Action::OpenWindowsStore(_) => true,
             _ => false,
         };
-        let refresh = std::mem::take(&mut self.inspect_when_idle)
+        let deferred = std::mem::take(&mut self.inspect_when_idle);
+        let refresh = (deferred && !(action == Action::Inspect && result.is_err()))
             || refresh_pc
             || (matches!(action, Action::LaunchGame | Action::OpenStore) && result.is_err())
             || matches!(&result, Ok(Outcome::PhonePrepared));
         self.pending = None;
         self.complete(action, result);
+        #[cfg(target_os = "linux")]
+        if self.play_verification == PlayVerification::Verified
+            && self
+                .package_watch
+                .as_ref()
+                .is_none_or(runtime::PackageWatch::stopped)
+        {
+            // Arm before the post-Play inspection so a fast install cannot fall
+            // between the inventory read and subscription.
+            let ctx = ctx.clone();
+            self.package_watch =
+                runtime::PackageWatch::start(BRAWL_STARS.package, move || ctx.request_repaint());
+        }
         if refresh {
             self.request(Action::Inspect, ctx);
         }
@@ -397,10 +421,13 @@ impl App {
             self.private_waydroid = runtime::waydroid_profile::experimental();
             let previous = self.play_verification;
             self.play_verification = previous.after(action, &result);
+            if self.play_verification != PlayVerification::Verified {
+                self.package_watch = None;
+            }
             if previous == PlayVerification::Verified
                 && self.play_verification == PlayVerification::Recheck
             {
-                if matches!(self.store_notice, Some(Notice::Info(_))) {
+                if matches!(self.store_notice, Some(Notice::StoreRequest(_))) {
                     self.store_notice = None;
                 }
                 if matches!(self.game_notice, Some(Notice::Info(_))) {
@@ -413,22 +440,41 @@ impl App {
                 self.store_notice = Some(Notice::Info("Запрос передан системному браузеру."));
             }
             Ok(Outcome::StoreRequested(message)) => {
-                self.store_notice = Some(Notice::Info(message));
+                self.store_notice = Some(Notice::StoreRequest(message));
             }
             #[cfg(target_os = "linux")]
             Ok(Outcome::PlayConnected(link, message)) => {
                 self.play_link = link;
                 self.status = None;
                 self.game_notice = None;
-                self.store_notice = Some(Notice::Info(message));
+                self.store_notice = Some(Notice::StoreRequest(message));
             }
             Ok(Outcome::PhonePrepared) => {
                 self.status = None;
                 self.store_notice = Some(Notice::Info("Инструменты USB готовы."));
             }
             Ok(Outcome::Inspected(status)) => {
+                #[cfg(target_os = "linux")]
+                let was_installed = self.verified_game().is_some();
+                #[cfg(target_os = "linux")]
+                let was_missing = self.target == Target::Desktop
+                    && self
+                        .status
+                        .as_ref()
+                        .is_some_and(|s| s.store == Store::Open && s.launch_label.is_none());
                 self.status = Some(status);
                 self.status_error = None;
+                #[cfg(target_os = "linux")]
+                if self.verified_game().is_some() {
+                    if matches!(self.store_notice, Some(Notice::StoreRequest(_))) {
+                        self.store_notice = None;
+                    }
+                    if was_missing {
+                        self.game_notice = None;
+                    }
+                } else if was_installed && matches!(self.game_notice, Some(Notice::Info(_))) {
+                    self.game_notice = None;
+                }
             }
             // The refresh after a cold start now supplies the actual install
             // state. No store verification was requested or failed.
@@ -666,6 +712,7 @@ impl App {
                 #[cfg(target_os = "linux")]
                 if self.play_link.is_some() && ui.button("Отключить ADB").clicked() {
                     self.play_link = None;
+                    self.package_watch = None;
                     self.play_verification = PlayVerification::Recheck;
                     self.status = None;
                     self.game_notice = None;
@@ -681,6 +728,7 @@ impl App {
         {
             self.play_link = None;
             self.play_verification = PlayVerification::Optional;
+            self.package_watch = None;
         }
         if self.target == Target::Phone {
             phone::close_mirror();
@@ -722,7 +770,9 @@ impl App {
             }
             if let Some(message) = self.pending_text(Page::Play) {
                 Notice::Info(message).show(ui, colors);
-            } else if let Some(notice @ Notice::Info(_)) = &self.store_notice {
+            } else if let Some(notice @ (Notice::Info(_) | Notice::StoreRequest(_))) =
+                &self.store_notice
+            {
                 notice.show(ui, colors);
             }
         });
@@ -754,9 +804,23 @@ impl App {
     }
 
     #[cfg(target_os = "linux")]
+    fn verified_game(&self) -> Option<&'static str> {
+        let status = self.status.as_ref()?;
+        if self.target == Target::Desktop
+            && self.play_verification == PlayVerification::Verified
+            && status.store == Store::Open
+        {
+            status.launch_label
+        } else {
+            None
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn desktop_store_actions(&mut self, ui: &mut egui::Ui, colors: &Palette) {
         let busy = self.pending.is_some();
         let store = self.status.as_ref().map(|status| status.store);
+        let installed = self.verified_game();
         if self.private_waydroid {
             ui.label(desktop::PRIVATE_WARNING);
         }
@@ -789,6 +853,11 @@ impl App {
             Some(Store::CheckOnOpen) => Some(("Открыть Google Play", Action::OpenStore)),
             Some(Store::Open) => {
                 ui.label("Подпись Google Play подтверждена. Сертификацию устройства показывает сам магазин.");
+                if installed.is_some()
+                    && let Some(status) = &self.status
+                {
+                    ui.label(&status.game);
+                }
                 Some(("Открыть Google Play", Action::OpenStore))
             }
             Some(Store::Unavailable) => {
@@ -819,10 +888,19 @@ impl App {
             || matches!(store, Some(Store::PreparePc | Store::Unavailable))
             || matches!(&self.store_notice, Some(Notice::Error(_)));
         ui.horizontal_wrapped(|ui| {
+            if let Some(label) = installed
+                && primary(ui, !busy, label, colors)
+            {
+                // Launch verifies the store, installer and game again. A page
+                // change which requests inventory first would swallow this click.
+                self.page = Page::Game;
+                self.hide_controls();
+                self.request(Action::LaunchGame, ui.ctx());
+            }
             if let Some((label, action)) = primary_action
                 && !(offer_check && (self.private_waydroid || self.play_verification.required()))
             {
-                let clicked = if offer_check {
+                let clicked = if offer_check || installed.is_some() {
                     secondary(ui, !busy, label)
                 } else {
                     primary(ui, !busy, label, colors)
@@ -1079,7 +1157,15 @@ impl eframe::App for App {
         }
         let focused = ctx.input(|input| input.focused);
         let refresh_on_focus = self.page == Page::Game || self.target == Target::Desktop;
-        if focused && !self.focused && refresh_on_focus {
+        #[cfg(target_os = "linux")]
+        let changed = focused
+            && self
+                .package_watch
+                .as_ref()
+                .is_some_and(runtime::PackageWatch::changed);
+        #[cfg(not(target_os = "linux"))]
+        let changed = false;
+        if changed || (focused && !self.focused && refresh_on_focus) {
             self.request(Action::Inspect, ctx);
         }
         self.focused = focused;
@@ -1177,6 +1263,69 @@ mod tests {
             game: String::new(),
             launch_label: None,
         }))
+    }
+
+    fn signed_game(game: runtime::GameState) -> Result<Outcome, String> {
+        desktop::linked_status(runtime::Availability::Running {
+            store: runtime::PlayState::Signed,
+            game,
+            windows: true,
+        })
+        .map(Outcome::Inspected)
+    }
+
+    #[test]
+    fn play_offers_manual_launch_only_while_the_install_is_verified() {
+        use runtime::GameState::*;
+        let mut app = App::initial(Target::Desktop, Appearance::default(), None);
+        app.complete(CONNECT, Ok(Outcome::PlayConnected(None, "sign in")));
+        for game in [Missing, OtherInstaller, Unverified, UnknownSigner, Missing] {
+            app.complete(Action::Inspect, signed_game(game));
+            assert!(app.verified_game().is_none());
+        }
+        app.game_notice = Some(Notice::Error("missing".into()));
+        app.complete(Action::Inspect, signed_game(Play));
+        assert_eq!(app.verified_game(), Some("Запустить Brawl Stars"));
+        assert!(app.page == Page::Play && app.pending.is_none());
+        assert!(app.game_notice.is_none() && app.store_notice.is_none());
+
+        app.complete(Action::LaunchGame, Err("launch failed".into()));
+        assert!(app.verified_game().is_none());
+        app.complete(Action::Inspect, signed_game(Play));
+        assert!(matches!(app.game_notice, Some(Notice::Error(_))));
+        app.complete(Action::LaunchGame, Ok(Outcome::LaunchRequested));
+        app.complete(Action::Inspect, signed_game(Missing));
+        assert!(app.verified_game().is_none() && app.game_notice.is_none());
+        app.complete(
+            Action::Inspect,
+            desktop::linked_status(runtime::Availability::Frozen).map(Outcome::Inspected),
+        );
+        assert!(app.verified_game().is_none());
+        app.complete(Action::CheckGame, Err("could not start".into()));
+        app.complete(Action::Inspect, signed_game(Play));
+        assert!(matches!(app.game_notice, Some(Notice::Error(_))));
+    }
+
+    #[test]
+    fn a_package_event_during_inventory_is_queued_but_never_reconnects_on_failure() {
+        let mut app = App::initial(Target::Desktop, Appearance::default(), None);
+        let ctx = egui::Context::default();
+        let (sender, receiver) = mpsc::channel();
+        app.pending = Some(Pending {
+            action: Action::Inspect,
+            receiver,
+            cancel: Arc::new(Verification::default()),
+            started: Instant::now(),
+        });
+        app.play_verification = Verified;
+        app.request(Action::Inspect, &ctx);
+        app.request(Action::Inspect, &ctx);
+        assert!(app.inspect_when_idle);
+        sender.send(Err("disconnected".into())).ok().unwrap();
+        app.receive(&ctx);
+        assert!(!app.inspect_when_idle && app.pending.is_none());
+        assert_eq!(app.play_verification, Recheck);
+        assert!(app.package_watch.is_none() && app.verified_game().is_none());
     }
 
     #[test]

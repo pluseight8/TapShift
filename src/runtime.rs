@@ -22,6 +22,11 @@ mod command;
 mod lifecycle;
 
 #[cfg(target_os = "linux")]
+mod package_watch;
+#[cfg(target_os = "linux")]
+pub(crate) use package_watch::PackageWatch;
+
+#[cfg(target_os = "linux")]
 mod presentation;
 
 #[cfg(target_os = "linux")]
@@ -61,9 +66,10 @@ mod linux {
     const ARM64_PROBE: &str = "io.github.pluseight8.tapshiftarm64";
     const LAUNCHER_INTENT: &str =
         "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER";
-    // Keep task history off the ADB socket. Android 11 and 13 name the resumed record differently.
+    // Keep task history off the ADB socket. Include both the focused activity
+    // and older per-task records for dumps that lack the global summary.
     const RESUMED_ACTIVITIES: &str = "dumpsys activity activities | grep -E \
-        '^[[:space:]]*(topResumedActivity=|mResumedActivity[:=])[[:space:]]*(ActivityRecord[{]|null)'";
+        '^[[:space:]]*(ResumedActivity:|topResumedActivity=|mResumedActivity[:=])[[:space:]]*(ActivityRecord[{]|null)'";
     const READY_TIMEOUT: Duration = Duration::from_secs(90);
     const INSPECT_TIMEOUT: Duration = Duration::from_secs(12);
     const SOURCE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1670,6 +1676,30 @@ mod linux {
                 parse_session(UNINITIALIZED_STATUS, 1000),
                 Ok(Session::Uninitialized)
             ));
+        }
+
+        #[test]
+        fn activity_filter_keeps_the_focused_game_and_excludes_history() {
+            let filter = RESUMED_ACTIVITIES
+                .strip_prefix("dumpsys activity activities | ")
+                .unwrap();
+            let dump = "    Hist #0: ActivityRecord{aaa u0 com.other/.Main t1}
+    topResumedActivity=ActivityRecord{bbb u0 com.android.vending/.Main t2}
+  ResumedActivity: ActivityRecord{ccc u0 com.supercell.brawlstars/.Game t3}";
+            let command = format!("printf '%s\\n' \"$1\" | {filter}");
+            let output = std::process::Command::new("sh")
+                .args(["-c", &command, "fixture", dump])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(text.lines().count(), 2);
+            assert!(!text.contains("Hist"));
+            assert_eq!(
+                adb::resumed_activity(&text, 0, BRAWL_STARS.package),
+                Some(".Game")
+            );
+            assert!(adb::resumed_activity(&text, 0, STORE).is_none());
         }
 
         #[test]
