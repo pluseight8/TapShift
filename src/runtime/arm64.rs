@@ -1450,9 +1450,9 @@ impl Guesthouse {
     }
 
     fn prepare(root: &Path, host_runtime: &Path) -> Result<Self, String> {
-        // The fixed-refresh companion was built and verified against this
+        // The QEMU companion was built and verified against this
         // exact signed Guesthouse release and its original shared libraries.
-        if qemu::fixed_qemu()?.is_some() {
+        if qemu::has_qemu_companion()? {
             return bootstrap::install(root, host_runtime).map(Self::managed);
         }
         match bootstrap::installed(root) {

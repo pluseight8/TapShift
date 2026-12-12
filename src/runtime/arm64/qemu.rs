@@ -20,7 +20,7 @@ const SELECTION: &str = "qemu-launcher";
 const PACKAGE_PREFIX: &str = "guesthouse-";
 const BUILD_STAMP: &str = "build-stamp";
 const FIXED_REFRESH: &str = "fixed-refresh-120";
-const FIXED_QEMU_SHA256: &str = include_str!("qemu-120.sha256");
+const QEMU_SHA256: &str = include_str!("qemu-120.sha256");
 const FIXED_GUESTHOUSE_SHA256: &str = include_str!("qemu-120-guesthouse.sha256");
 const VIRGL_SHA256: &str = include_str!("virglrenderer.sha256");
 
@@ -91,17 +91,34 @@ pub(super) fn launcher_for_mode(
     program: &Path,
     secure: bool,
 ) -> Result<PathBuf, String> {
-    let fixed = fixed_qemu()?;
+    let companion = qemu_companion()?;
     let source = program.join("qemu/build");
     let mut virgl = app_companion("renderer", VIRGL)?;
-    if virgl.is_some() && verify_fixed_companions(&source).is_err() {
+    if virgl.is_some() && verify_companion_libraries(&source).is_err() {
         virgl = None;
     }
-    stage_launcher(root, &source, fixed.as_deref(), virgl.as_deref(), secure)
+    stage_launcher(root, &source, companion, virgl.as_deref(), secure)
 }
 
-pub(super) fn fixed_qemu() -> Result<Option<PathBuf>, String> {
-    app_companion("qemu-120", QEMU)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refresh {
+    Profile,
+    Hz120,
+}
+
+fn qemu_companion() -> Result<Option<(PathBuf, Refresh)>, String> {
+    let normal = app_companion("qemu", QEMU)?;
+    let fast = app_companion("qemu-120", QEMU)?;
+    match (normal, fast) {
+        (None, None) => Ok(None),
+        (Some(path), None) => Ok(Some((path, Refresh::Profile))),
+        (None, Some(path)) => Ok(Some((path, Refresh::Hz120))),
+        (Some(_), Some(_)) => Err("В сборке TapShift найдено две конфигурации QEMU.".into()),
+    }
+}
+
+pub(super) fn has_qemu_companion() -> Result<bool, String> {
+    Ok(qemu_companion()?.is_some())
 }
 
 fn app_companion(directory: &str, name: &str) -> Result<Option<PathBuf>, String> {
@@ -121,11 +138,11 @@ fn app_companion(directory: &str, name: &str) -> Result<Option<PathBuf>, String>
     }
 }
 
-fn verify_fixed_qemu(path: &Path) -> Result<(), String> {
-    verify_digest(path, FIXED_QEMU_SHA256.trim())
+fn verify_qemu_companion(path: &Path) -> Result<(), String> {
+    verify_digest(path, QEMU_SHA256.trim())
 }
 
-pub(super) fn verify_fixed_companions(build: &Path) -> Result<(), String> {
+pub(super) fn verify_companion_libraries(build: &Path) -> Result<(), String> {
     verify_libraries(build, false)
 }
 
@@ -145,7 +162,7 @@ fn verify_libraries(build: &Path, patched_virgl: bool) -> Result<(), String> {
     if libraries.len() + 1 == FIXED_GUESTHOUSE_SHA256.lines().count() {
         Ok(())
     } else {
-        Err("Неожиданные библиотеки в комплекте Guesthouse для 120 Гц.".into())
+        Err("Библиотеки Guesthouse несовместимы со встроенным QEMU.".into())
     }
 }
 
@@ -167,7 +184,7 @@ fn verify_digest(path: &Path, expected: &str) -> Result<(), String> {
 fn stage_launcher(
     root: &Path,
     source: &Path,
-    fixed: Option<&Path>,
+    companion: Option<(PathBuf, Refresh)>,
     virgl: Option<&Path>,
     secure: bool,
 ) -> Result<PathBuf, String> {
@@ -178,6 +195,7 @@ fn stage_launcher(
         ));
     }
     let source = source.canonicalize().map_err(storage)?;
+    let refresh = companion.as_ref().map(|(_, mode)| *mode);
     let patched_virgl = virgl.is_some();
     if let Some(virgl) = virgl {
         verify_digest(virgl, VIRGL_SHA256.trim())?;
@@ -190,7 +208,7 @@ fn stage_launcher(
         include_str!("qemu.sh")
     );
     let script = script.as_bytes();
-    let key = package_key(&source, fixed.is_some(), patched_virgl, script).map_err(storage)?;
+    let key = package_key(&source, refresh, patched_virgl, script).map_err(storage)?;
     let cache = root.join(CACHE);
     DirBuilder::new()
         .mode(0o700)
@@ -204,7 +222,7 @@ fn stage_launcher(
         && let Ok(wrapper) = cached_launcher(
             &cache.join(replacement.trim()),
             &key,
-            fixed.is_some(),
+            refresh,
             patched_virgl,
             script,
         )
@@ -213,7 +231,7 @@ fn stage_launcher(
     }
     let original = cache.join(&key);
     let replacing = match original.symlink_metadata() {
-        Ok(_) => match cached_launcher(&original, &key, fixed.is_some(), patched_virgl, script) {
+        Ok(_) => match cached_launcher(&original, &key, refresh, patched_virgl, script) {
             Ok(wrapper) => return Ok(wrapper),
             Err(_) => true,
         },
@@ -239,15 +257,17 @@ fn stage_launcher(
         ));
     }
     if !build.symlink_metadata().is_ok_and(|meta| meta.is_dir())
-        || package_key(&source, fixed.is_some(), patched_virgl, script).map_err(storage)? != key
+        || package_key(&source, refresh, patched_virgl, script).map_err(storage)? != key
     {
         return Err("Guesthouse обновился во время подготовки QEMU. Повторите запуск.".into());
     }
-    if let Some(fixed) = fixed {
+    if let Some((binary, mode)) = companion {
         let qemu = build.join(QEMU);
         fs::remove_file(&qemu).map_err(storage)?;
-        fs::copy(fixed, &qemu).map_err(storage)?;
-        File::create_new(build.join(FIXED_REFRESH)).map_err(storage)?;
+        fs::copy(binary, &qemu).map_err(storage)?;
+        if mode == Refresh::Hz120 {
+            File::create_new(build.join(FIXED_REFRESH)).map_err(storage)?;
+        }
     }
     if let Some(virgl) = virgl {
         let target = build.join(VIRGL_PATH);
@@ -262,7 +282,7 @@ fn stage_launcher(
         .and_then(|mut file| file.write_all(script))
         .map_err(storage)?;
     fs::write(stage.path().join(BUILD_STAMP), build_stamp(&build, &key)?).map_err(storage)?;
-    cached_launcher(stage.path(), &key, fixed.is_some(), patched_virgl, script)?;
+    cached_launcher(stage.path(), &key, refresh, patched_virgl, script)?;
     check_pat_option(&build.join(QEMU))?;
 
     // Guesthouse uses the original launcher path to find running VMs. Publish
@@ -302,7 +322,7 @@ fn stage_launcher(
 fn cached_launcher(
     target: &Path,
     key: &str,
-    fixed: bool,
+    refresh: Option<Refresh>,
     patched_virgl: bool,
     script: &[u8],
 ) -> Result<PathBuf, String> {
@@ -310,7 +330,7 @@ fn cached_launcher(
     let build = target.join("build");
     let wrapper = build.join(LAUNCHER);
     let refresh_marker = build.join(FIXED_REFRESH).symlink_metadata();
-    let correct_refresh = if fixed {
+    let correct_refresh = if refresh == Some(Refresh::Hz120) {
         refresh_marker.is_ok_and(|meta| meta.is_file() && meta.len() == 0)
     } else {
         refresh_marker.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
@@ -332,8 +352,8 @@ fn cached_launcher(
             target.display()
         ));
     }
-    if fixed {
-        verify_fixed_qemu(&build.join(QEMU))?;
+    if refresh.is_some() {
+        verify_qemu_companion(&build.join(QEMU))?;
         verify_libraries(&build, patched_virgl)?;
     } else if patched_virgl {
         verify_digest(&build.join(VIRGL_PATH), VIRGL_SHA256.trim())?;
@@ -360,7 +380,7 @@ fn private_directory(path: &Path) -> Result<(), String> {
 
 fn package_key(
     source: &Path,
-    fixed: bool,
+    refresh: Option<Refresh>,
     patched_virgl: bool,
     script: &[u8],
 ) -> io::Result<String> {
@@ -369,8 +389,9 @@ fn package_key(
     digest.update(source.as_os_str().as_encoded_bytes());
     digest.update(BUILD_STAMP);
     digest.update(script);
-    if fixed {
-        digest.update(FIXED_QEMU_SHA256);
+    if let Some(refresh) = refresh {
+        digest.update(QEMU_SHA256);
+        digest.update([u8::from(refresh == Refresh::Hz120)]);
     }
     if patched_virgl {
         digest.update(VIRGL_SHA256);
@@ -471,6 +492,17 @@ mod tests {
             .unwrap()
             .write_all(script)
             .unwrap();
+    }
+
+    #[test]
+    fn shared_qemu_binary_keeps_profile_and_fixed_refresh_caches_separate() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path();
+        write_input_package(source);
+        let key = |mode| package_key(source, mode, true, b"launcher").unwrap();
+        assert_ne!(key(None), key(Some(Refresh::Profile)));
+        assert_ne!(key(None), key(Some(Refresh::Hz120)));
+        assert_ne!(key(Some(Refresh::Profile)), key(Some(Refresh::Hz120)));
     }
 
     fn write_input_package(source: &Path) {

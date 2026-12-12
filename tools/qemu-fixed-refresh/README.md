@@ -34,8 +34,8 @@ git -C "$src" apply "$work/qemu-gpupv.patch" "$work/qemu-host-loopback.patch"
 mkdir -p "$work/control/include/hw/display"
 cp "$src/include/hw/display/edid.h" "$work/control/include/hw/display/"
 cp "$src/hw/display/edid-generate.c" "$work/control/"
-git -C "$src" apply --check "$recipe/fixed-refresh-rate.patch"
-git -C "$src" apply "$recipe/fixed-refresh-rate.patch"
+git -C "$src" apply --check "$recipe/fixed-refresh-rate.patch" "$recipe/gl-core.patch"
+git -C "$src" apply "$recipe/fixed-refresh-rate.patch" "$recipe/gl-core.patch"
 
 git clone --depth 1 --branch virglrenderer-1.3.0 \
     https://gitlab.freedesktop.org/virgl/virglrenderer.git "$work/virglrenderer"

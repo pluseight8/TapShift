@@ -58,17 +58,15 @@ if [[ -n "$renderer_bundle" ]]; then
     (cd -- "$bundle" && sha256sum --strict --check "$assets/qemu-120-source.sha256")
     # Different zstd versions can encode the same reproducible source tar differently.
     archive_hash=$(zstd -dc -- "$bundle/$qemu_source" | sha256sum)
-    if [[ ${archive_hash%% *} != 0d9ea9c7d2ca0d65e411ff72271490c9d9dac3060614ecc94b0ae9231fe9e05f ]]; then
+    if [[ ${archive_hash%% *} != 88d8d7a239667d729256b092a7084ac331a1e17f53d47798b355bab101e4539d ]]; then
         printf 'The QEMU and renderer source tar failed its SHA-256 check.\n' >&2
         exit 1
     fi
-fi
-if [[ $# -eq 3 ]]; then
     qemu="$bundle/qemu-system-x86_64"
     read -r expected < "$project/src/runtime/arm64/qemu-120.sha256"
     read -r actual _ < <(sha256sum < "$qemu")
     if [[ $actual != "$expected" ]]; then
-        printf 'The fixed-refresh QEMU failed its SHA-256 check.\n' >&2
+        printf 'The bundled QEMU failed its SHA-256 check.\n' >&2
         exit 1
     fi
 fi
@@ -112,11 +110,13 @@ if [[ -n "$renderer_bundle" ]]; then
     install -Dm755 "$renderer" "$app/usr/lib/tapshift/renderer/libvirglrenderer.so.1"
     install -Dm644 "$bundle/VIRGL-COPYING" "$app/usr/share/licenses/tapshift/virglrenderer/COPYING"
     install -m644 "$bundle/$qemu_source" "$work/$qemu_source"
-fi
-if [[ $# -eq 3 ]]; then
-    image=TapShift-x86_64-120Hz.AppImage
-    update=()
-    install -Dm755 "$qemu" "$app/usr/lib/tapshift/qemu-120/qemu-system-x86_64"
+    qemu_dir=qemu
+    if [[ $# -eq 3 ]]; then
+        image=TapShift-x86_64-120Hz.AppImage
+        update=()
+        qemu_dir=qemu-120
+    fi
+    install -Dm755 "$qemu" "$app/usr/lib/tapshift/$qemu_dir/qemu-system-x86_64"
     for notice in COPYING COPYING.LIB LICENSE; do
         install -Dm644 "$bundle/$notice" "$app/usr/share/licenses/tapshift/qemu/$notice"
     done

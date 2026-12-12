@@ -138,8 +138,8 @@ fn inspect(path: &Path, complete: bool) -> Result<ManagedTools, String> {
         }
     }
     let program = path.join(PROGRAM);
-    if complete && qemu::fixed_qemu()?.is_some() {
-        qemu::verify_fixed_companions(&program.join("qemu/build"))?;
+    if complete && qemu::has_qemu_companion()? {
+        qemu::verify_companion_libraries(&program.join("qemu/build"))?;
     }
     Ok(ManagedTools {
         program,

@@ -1,0 +1,96 @@
+--- a/ui/console-gl.c
++++ b/ui/console-gl.c
+@@ -79,7 +79,6 @@
+
+     assert(map_format(surface_format(surface), &glformat, &gltype));
+     glGenTextures(1, &surface->texture);
+-    glEnable(GL_TEXTURE_2D);
+     glBindTexture(GL_TEXTURE_2D, surface->texture);
+     glPixelStorei(GL_UNPACK_ROW_LENGTH_EXT,
+                   surface_stride(surface) / surface_bytes_per_pixel(surface));
+--- a/ui/egl-helpers.c
++++ b/ui/egl-helpers.c
+@@ -197,7 +197,6 @@
+ {
+     glBindFramebuffer(GL_FRAMEBUFFER_EXT, dst->framebuffer);
+     glViewport(0, 0, dst->width, dst->height);
+-    glEnable(GL_TEXTURE_2D);
+     glBindTexture(GL_TEXTURE_2D, src->texture);
+     qemu_gl_run_texture_blit(gls, flip);
+ }
+@@ -213,7 +212,6 @@
+     } else {
+         glViewport(x, dst->height - h - y, w, h);
+     }
+-    glEnable(GL_TEXTURE_2D);
+     glBindTexture(GL_TEXTURE_2D, src->texture);
+     glEnable(GL_BLEND);
+     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+--- a/ui/shader.c
++++ b/ui/shader.c
+@@ -35,12 +35,13 @@
+ struct QemuGLShader {
+     GLint texture_blit_prog;
+     GLint texture_blit_flip_prog;
+-    GLint texture_blit_vao;
++    GLuint texture_blit_vao;
++    GLuint texture_blit_vbo;
+ };
+
+ /* ---------------------------------------------------------------------- */
+
+-static GLuint qemu_gl_init_texture_blit(GLint texture_blit_prog)
++static void qemu_gl_init_texture_blit(QemuGLShader *gls)
+ {
+     static const GLfloat in_position[] = {
+         -1, -1,
+@@ -49,25 +50,22 @@
+         1,   1,
+     };
+     GLint l_position;
+-    GLuint vao, buffer;
+
+-    glGenVertexArrays(1, &vao);
+-    glBindVertexArray(vao);
++    glGenVertexArrays(1, &gls->texture_blit_vao);
++    glBindVertexArray(gls->texture_blit_vao);
+
+     /* this is the VBO that holds the vertex data */
+-    glGenBuffers(1, &buffer);
+-    glBindBuffer(GL_ARRAY_BUFFER, buffer);
++    glGenBuffers(1, &gls->texture_blit_vbo);
++    glBindBuffer(GL_ARRAY_BUFFER, gls->texture_blit_vbo);
+     glBufferData(GL_ARRAY_BUFFER, sizeof(in_position), in_position,
+                  GL_STATIC_DRAW);
+
+-    l_position = glGetAttribLocation(texture_blit_prog, "in_position");
++    l_position = glGetAttribLocation(gls->texture_blit_prog, "in_position");
+     glVertexAttribPointer(l_position, 2, GL_FLOAT, GL_FALSE, 0, 0);
+     glEnableVertexAttribArray(l_position);
+
+     glBindBuffer(GL_ARRAY_BUFFER, 0);
+     glBindVertexArray(0);
+-
+-    return vao;
+ }
+
+ void qemu_gl_run_texture_blit(QemuGLShader *gls, bool flip)
+@@ -162,8 +160,7 @@
+         exit(1);
+     }
+
+-    gls->texture_blit_vao =
+-        qemu_gl_init_texture_blit(gls->texture_blit_prog);
++    qemu_gl_init_texture_blit(gls);
+
+     return gls;
+ }
+@@ -175,6 +172,7 @@
+     }
+     glDeleteProgram(gls->texture_blit_prog);
+     glDeleteProgram(gls->texture_blit_flip_prog);
+-    glDeleteProgram(gls->texture_blit_vao);
++    glDeleteVertexArrays(1, &gls->texture_blit_vao);
++    glDeleteBuffers(1, &gls->texture_blit_vbo);
+     g_free(gls);
+ }

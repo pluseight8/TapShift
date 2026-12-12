@@ -55,6 +55,8 @@ tar -xf "$upstream/virglrenderer.tar" -C "$work/tree"
 git -C "$work/tree/qemu-source" apply "$work/tree/qemu/"{qemu-gpupv,qemu-host-loopback}.patch
 printf '%s  %s\n' af7479156feef5b47d15dce1511e98c62e53af3a8f80c9c8d1cbe42294d2404b "$recipe/fixed-refresh-rate.patch" | sha256sum --strict --check
 git -C "$work/tree/qemu-source" apply "$recipe/fixed-refresh-rate.patch"
+printf '%s  %s\n' b1bb58003707f8f10859a315a72ebb21c3a66321916bdb9ad7c0e2f290f6f463 "$recipe/gl-core.patch" | sha256sum --strict --check
+git -C "$work/tree/qemu-source" apply "$recipe/gl-core.patch"
 git -C "$work/tree/virglrenderer-source" apply "$recipe/drm-render-node.patch"
 git -C "$work/tree/virglrenderer-source" apply "$recipe/gbm-shared-resource.patch"
 git -C "$work/tree/virglrenderer-source" apply "$recipe/arc-linear-nv12.patch"
