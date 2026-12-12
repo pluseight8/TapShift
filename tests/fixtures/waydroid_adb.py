@@ -24,7 +24,7 @@ RESOLVE_MARKET = ("cmd package resolve-activity --brief --user 10 "
 LISTING = f"am start -W --user 10 -a android.intent.action.VIEW {MARKET}"
 ACTIVITIES = "dumpsys activity activities"
 ADDRESS = "192.0.2.50"
-REJECTED_STORES = ("wrong-signature", "missing-signature", "unlaunchable-store")
+REJECTED_STORES = ("wrong-signature", "missing-signature", "unlaunchable-store", "verify-unsigned")
 REJECTED_GAMES = ("wrong-game-signature", "missing-game-signature", "other-installer")
 PROBE = "io.github.pluseight8.tapshiftarm64"
 PROBE_DUMP = f"dumpsys package {PROBE}"
@@ -104,7 +104,7 @@ class Case:
         if command == PACKAGES + STORE:
             return f"package:{STORE} installer=null\n"
         if command == STORE_SIGNATURE:
-            if self.mode == "missing-signature":
+            if self.mode in ("missing-signature", "verify-unsigned"):
                 return ""
             changed = self.mode == "wrong-signature" or (transport == 18 and self.mode == "window-signature")
             digest = PLAY_SHA256[:-2] + "84" if changed else PLAY_SHA256
@@ -199,7 +199,9 @@ class AdbRequest(socketserver.StreamRequestHandler):
                 if transport == 18 and case.mode == "window-replaced":
                     case.owner.write_text(":1.99\n")
                     transport = case.transport()
-                state = case.mode if case.mode in ("unauthorized", "offline") else "device"
+                state = case.mode.removeprefix("verify-")
+                if state not in ("unauthorized", "offline"):
+                    state = "device"
                 devices = f"phone device transport_id:5\n{ADDRESS}:5555 {state} transport_id:{transport}\n".encode()
                 if transport == 18 and case.mode in ("window-reconnect", "window-disconnected"):
                     case.reconnect_polls += 1
@@ -239,13 +241,15 @@ def run_case(server, binary, root, mode, action, expected):
     env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(home),
                XDG_RUNTIME_DIR=str(home), TEST_WAYDROID_IP=ADDRESS,
                WAYLAND_DISPLAY=str(root / "wayland-test"),
-               TEST_LAUNCHABLE_PACKAGE=STORE if mode in ("unauthorized", "offline") else "com.android.deskclock",
+               TEST_LAUNCHABLE_PACKAGE=STORE if mode.removeprefix("verify-") in ("unauthorized", "offline") else "com.android.deskclock",
                TEST_SESSION="stopped" if cold else "running")
-    if mode in ("late-lease", "replaced-lease", "window-reconnect"):
+    if mode in ("late-lease", "replaced-lease", "window-reconnect", "verify-late"):
         env["TEST_LEASE"] = "replaced" if mode == "replaced-lease" else "late"
         if not cold:
             case.owner.write_text(":1.42\n")
     args = ["pc", action] if action == "check-arm64" else [action]
+    if mode.startswith("verify-"):
+        args.append("--verify")
     result = subprocess.run([binary, *args], env=env, capture_output=True,
                             text=True, timeout=24)
     calls = [line.removeprefix("waydroid ") for line in (home / "calls").read_text().splitlines()]
@@ -269,8 +273,9 @@ def run_case(server, binary, root, mode, action, expected):
     if mode == "replaced-lease":
         assert not case.shell and not changes and "Сессия Waydroid изменилась" in result.stderr, evidence
         return
-    if mode in ("unauthorized", "offline"):
+    if mode.removeprefix("verify-") in ("unauthorized", "offline"):
         assert not case.shell and not changes and "ADB" in result.stderr, evidence
+        assert "prop get ro.adb.secure" not in calls, evidence
         return
     signature_check = [CURRENT, PACKAGES + STORE, STORE_SIGNATURE]
     if mode in REJECTED_STORES:
@@ -330,6 +335,9 @@ def run_case(server, binary, root, mode, action, expected):
     assert GAME_SIGNATURE not in dispatch, evidence
     resolutions = [c for c in dispatch if c.startswith("cmd package resolve-activity ")]
     if action == "store":
+        if mode == "verify-late":
+            assert dispatch[0] == CURRENT and "карточки Brawl Stars" in result.stdout, evidence
+            assert "prop get ro.adb.secure" not in calls, evidence
         queries = [c for c in dispatch if c.startswith(ACTIVITIES)]
         assert len(queries) == (3 if mode == "sign-in" else 2), evidence
         assert ("экран входа" in result.stdout) == (mode == "sign-in"), evidence
@@ -399,6 +407,10 @@ def main():
                 ("game-splash", "launch", [start_main(GAME)]),
                 ("long-history", "launch", [start_main(GAME)]),
                 ("listing", "store", [LISTING]),
+                ("verify-late", "store", [LISTING]),
+                ("verify-unsigned", "store", []),
+                ("verify-unauthorized", "store", []),
+                ("verify-offline", "store", []),
                 ("sign-in", "store", [LISTING]),
                 ("listing-fallback", "store", [LISTING, start_main(STORE)]),
                 ("missing-market", "store", [start_main(STORE)]),

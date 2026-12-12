@@ -21,6 +21,7 @@ TapShift — Same game. New platform.
 tapshift                   Открыть окно TapShift
 tapshift launch            Запросить запуск установленной Brawl Stars
 tapshift store             Открыть Google Play для этой платформы
+tapshift store --verify    Проверить подпись и открыть Brawl Stars в Google Play через Waydroid
 tapshift store --enable-windows  Применить настройки окна Waydroid и открыть Google Play
 tapshift doctor            Проверить состояние Android-среды
 tapshift pc start          Загрузить Android в подготовленном Waydroid
@@ -56,6 +57,17 @@ fn main() -> ExitCode {
         [arg] if arg == "--waydroid-adb-worker" => runtime::serve_adb().map(|()| String::new()),
         [arg] if arg == "launch" => desktop::launch().map(|()| desktop::launch_message().into()),
         [arg] if arg == "store" => desktop::local_store().map(str::to_owned),
+        #[cfg(target_os = "linux")]
+        [store, flag] if store == "store" && flag == "--verify" => {
+            // A CLI invocation owns its temporary connection only until the
+            // foreground activity has been confirmed. Never open unverified Play.
+            eprintln!(
+                "Если Waydroid запросит отладку ADB, разрешите её один раз. Оставьте «Всегда разрешать» выключенным."
+            );
+            runtime::connect_play(false, &runtime::Verification::default())
+                .and_then(|(_, opened)| desktop::linked_store_message(opened))
+                .map(str::to_owned)
+        }
         #[cfg(target_os = "linux")]
         [store, flag] if store == "store" && flag == "--enable-windows" => {
             desktop::setup_play_windows().map(str::to_owned)

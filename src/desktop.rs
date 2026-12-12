@@ -116,9 +116,7 @@ pub fn linked_status(availability: runtime::Availability) -> Result<Status, Stri
             windows: true,
             ..
         } => Ok(waydroid_status(availability)),
-        _ => Err(
-            "Состояние Waydroid изменилось. Отключите ADB и повторите проверку Google Play.".into(),
-        ),
+        _ => Err("Состояние Waydroid изменилось. Повторите проверку Google Play.".into()),
     }
 }
 

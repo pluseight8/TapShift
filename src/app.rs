@@ -79,7 +79,7 @@ impl Action {
             Self::ConnectPlay { enable_windows } => {
                 let (link, opened) = runtime::connect_play(enable_windows, cancel)?;
                 let message = desktop::linked_store_message(opened)?;
-                Ok(Outcome::PlayConnected(Arc::new(link), message))
+                Ok(Outcome::PlayConnected(link.map(Arc::new), message))
             }
             #[cfg(target_os = "linux")]
             Self::CheckGame => runtime::check_and_launch(cancel).map(|result| match result {
@@ -128,7 +128,7 @@ enum Outcome {
     WebOpened,
     StoreRequested(&'static str),
     #[cfg(target_os = "linux")]
-    PlayConnected(Arc<PlayLink>, &'static str),
+    PlayConnected(Option<Arc<PlayLink>>, &'static str),
     PhonePrepared,
     Inspected(desktop::Status),
     #[cfg(target_os = "linux")]
@@ -345,7 +345,7 @@ impl App {
             #[cfg(target_os = "linux")]
             Ok(Outcome::PlayConnected(link, message)) => {
                 self.verification_failed = false;
-                self.play_link = Some(link);
+                self.play_link = link;
                 self.status = None;
                 self.game_notice = None;
                 self.store_notice = Some(Notice::Info(message));
@@ -395,10 +395,17 @@ impl App {
                     self.status = None;
                     self.status_error = Some(error);
                     #[cfg(target_os = "linux")]
-                    if self.play_link.is_some()
-                        && matches!(self.store_notice, Some(Notice::Info(_)))
-                    {
-                        self.store_notice = None;
+                    if self.play_link.take().is_some() {
+                        // The worker has released its Arc before sending the
+                        // result. Retire this server without selecting another
+                        // transport or replaying an intent on the new session.
+                        self.verification_failed = true;
+                        if matches!(self.store_notice, Some(Notice::Info(_))) {
+                            self.store_notice = None;
+                        }
+                        if matches!(self.game_notice, Some(Notice::Info(_))) {
+                            self.game_notice = None;
+                        }
                     }
                 }
                 _ => self.store_notice = Some(Notice::Error(error)),

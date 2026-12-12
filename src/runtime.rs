@@ -1286,9 +1286,7 @@ mod linux {
         }
         ready_session(Some(serial), deadline)?;
         if session_manager_owner(deadline).as_deref() != Some(owner) {
-            return Err(
-                "Сессия Waydroid изменилась. Отключите разовую проверку и повторите её.".into(),
-            );
+            return Err("Сессия Waydroid изменилась. Повторите проверку.".into());
         }
         Ok(())
     }
@@ -1297,7 +1295,7 @@ mod linux {
         pub fn availability(&self) -> Result<Availability, String> {
             let deadline = Instant::now() + INSPECT_TIMEOUT;
             // Inventory must not wake a frozen Android session.
-            let changed = "Сессия Waydroid завершилась или изменилась. Отключите разовую проверку.";
+            let changed = "Сессия Waydroid завершилась или изменилась. Повторите проверку.";
             if session_manager_owner(deadline).as_deref() != Some(&self.owner) {
                 return Err(changed.into());
             }
@@ -1317,7 +1315,7 @@ mod linux {
                 return Err("В этом профиле нет запускаемого Google Play.".into());
             }
             if !WindowSetup::inspect(deadline)?.is_ready() {
-                return Err("Параметры окна Waydroid изменились. Отключите разовую проверку и настройте окно заново.".into());
+                return Err("Параметры окна Waydroid изменились. Настройте окно заново.".into());
             }
             Ok(())
         }
@@ -1387,7 +1385,7 @@ mod linux {
     pub fn connect_play(
         enable_windows: bool,
         request: &Verification,
-    ) -> Result<(PlayLink, PlayOpen), String> {
+    ) -> Result<(Option<PlayLink>, PlayOpen), String> {
         request.check()?;
         let (deadline, _lock) = action()?;
         let Some((apps, connected)) =
@@ -1395,15 +1393,20 @@ mod linux {
         else {
             return Err("Для настройки окна Waydroid нужен перезапуск. Обновите статус.".into());
         };
-        if connected.is_some() {
-            return Err(
-                "Waydroid уже подключён к ADB. Обновите статус и откройте Google Play.".into(),
-            );
+        if let Some(user) = connected {
+            // A cold start can make an already authorized transport visible
+            // only after the user chose verification. prepare_store checked
+            // Play on it. Do not start a second server or claim ownership.
+            user.require_current(deadline)?;
+            request.dispatch()?;
+            let opened = signed_store(&user, apps.serial.as_deref(), deadline)?;
+            return Ok((None, opened));
         }
         with_private_link(apps, deadline, request, |link, deadline| {
             request.dispatch()?;
             signed_store(&link.user, Some(&link.serial), deadline)
         })
+        .map(|(link, opened)| (Some(link), opened))
     }
 
     fn with_private_link<T>(
