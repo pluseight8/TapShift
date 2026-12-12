@@ -46,7 +46,18 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libwayland-dev libudev-dev libvulkan-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config zstd
+          sudo apt-get install -y --no-install-recommends libdrm-dev libwayland-dev libudev-dev libvulkan-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config zstd
+      - name: Test Android buffer allocation with standard and extended VirtIO layouts
+        run: |
+          recipe="$PWD/tools/guesthouse-android"
+          src=$(mktemp -d)
+          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
+            https://codeload.github.com/LineageOS/android_external_minigbm-upstream/tar.gz/0111c9e1033106dc85899eea1076e4579200d75b \
+            -o "$src/minigbm.tar.gz"
+          echo "a0abb581aad85447b83d440505ccfaf6f408a86d9df8ce09a8aadb9bc70eca27  $src/minigbm.tar.gz" | sha256sum --check
+          tar -xzf "$src/minigbm.tar.gz" --strip-components=1 -C "$src"
+          git -C "$src" apply "$recipe/minigbm-virtio-layout.patch" "$recipe/minigbm-map-errors.patch" "$recipe/minigbm-r8-transfer-level.patch"
+          "$recipe/test-minigbm-layout.sh" "$src"
       - run: cargo fmt --all --check
       - run: cargo clippy --release --locked --all-targets -- -D warnings
       - run: cargo test --release --locked
