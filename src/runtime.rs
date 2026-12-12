@@ -409,6 +409,11 @@ mod linux {
     }
 
     fn session(deadline: Instant) -> Result<Session, String> {
+        // Even `waydroid status` can activate the stock system service on
+        // D-Bus. Passive inspection must never claim a dormant private host.
+        if super::waydroid_profile::dormant()? {
+            return Ok(Session::Stopped);
+        }
         snapshot(&run("waydroid", &["status"], deadline)?)
     }
 
@@ -544,6 +549,11 @@ mod linux {
         use std::fmt::Write as _;
 
         let host = format!("Linux {}", env::consts::ARCH);
+        if matches!(super::waydroid_profile::dormant(), Ok(true)) {
+            return format!(
+                "{host} · Отдельный профиль Waydroid ARM64 остановлен. Откройте Google Play или Brawl Stars в TapShift."
+            );
+        }
         let version = match run("waydroid", &["--version"], Instant::now() + INSPECT_TIMEOUT) {
             Ok(v) => v,
             Err(e) => return format!("{host}\n{e}"),
@@ -796,6 +806,8 @@ mod linux {
         deadline: Instant,
         check: impl Fn() -> Result<(), String>,
     ) -> Result<ReadyApps, String> {
+        check()?;
+        super::waydroid_profile::activate(deadline, &check)?;
         let mut startup: Option<Startup> = None;
         let mut starting = false;
         let mut retried_container = false;
@@ -1010,7 +1022,7 @@ mod linux {
             return Ok(user);
         }
         let (apps, user) =
-            restart_window_session(setup, user.as_ref(), Some(owner), deadline, || Ok(()))?;
+            restart_window_session(setup, user.as_ref(), owner, deadline, || Ok(()))?;
         if !ready_store(&apps, user.as_ref(), deadline)? {
             return Err("После перезапуска Waydroid не нашёл Google Play.".into());
         }
@@ -1019,20 +1031,19 @@ mod linux {
 
     fn restart_for_windows(
         setup: WindowSetup,
-        owner: Option<&str>,
+        owner: &str,
         deadline: Instant,
     ) -> Result<ReadyApps, String> {
-        if let Some(owner) = owner
-            && session_manager_owner(deadline).as_deref() != Some(owner)
-        {
-            return Err("Сессия Waydroid изменилась во время настройки окна.".into());
-        }
+        let check_owner = || {
+            if session_manager_owner(deadline).as_deref() != Some(owner) {
+                return Err("Сессия Waydroid изменилась во время настройки окна.");
+            }
+            Ok(())
+        };
+        check_owner()?;
         setup.apply(deadline)?;
-        if let Some(owner) = owner {
-            stop_owned_session(owner, deadline)?;
-        } else {
-            run("waydroid", &["session", "stop"], deadline)?;
-        }
+        check_owner()?;
+        stop_owned_session(owner, deadline)?;
         while Instant::now() < deadline {
             if matches!(session(deadline)?, Session::Stopped) && !session_manager_present(deadline)?
             {
@@ -1050,7 +1061,7 @@ mod linux {
     fn restart_window_session(
         setup: WindowSetup,
         previous: Option<&AndroidUser>,
-        owner: Option<&str>,
+        owner: &str,
         deadline: Instant,
         check: impl Fn() -> Result<(), String>,
     ) -> Result<(ReadyApps, Option<AndroidUser>), String> {
@@ -1099,6 +1110,16 @@ mod linux {
     ) -> Result<Option<(ReadyApps, Option<AndroidUser>)>, String> {
         let mut apps = wait_for_apps(deadline, &check)?;
         check()?;
+        // Explicit consent covers the external manager present at the start
+        // of this operation. Never transfer it to a replacement session.
+        let owner = if enable_windows && apps.startup.is_none() {
+            session_manager_owner(deadline)
+        } else {
+            apps.owned_session(deadline)
+        };
+        if enable_windows && owner.is_none() {
+            return Err("Не удалось проверить владельца сессии Waydroid.".into());
+        }
         if require_signed {
             apps.refresh_address(deadline, &check)?;
             apps.serial.as_ref().ok_or(ADDRESS_REQUIRED)?;
@@ -1109,13 +1130,11 @@ mod linux {
         }
         let setup = WindowSetup::inspect(deadline)?;
         if !setup.is_ready() {
-            let owner = apps.owned_session(deadline);
-            if !enable_windows && owner.is_none() {
+            let Some(owner) = owner else {
                 return Ok(None);
-            }
+            };
             check()?;
-            (apps, user) =
-                restart_window_session(setup, user.as_ref(), owner.as_deref(), deadline, &check)?;
+            (apps, user) = restart_window_session(setup, user.as_ref(), &owner, deadline, &check)?;
             if !store_available(&apps.list, user.as_ref(), deadline)? {
                 return Err("После перезапуска Waydroid не нашёл Google Play.".into());
             }
@@ -1139,6 +1158,7 @@ mod linux {
 
     pub fn open_store(enable_windows: bool, require_signed: bool) -> Result<PlayOpen, String> {
         let (deadline, _lock) = action()?;
+        let require_signed = require_signed || super::waydroid_profile::experimental();
         let Some((apps, user)) =
             prepare_store(enable_windows, require_signed, deadline, || Ok(()))?
         else {
@@ -1147,7 +1167,7 @@ mod linux {
         let serial = apps.serial.as_deref();
         if let Some(user) = user {
             signed_store(&user, serial, deadline)
-        } else if require_signed {
+        } else if require_signed || super::waydroid_profile::experimental() {
             Err("Подключение для проверки подписи Google Play потеряно. Повторите проверку.".into())
         } else {
             launch_package(STORE, serial, deadline)?;
@@ -1233,7 +1253,7 @@ mod linux {
                     .owned_session(deadline)
                     .ok_or("Настройте окно Waydroid в разделе Google Play.")?;
                 check()?;
-                apps = restart_for_windows(setup, Some(&owner), deadline)?;
+                apps = restart_for_windows(setup, &owner, deadline)?;
                 if !game_candidate(&apps.list)? {
                     return Ok(GameLaunch::NotListed);
                 }
@@ -1256,7 +1276,7 @@ mod linux {
             user.require_current(deadline)?;
             check()?;
             let (restarted, connected) =
-                restart_window_session(setup, Some(&user), Some(&owner), deadline, check)?;
+                restart_window_session(setup, Some(&user), &owner, deadline, check)?;
             apps = restarted;
             user = verified_game_user(&apps, connected, deadline)?;
         }

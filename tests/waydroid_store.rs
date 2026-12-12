@@ -307,6 +307,69 @@ fn pc_start_prepares_windows_once_only_for_its_own_play_session() {
 }
 
 #[test]
+fn store_restarts_only_the_explicitly_approved_external_manager() {
+    let changed = "Сессия Waydroid изменилась";
+    for (session, explicit, error) in [
+        ("external", true, None),
+        ("external", false, Some("--enable-windows")),
+        ("external-no-owner", true, Some("владельца сессии")),
+        ("external-inspect", true, Some(changed)),
+        ("external-apply", true, Some(changed)),
+    ] {
+        let temp = session_fixture();
+        let path = temp.path();
+        let _wayland = UnixListener::bind(path.join("wayland-test")).unwrap();
+        for file in ["prepared", "booting", "manager.pid"] {
+            fs::write(path.join(file), "external").unwrap();
+        }
+        if session != "external-no-owner" {
+            fs::write(path.join("manager.owner"), ":1.42\n").unwrap();
+        }
+        let mut cli = Command::new("timeout");
+        fixture_env(&mut cli, path);
+        cli.args(["15", TAPSHIFT, "store"])
+            .env("WAYLAND_DISPLAY", "wayland-test")
+            .env("TEST_LAUNCHABLE_PACKAGE", PLAY)
+            .env("TEST_SESSION", session);
+        if explicit {
+            cli.arg("--enable-windows");
+        }
+        let output = cli.output().unwrap();
+        let calls = fixture_calls(path, &output);
+        let evidence = format!("{session} explicit={explicit}: {output:?}\n{calls}");
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(error.is_some())),
+            "{evidence}"
+        );
+        if let Some(message) = error {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(message),
+                "{evidence}"
+            );
+        }
+        assert!(!calls.contains("session stop"), "{evidence}");
+        assert_eq!(
+            path.join("multi_windows").exists(),
+            error.is_none() || session == "external-apply",
+            "{evidence}"
+        );
+        for action in [
+            "Manager.Stop",
+            STOP_OWNED,
+            "waydroid session start",
+            "waydroid app launch com.android.vending",
+        ] {
+            assert_eq!(
+                calls.matches(action).count(),
+                usize::from(error.is_none()),
+                "{evidence}"
+            );
+        }
+    }
+}
+
+#[test]
 fn setup_applies_window_settings_and_rechecks_play_after_one_owned_restart() {
     let (output, calls) = run_setup("Finished", PLAY, "stopped");
     assert!(output.status.success(), "{output:?}\n{calls}");
@@ -319,6 +382,7 @@ fn setup_applies_window_settings_and_rechecks_play_after_one_owned_restart() {
             "GetConnectionUnixProcessID :1.42",
             "GetNameOwner id.waydro.Session",
             "waydroid prop set persist.waydroid.multi_windows true",
+            "GetNameOwner id.waydro.Session",
             STOP_OWNED,
             "waydroid session start",
             "waydroid app list",
@@ -364,6 +428,7 @@ fn setup_does_not_stop_the_replacement_session_when_ownership_changes() {
             "GetConnectionUnixProcessID :1.42",
             "GetNameOwner id.waydro.Session",
             "waydroid prop set persist.waydroid.multi_windows true",
+            "GetNameOwner id.waydro.Session",
             STOP_OWNED,
         ],
         "{calls}"

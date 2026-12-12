@@ -23,6 +23,9 @@ fi
 # desktop process over the system installation, even in a private namespace.
 base=/var/lib/tapshift-a13
 binary=/usr/local/libexec/tapshift/tapshift
+if [[ -e $base/bin/tapshift ]]; then
+    binary=$base/bin/tapshift
+fi
 images=/var/lib/waydroid/images
 if [[ ! -e $images ]]; then
     images=/usr/share/waydroid-extra/images
@@ -54,9 +57,25 @@ if [[ $# == 2 ]]; then
     [[ -d $data && ! -L $data && $(stat -c %u:%a "$data") == "$desktop_uid:700" ]] ||
         die 'expected a private profile for this desktop user'
 fi
-profile=$(mktemp -d "$base/session.XXXXXXXX")
-chmod 0711 "$profile"
-"$binary" pc arm64 prepare-waydroid "$images" "$base/layer" "$profile/work"
+runtime=tapshift-waydroid-a13
+scratch=
+if [[ -L /etc/tapshift-waydroid-a13 ]]; then
+    [[ ${data:-} == "$(readlink /etc/tapshift-waydroid-a13)" ]] || die 'another profile is selected'
+    # Keep repeat activations bounded. systemd owns the scratch layer until
+    # the container stops. Persistent Android data always stays under /var.
+    profile=$(mktemp -d /run/tapshift-a13-stage.XXXXXXXX)
+    runtime+=" ${profile#/run/}"
+    scratch=$profile
+    workspace=TemporaryFileSystem=/var/lib/waydroid:mode=0700,size=192M
+else
+    profile=$(mktemp -d "$base/session.XXXXXXXX")
+    chmod 0711 "$profile"
+    workspace=BindPaths=$profile/work:/var/lib/waydroid
+fi
+if ! "$binary" pc arm64 prepare-waydroid "$images" "$base/layer" "$profile/work"; then
+    rmdir "$profile" 2>/dev/null || true
+    die 'profile preparation failed'
+fi
 # On GNOME the first launch otherwise boots all of Android twice to change
 # HWC mode. Provide the default on every freshly staged system, including
 # resumes. Android loads saved settings and TapShift checks the live value.
@@ -84,19 +103,40 @@ sed -n 's|  system/|  /var/lib/waydroid/rootfs/system/|p' "$notice/SHA256SUMS" >
 [[ $(wc -l <"$notice/mounted.sha256") == 72 ]] || die 'incomplete system manifest'
 echo 'exec /usr/bin/sha256sum --strict --quiet -c /var/lib/waydroid/notice/mounted.sha256' >"$notice/verify.sh"
 unit=tapshift-waydroid-a13.service
+# The stock unit normally creates these links at boot. Both the desktop
+# Waydroid client and the container need the same binderfs devices.
+for node in binder hwbinder vndbinder; do
+    src=/dev/binderfs/$node
+    dst=/dev/$node
+    [[ -c $src ]] || die "missing binderfs device: $src"
+    if [[ -e $dst || -L $dst ]]; then
+        [[ $dst -ef $src ]] || die "conflicting Binder device: $dst"
+    else
+        ln -sT "$src" "$dst"
+    fi
+done
 systemd-run --collect --unit="$unit" --service-type=exec \
     -p WorkingDirectory=/ -p UMask=0022 \
-    -p RuntimeDirectory=tapshift-waydroid-a13 \
+    -p "RuntimeDirectory=$runtime" \
     -p "TemporaryFileSystem=$homes:ro" \
     -p "BindReadOnlyPaths=$images:/etc/waydroid-extra/images" \
-    -p "BindPaths=$profile/work:/var/lib/waydroid" \
+    -p "$workspace" \
     -- /usr/bin/bash -euc '
         mountpoint -q /var/lib/waydroid
-        test "$(stat -c %d:%i /var/lib/waydroid)" = "$1"
         test "$(stat -c %d:%i /etc/waydroid-extra/images)" = "$2"
         test -f /etc/waydroid-extra/images/system.img
         test -f /etc/waydroid-extra/images/vendor.img
         test ! -e /var/lib/waydroid/rootfs
+        if [[ -n $3 ]]; then
+            # Keep waydroid_data_t entirely in the private tmpfs. The
+            # service manager cannot unlink it on SELinux Fedora hosts.
+            test "$(findmnt -rn -o FSTYPE --mountpoint /var/lib/waydroid)" = tmpfs
+            test ! -e /var/lib/waydroid/waydroid.cfg
+            test "$(stat -c %d:%i "$3/work")" = "$1"
+            mv -t /var/lib/waydroid "$3/work/waydroid.cfg" "$3/work/notice" "$3/work/overlay"
+        else
+            test "$(stat -c %d:%i /var/lib/waydroid)" = "$1"
+        fi
         /usr/sbin/restorecon -RF /var/lib/waydroid
         /usr/bin/waydroid init
         grep -Fxq "images_path = /etc/waydroid-extra/images" /var/lib/waydroid/waydroid.cfg
@@ -104,17 +144,20 @@ systemd-run --collect --unit="$unit" --service-type=exec \
         lxc=/var/lib/waydroid/lxc/waydroid/config
         test -f "$lxc"
         echo "lxc.hook.pre-start = /usr/bin/bash /var/lib/waydroid/notice/verify.sh" >>"$lxc"
-        ln -s "$3" /run/tapshift-waydroid-a13/data
         exec /usr/bin/waydroid container start
-    ' tapshift-a13 "$work_id" "$image_id" "$data"
+    ' tapshift-a13 "$work_id" "$image_id" "$scratch"
 
 pid=$(systemctl show "$unit" -p MainPID --value)
 for ((i=0;i<150;i++)); do
     systemctl is-active --quiet "$unit" || break
     if [[ $pid != 0 ]] && busctl --system --acquired --list --no-legend |
             awk -v pid="$pid" '$1=="id.waydro.Container" && $2==pid {found=1} END {exit !found}'; then
-        printf 'XDG_DATA_HOME=%s\n' "$data"
-        exit 0
+        # Publish only after the actual container service owns its bus name.
+        if ln -sT "$data" /run/tapshift-waydroid-a13/data; then
+            printf 'XDG_DATA_HOME=%s\n' "$data"
+            exit 0
+        fi
+        break
     fi
     sleep .2
 done

@@ -21,9 +21,16 @@ case "$program $1" in
             *"id.waydro.Initializer.Init "*"GAPPS"*) echo '()' ;;
             *"NameHasOwner id.waydro.Session")
                 if [ -f "$manager" ]; then echo '(true,)'; else echo '(false,)'; fi ;;
-            *"GetNameOwner id.waydro.Session") printf "('%s',)\n" "$(cat "$owner")" ;;
+            *"GetNameOwner id.waydro.Session")
+                [ -f "$owner" ] || exit 1
+                printf "('%s',)\n" "$(cat "$owner")" ;;
             *"GetConnectionUnixProcessID :1.42") printf '(uint32 %s,)\n' "$(cat "$manager")" ;;
             "call --session --dest :1.42 --object-path /SessionManager --method id.waydro.SessionManager.Stop")
+                # The manager can disappear even after the final owner check.
+                if [ "$TEST_SESSION" = replaced ]; then
+                    echo ':1.99' > "$owner"
+                    echo 'replaced' > "$manager"
+                fi
                 if [ "$(cat "$owner")" != :1.42 ]; then
                     echo 'org.freedesktop.DBus.Error.NameHasNoOwner' >&2
                     exit 1
@@ -87,20 +94,21 @@ case "$program $1" in
                     echo 0
                 fi ;;
             'prop get persist.waydroid.multi_windows')
+                if [ "$TEST_SESSION" = external-inspect ]; then echo ':1.99' > "$owner"; fi
                 if [ -f "$windows" ]; then echo true; else echo false; fi ;;
             'prop set persist.waydroid.multi_windows true')
                 touch "$windows"
-                if [ "$TEST_SESSION" = replaced ]; then
-                    echo ':1.99' > "$owner"
-                    # The original child leaves when it loses its session.
-                    echo 'replaced' > "$manager"
-                fi ;;
+                if [ "$TEST_SESSION" = external-apply ]; then echo ':1.99' > "$owner"; fi ;;
             'prop get waydroid.active_apps') cat "$XDG_DATA_HOME/active" ;;
             'prop set waydroid.active_apps com.android.vending'|'prop set waydroid.active_apps com.supercell.brawlstars')
                 printf '%s\n' "$4" > "$XDG_DATA_HOME/active" ;;
             *) exit 64 ;;
         esac ;;
     "waydroid app")
+        if [ "$*" = "app launch com.android.vending" ]; then
+            printf '%s\n' "$3" > "$XDG_DATA_HOME/active"
+            exit 0
+        fi
         [ "$*" = "app list" ]
         if [ -n "${TEST_LEASE:-}" ] && [ -f "$windows" ]; then
             touch "$XDG_DATA_HOME/listed"

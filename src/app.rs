@@ -65,16 +65,32 @@ impl Action {
         self,
         target: Target,
         #[cfg(target_os = "linux")] cancel: &Verification,
+        #[cfg(target_os = "linux")] require_signed: bool,
     ) -> Result<Outcome, String> {
         match self {
             Self::OpenWeb => desktop::open_web().map(|()| Outcome::WebOpened),
             #[cfg(windows)]
             Self::OpenWindowsStore(store) => store.open().map(Outcome::StoreRequested),
+            #[cfg(target_os = "linux")]
+            Self::OpenStore if target == Target::Phone => {
+                target.open_store().map(Outcome::StoreRequested)
+            }
+            #[cfg(windows)]
             Self::OpenStore => target.open_store().map(Outcome::StoreRequested),
             #[cfg(target_os = "linux")]
-            Self::PreparePc => desktop::prepare_pc().map(Outcome::StoreRequested),
+            Self::OpenStore | Self::EnablePlayWindows => {
+                match runtime::open_store(self == Self::EnablePlayWindows, require_signed)? {
+                    runtime::PlayOpen::LauncherOnly if !require_signed => {
+                        Ok(Outcome::StoreRequested(
+                            "Подпись магазина не проверена. Не вводите данные аккаунта в непроверенном магазине.",
+                        ))
+                    }
+                    opened => desktop::linked_store_message(opened)
+                        .map(|message| Outcome::PlayConnected(None, message)),
+                }
+            }
             #[cfg(target_os = "linux")]
-            Self::EnablePlayWindows => desktop::setup_play_windows().map(Outcome::StoreRequested),
+            Self::PreparePc => desktop::prepare_pc().map(Outcome::StoreRequested),
             #[cfg(target_os = "linux")]
             Self::ConnectPlay { enable_windows } => {
                 let (link, opened) = runtime::connect_play(enable_windows, cancel)?;
@@ -109,7 +125,7 @@ impl Action {
                 .and_then(desktop::linked_store_message)
                 .map(Outcome::StoreRequested),
             Self::LaunchGame => link.launch_game().map(|()| Outcome::LaunchRequested),
-            Self::OpenWeb | Self::OpenArm64Touch => self.run(Target::Desktop, cancel),
+            Self::OpenWeb | Self::OpenArm64Touch => self.run(Target::Desktop, cancel, true),
             _ => Err("Сначала отключите временное подключение ADB.".into()),
         }
     }
@@ -136,6 +152,48 @@ enum Outcome {
     LaunchRequested,
     #[cfg(target_os = "linux")]
     Arm64TouchOpened,
+}
+
+// A signed result can come from an existing ADB server without a PlayLink.
+// Losing that transport must not turn a retry into an unchecked launch.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlayVerification {
+    Optional,
+    Verified,
+    Recheck,
+}
+
+#[cfg(target_os = "linux")]
+impl PlayVerification {
+    fn after(self, action: Action, result: &Result<Outcome, String>) -> Self {
+        match (action, result) {
+            (_, Ok(Outcome::PlayConnected(..))) => Self::Verified,
+            (Action::OpenStore, Ok(Outcome::StoreRequested(_))) if self.required() => {
+                Self::Verified
+            }
+            (
+                _,
+                Ok(Outcome::Inspected(desktop::Status {
+                    store: Store::Open | Store::EnableWindows { signed: true },
+                    ..
+                })),
+            ) => Self::Verified,
+            (_, Ok(Outcome::GameNotListed)) => self,
+            (Action::ConnectPlay { .. } | Action::CheckGame, _) => Self::Recheck,
+            (Action::Inspect, _)
+            | (Action::OpenStore | Action::EnablePlayWindows | Action::LaunchGame, Err(_))
+                if self == Self::Verified =>
+            {
+                Self::Recheck
+            }
+            _ => self,
+        }
+    }
+
+    fn required(self) -> bool {
+        self != Self::Optional
+    }
 }
 
 struct Pending {
@@ -174,7 +232,9 @@ struct App {
     #[cfg(target_os = "linux")]
     play_link: Option<Arc<PlayLink>>,
     #[cfg(target_os = "linux")]
-    verification_failed: bool,
+    play_verification: PlayVerification,
+    #[cfg(target_os = "linux")]
+    private_waydroid: bool,
     inspect_when_idle: bool,
     mirror_running: bool,
     store_notice: Option<Notice>,
@@ -207,7 +267,9 @@ impl App {
             #[cfg(target_os = "linux")]
             play_link: None,
             #[cfg(target_os = "linux")]
-            verification_failed: false,
+            play_verification: PlayVerification::Optional,
+            #[cfg(target_os = "linux")]
+            private_waydroid: false,
             inspect_when_idle: false,
             mirror_running: false,
             store_notice: None,
@@ -237,13 +299,7 @@ impl App {
         #[cfg(target_os = "linux")]
         let link = self.play_link.clone();
         #[cfg(target_os = "linux")]
-        let checked_store = target == Target::Desktop
-            && self.status.as_ref().is_some_and(|status| {
-                matches!(
-                    status.store,
-                    Store::Open | Store::EnableWindows { signed: true }
-                )
-            });
+        let require_signed = self.play_verification.required() || self.private_waydroid;
         #[cfg(target_os = "linux")]
         let cancel = {
             let ctx = ctx.clone();
@@ -259,18 +315,12 @@ impl App {
                     if let Some(link) = link.as_deref() {
                         return action.run_linked(link, &canceled);
                     }
-                    #[cfg(target_os = "linux")]
-                    if checked_store
-                        && matches!(action, Action::OpenStore | Action::EnablePlayWindows)
-                    {
-                        return runtime::open_store(action == Action::EnablePlayWindows, true)
-                            .and_then(desktop::linked_store_message)
-                            .map(Outcome::StoreRequested);
-                    }
                     action.run(
                         target,
                         #[cfg(target_os = "linux")]
                         &canceled,
+                        #[cfg(target_os = "linux")]
+                        require_signed,
                     )
                 })
                 .unwrap_or_else(|_| Err("Действие прервано. Попробуйте ещё раз.".into()));
@@ -342,6 +392,22 @@ impl App {
     }
 
     fn complete(&mut self, action: Action, result: Result<Outcome, String>) {
+        #[cfg(target_os = "linux")]
+        if self.target == Target::Desktop {
+            self.private_waydroid = runtime::waydroid_profile::experimental();
+            let previous = self.play_verification;
+            self.play_verification = previous.after(action, &result);
+            if previous == PlayVerification::Verified
+                && self.play_verification == PlayVerification::Recheck
+            {
+                if matches!(self.store_notice, Some(Notice::Info(_))) {
+                    self.store_notice = None;
+                }
+                if matches!(self.game_notice, Some(Notice::Info(_))) {
+                    self.game_notice = None;
+                }
+            }
+        }
         match result {
             Ok(Outcome::WebOpened) => {
                 self.store_notice = Some(Notice::Info("Запрос передан системному браузеру."));
@@ -351,7 +417,6 @@ impl App {
             }
             #[cfg(target_os = "linux")]
             Ok(Outcome::PlayConnected(link, message)) => {
-                self.verification_failed = false;
                 self.play_link = link;
                 self.status = None;
                 self.game_notice = None;
@@ -383,17 +448,9 @@ impl App {
                 self.game_notice = Some(Notice::Info("Запрос на открытие Android 17 передан."));
             }
             Err(error) => match action {
-                #[cfg(target_os = "linux")]
-                Action::ConnectPlay { .. } => {
-                    // A passive refresh can only see a launcher after the
-                    // private connection closes. Do not offer a downgrade.
-                    self.verification_failed = true;
-                    self.store_notice = Some(Notice::Error(error));
-                }
                 Action::LaunchGame => self.game_notice = Some(Notice::Error(error)),
                 #[cfg(target_os = "linux")]
                 Action::CheckGame => {
-                    self.verification_failed = true;
                     self.game_notice = Some(Notice::Error(error));
                 }
                 #[cfg(target_os = "linux")]
@@ -402,17 +459,8 @@ impl App {
                     self.status = None;
                     self.status_error = Some(error);
                     #[cfg(target_os = "linux")]
-                    if self.play_link.take().is_some() {
-                        // The worker has released its Arc before sending the
-                        // result. Retire this server without selecting another
-                        // transport or replaying an intent on the new session.
-                        self.verification_failed = true;
-                        if matches!(self.store_notice, Some(Notice::Info(_))) {
-                            self.store_notice = None;
-                        }
-                        if matches!(self.game_notice, Some(Notice::Info(_))) {
-                            self.game_notice = None;
-                        }
+                    {
+                        self.play_link = None;
                     }
                 }
                 _ => self.store_notice = Some(Notice::Error(error)),
@@ -618,6 +666,7 @@ impl App {
                 #[cfg(target_os = "linux")]
                 if self.play_link.is_some() && ui.button("Отключить ADB").clicked() {
                     self.play_link = None;
+                    self.play_verification = PlayVerification::Recheck;
                     self.status = None;
                     self.game_notice = None;
                     self.store_notice = Some(Notice::Info("Временное подключение ADB закрыто."));
@@ -631,6 +680,7 @@ impl App {
         #[cfg(target_os = "linux")]
         {
             self.play_link = None;
+            self.play_verification = PlayVerification::Optional;
         }
         if self.target == Target::Phone {
             phone::close_mirror();
@@ -707,6 +757,9 @@ impl App {
     fn desktop_store_actions(&mut self, ui: &mut egui::Ui, colors: &Palette) {
         let busy = self.pending.is_some();
         let store = self.status.as_ref().map(|status| status.store);
+        if self.private_waydroid {
+            ui.label(desktop::PRIVATE_WARNING);
+        }
         if self.connection_pending(ui) {
             return;
         }
@@ -756,9 +809,9 @@ impl App {
                     ui.ctx(),
                 );
             }
-            if self.verification_failed {
-                ui.label("Чтобы открыть магазин после прерванной проверки, повторите подключение.");
-            } else {
+            if self.play_verification.required() {
+                ui.label("Чтобы снова открыть магазин, повторите проверку подписи Google Play.");
+            } else if !self.private_waydroid {
                 ui.label("Без ADB подпись магазина не проверяется. Не вводите данные аккаунта в непроверенном магазине.");
             }
         }
@@ -767,7 +820,7 @@ impl App {
             || matches!(&self.store_notice, Some(Notice::Error(_)));
         ui.horizontal_wrapped(|ui| {
             if let Some((label, action)) = primary_action
-                && !(offer_check && self.verification_failed)
+                && !(offer_check && (self.private_waydroid || self.play_verification.required()))
             {
                 let clicked = if offer_check {
                     secondary(ui, !busy, label)
@@ -1107,4 +1160,74 @@ pub fn run() -> Result<String, String> {
     )
     .map(|()| String::new())
     .map_err(|error| format!("Не удалось открыть окно. {error}"))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use PlayVerification::{Optional, Recheck, Verified};
+
+    const CONNECT: Action = Action::ConnectPlay {
+        enable_windows: false,
+    };
+
+    fn inspect(store: Store) -> Result<Outcome, String> {
+        Ok(Outcome::Inspected(desktop::Status {
+            store,
+            game: String::new(),
+            launch_label: None,
+        }))
+    }
+
+    #[test]
+    fn existing_adb_sign_in_cannot_fall_back_to_an_unchecked_retry() {
+        let opened = Ok(Outcome::PlayConnected(None, "sign in"));
+        let verified = Optional.after(CONNECT, &opened);
+        assert_eq!(verified, Verified);
+        assert!(verified.required());
+        let launcher = inspect(Store::CheckOnOpen);
+        for lost in [
+            inspect(Store::CheckOnOpen),
+            inspect(Store::EnableWindows { signed: false }),
+            Err("disconnected".into()),
+        ] {
+            let retry = verified.after(Action::Inspect, &lost);
+            assert_eq!(retry, Recheck);
+            assert!(retry.after(Action::Inspect, &launcher).required());
+            assert_eq!(retry.after(Action::OpenStore, &opened), Verified);
+        }
+    }
+
+    #[test]
+    fn signed_store_errors_keep_retries_verified_after_refresh() {
+        for (store, action) in [
+            (Store::Open, Action::OpenStore),
+            (
+                Store::EnableWindows { signed: true },
+                Action::EnablePlayWindows,
+            ),
+        ] {
+            let verified = Optional.after(Action::Inspect, &inspect(store));
+            assert!(verified.required());
+            let failed = verified.after(action, &Err("disconnected".into()));
+            assert_eq!(failed, Recheck);
+            let refreshed = failed.after(Action::Inspect, &inspect(Store::CheckOnOpen));
+            assert!(refreshed.required());
+        }
+    }
+
+    #[test]
+    fn fresh_launcher_remains_optional_until_verification() {
+        let initial = Optional.after(Action::Inspect, &inspect(Store::CheckOnOpen));
+        assert!(!initial.required());
+        let missing = Ok(Outcome::GameNotListed);
+        let launcher = Ok(Outcome::StoreRequested("launcher"));
+        assert_eq!(initial.after(Action::CheckGame, &missing), Optional);
+        assert_eq!(initial.after(Action::OpenStore, &launcher), Optional);
+        for action in [CONNECT, Action::CheckGame] {
+            assert!(initial.after(action, &Err("cancelled".into())).required());
+        }
+        let launched = Ok(Outcome::LaunchRequested);
+        assert!(initial.after(Action::CheckGame, &launched).required());
+    }
 }

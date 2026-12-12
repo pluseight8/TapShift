@@ -1,11 +1,15 @@
-//! Build the Waydroid work tree off-line. No package data, user configuration,
-//! bind mounts or Google binaries are copied into the generated directory.
+//! Stage a verified Waydroid layer and request activation of a profile
+//! provisioned by the administrator. The desktop never installs a service.
 use rustix::fs::{CWD, Mode, OFlags, RenameFlags, open, openat, renameat_with};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::{
+    fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    net::UnixStream,
+};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 // Raw images, not OTA ZIP digests. Both are part of the tested product.
 // A matching CPU architecture alone isn't enough to replace flattened ART.
@@ -160,6 +164,8 @@ fn in_user_profile(dest: &Path) -> bool {
 // desktop, the launcher settings or an existing Android installation.
 const SESSION: &str = "/run/tapshift-waydroid-a13";
 const BASE: &str = "/var/lib/tapshift-a13";
+const SELECTED: &str = "/etc/tapshift-waydroid-a13";
+const ACTIVATE: &str = "/run/tapshift-waydroid-a13.sock";
 const INVALID: &str =
     "Не удалось подтвердить отдельный профиль Waydroid для текущего пользователя.";
 
@@ -184,7 +190,21 @@ fn data_path(base: &Path, path: &Path, uid: u32) -> bool {
             .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o777 == 0o700)
 }
 
-pub(super) fn active_data_home() -> Result<Option<PathBuf>, String> {
+fn selected() -> Result<Option<PathBuf>, String> {
+    let binding = Path::new(SELECTED);
+    match binding.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Ok(m) if m.is_symlink() && m.uid() == 0 => (),
+        _ => return Err(INVALID.into()),
+    }
+    let path = binding.read_link().map_err(|_| INVALID)?;
+    if !data_path(Path::new(BASE), &path, super::lifecycle::uid()?) {
+        return Err(INVALID.into());
+    }
+    Ok(Some(path))
+}
+
+fn running() -> Result<Option<PathBuf>, String> {
     let dir = Path::new(SESSION);
     match dir.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -196,6 +216,96 @@ pub(super) fn active_data_home() -> Result<Option<PathBuf>, String> {
         return Err(INVALID.into());
     }
     Ok(Some(path))
+}
+
+#[derive(Debug, PartialEq)]
+enum Profile {
+    Stock,
+    Dormant(PathBuf),
+    Active(PathBuf),
+}
+
+fn resolve(expected: Option<PathBuf>, active: Option<PathBuf>) -> Result<Profile, String> {
+    match (expected, active) {
+        (None, None) => Ok(Profile::Stock),
+        (Some(path), None) => Ok(Profile::Dormant(path)),
+        (Some(path), Some(current)) if path != current => Err(INVALID.into()),
+        (_, Some(path)) => Ok(Profile::Active(path)),
+    }
+}
+
+pub(super) fn dormant() -> Result<bool, String> {
+    Ok(matches!(
+        resolve(selected()?, running()?)?,
+        Profile::Dormant(_)
+    ))
+}
+
+pub(crate) fn experimental() -> bool {
+    Path::new(SELECTED).is_symlink() || Path::new(SESSION).is_dir()
+}
+
+pub(super) fn active_data_home() -> Result<Option<PathBuf>, String> {
+    match resolve(selected()?, running()?)? {
+        Profile::Stock => Ok(None),
+        Profile::Active(path) => Ok(Some(path)),
+        Profile::Dormant(_) => {
+            Err("Отдельный профиль Waydroid остановлен. Повторите запуск.".into())
+        }
+    }
+}
+
+// Connecting to the administrator-installed systemd socket is the entire
+// request. No arguments, commands or paths are accepted from the desktop.
+pub(super) fn activate(
+    deadline: Instant,
+    check: &impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    let Profile::Dormant(expected) = resolve(selected()?, running()?)? else {
+        return Ok(());
+    };
+    super::lifecycle::require_wayland()?;
+    let uid = super::lifecycle::uid()?;
+    let socket = Path::new(ACTIVATE);
+    let unavailable = "Служба отдельного профиля ARM64 недоступна. TapShift отменил запуск.";
+    if !socket
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_socket() && m.uid() == uid && m.mode() & 0o777 == 0o600)
+    {
+        return Err(unavailable.into());
+    }
+    check()?;
+    let mut stream = UnixStream::connect(socket).map_err(|_| unavailable)?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .map_err(|_| unavailable)?;
+    let mut buffer = [0; 128];
+    loop {
+        check()?;
+        if Instant::now() >= deadline {
+            return Err("Истекло время запуска отдельного профиля ARM64.".into());
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(_) => (),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return Err(unavailable.into()),
+        }
+    }
+    check()?;
+    if running()?.as_ref() != Some(&expected) || selected()?.as_ref() != Some(&expected) {
+        return Err("Не удалось запустить профиль ARM64. Проверьте, свободна ли служба Waydroid и подходят ли образы Android.".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn prepare(images: &Path, layer: &Path, output: &Path) -> Result<String, String> {
@@ -241,6 +351,26 @@ pub(crate) fn prepare(images: &Path, layer: &Path, output: &Path) -> Result<Stri
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_bound_profile_cannot_fall_back_to_stock_or_another_profile() {
+        let a = PathBuf::from("a");
+        let b = PathBuf::from("b");
+        assert_eq!(resolve(None, None).unwrap(), Profile::Stock);
+        assert_eq!(
+            resolve(Some(a.clone()), None).unwrap(),
+            Profile::Dormant(a.clone())
+        );
+        assert_eq!(
+            resolve(None, Some(b.clone())).unwrap(),
+            Profile::Active(b.clone())
+        );
+        assert_eq!(
+            resolve(Some(a.clone()), Some(a.clone())).unwrap(),
+            Profile::Active(a.clone())
+        );
+        assert!(resolve(Some(a), Some(b)).is_err());
+    }
 
     #[test]
     fn checks_image_contents_and_type() {

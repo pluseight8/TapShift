@@ -234,7 +234,28 @@ pub fn local_store() -> Result<&'static str, String> {
 }
 
 #[cfg(target_os = "linux")]
+pub const PRIVATE_WARNING: &str = "Тестовый профиль ARM64. Сертификация устройства не подтверждена. Не используйте основной аккаунт.";
+
+#[cfg(target_os = "linux")]
+pub fn verified_pc_store(enable_windows: bool) -> Result<&'static str, String> {
+    if runtime::waydroid_profile::experimental() {
+        eprintln!("{PRIVATE_WARNING}");
+    }
+    // Drop the CLI's temporary connection after confirming the foreground activity.
+    let request = runtime::Verification::with_prompt(|fingerprint| {
+        eprintln!(
+            "Отпечаток ADB для этой проверки\n{fingerprint}\nРазрешите отладку только при совпадении. Оставьте «Всегда разрешать» выключенным."
+        );
+    });
+    runtime::connect_play(enable_windows, &request)
+        .and_then(|(_, opened)| linked_store_message(opened))
+}
+
+#[cfg(target_os = "linux")]
 fn open_pc_store(enable_windows: bool) -> Result<&'static str, String> {
+    if runtime::waydroid_profile::experimental() {
+        return verified_pc_store(enable_windows);
+    }
     match runtime::open_store(enable_windows, false)? {
         runtime::PlayOpen::LauncherOnly => Ok(
             "Запрос передан Waydroid. Подпись магазина не проверена. В магазине найдите Brawl Stars только если доверяете его источнику.",
