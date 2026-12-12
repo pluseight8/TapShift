@@ -23,10 +23,13 @@ const FIXED_REFRESH: &str = "fixed-refresh-120";
 const FIXED_QEMU_SHA256: &str = include_str!("qemu-120.sha256");
 const FIXED_GUESTHOUSE_SHA256: &str = include_str!("qemu-120-guesthouse.sha256");
 const VIRGL_SHA256: &str = include_str!("virglrenderer.sha256");
-const SCRIPT: &[u8] = include_bytes!("qemu.sh");
 
-pub(super) fn select_for_start(profile: &Path, program: &Path) -> Result<PathBuf, String> {
-    let path = launcher(profile_root(profile), program)?;
+pub(super) fn select_for_start(
+    profile: &Path,
+    program: &Path,
+    secure: bool,
+) -> Result<PathBuf, String> {
+    let path = launcher_for_mode(profile_root(profile), program, secure)?;
     let package = path
         .ancestors()
         .nth(2)
@@ -80,13 +83,21 @@ pub(super) fn bundled(program: &Path) -> bool {
 }
 
 pub(super) fn launcher(root: &Path, program: &Path) -> Result<PathBuf, String> {
+    launcher_for_mode(root, program, false)
+}
+
+pub(super) fn launcher_for_mode(
+    root: &Path,
+    program: &Path,
+    secure: bool,
+) -> Result<PathBuf, String> {
     let fixed = fixed_qemu()?;
     let source = program.join("qemu/build");
     let mut virgl = app_companion("renderer", VIRGL)?;
     if virgl.is_some() && verify_fixed_companions(&source).is_err() {
         virgl = None;
     }
-    stage_launcher(root, &source, fixed.as_deref(), virgl.as_deref())
+    stage_launcher(root, &source, fixed.as_deref(), virgl.as_deref(), secure)
 }
 
 pub(super) fn fixed_qemu() -> Result<Option<PathBuf>, String> {
@@ -158,6 +169,7 @@ fn stage_launcher(
     source: &Path,
     fixed: Option<&Path>,
     virgl: Option<&Path>,
+    secure: bool,
 ) -> Result<PathBuf, String> {
     if !executable(&source.join(QEMU)) || !executable(&source.join(RENDERER)) {
         return Err(format!(
@@ -170,7 +182,15 @@ fn stage_launcher(
     if let Some(virgl) = virgl {
         verify_digest(virgl, VIRGL_SHA256.trim())?;
     }
-    let key = package_key(&source, fixed.is_some(), patched_virgl).map_err(storage)?;
+    // Bind the boot mode to the verified launcher itself. A missing sidecar
+    // in the Guesthouse jail must never turn a protected launch into a plain one.
+    let script = format!(
+        "#!/bin/bash\nreadonly secure={}\n{}",
+        u8::from(secure),
+        include_str!("qemu.sh")
+    );
+    let script = script.as_bytes();
+    let key = package_key(&source, fixed.is_some(), patched_virgl, script).map_err(storage)?;
     let cache = root.join(CACHE);
     DirBuilder::new()
         .mode(0o700)
@@ -186,13 +206,14 @@ fn stage_launcher(
             &key,
             fixed.is_some(),
             patched_virgl,
+            script,
         )
     {
         return Ok(wrapper);
     }
     let original = cache.join(&key);
     let replacing = match original.symlink_metadata() {
-        Ok(_) => match cached_launcher(&original, &key, fixed.is_some(), patched_virgl) {
+        Ok(_) => match cached_launcher(&original, &key, fixed.is_some(), patched_virgl, script) {
             Ok(wrapper) => return Ok(wrapper),
             Err(_) => true,
         },
@@ -218,7 +239,7 @@ fn stage_launcher(
         ));
     }
     if !build.symlink_metadata().is_ok_and(|meta| meta.is_dir())
-        || package_key(&source, fixed.is_some(), patched_virgl).map_err(storage)? != key
+        || package_key(&source, fixed.is_some(), patched_virgl, script).map_err(storage)? != key
     {
         return Err("Guesthouse обновился во время подготовки QEMU. Повторите запуск.".into());
     }
@@ -238,10 +259,10 @@ fn stage_launcher(
         .create_new(true)
         .mode(0o700)
         .open(build.join(LAUNCHER))
-        .and_then(|mut file| file.write_all(SCRIPT))
+        .and_then(|mut file| file.write_all(script))
         .map_err(storage)?;
     fs::write(stage.path().join(BUILD_STAMP), build_stamp(&build, &key)?).map_err(storage)?;
-    cached_launcher(stage.path(), &key, fixed.is_some(), patched_virgl)?;
+    cached_launcher(stage.path(), &key, fixed.is_some(), patched_virgl, script)?;
     check_pat_option(&build.join(QEMU))?;
 
     // Guesthouse uses the original launcher path to find running VMs. Publish
@@ -283,6 +304,7 @@ fn cached_launcher(
     key: &str,
     fixed: bool,
     patched_virgl: bool,
+    script: &[u8],
 ) -> Result<PathBuf, String> {
     private_directory(target)?;
     let build = target.join("build");
@@ -296,8 +318,8 @@ fn cached_launcher(
     if !build.symlink_metadata().is_ok_and(|meta| meta.is_dir())
         || !wrapper
             .symlink_metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.len() == SCRIPT.len() as u64)
-        || fs::read(&wrapper).as_deref().ok() != Some(SCRIPT)
+            .is_ok_and(|meta| meta.is_file() && meta.len() == script.len() as u64)
+        || fs::read(&wrapper).as_deref().ok() != Some(script)
         || !executable(&wrapper)
         || !executable(&build.join(QEMU))
         || !executable(&build.join(RENDERER))
@@ -336,12 +358,17 @@ fn private_directory(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn package_key(source: &Path, fixed: bool, patched_virgl: bool) -> io::Result<String> {
+fn package_key(
+    source: &Path,
+    fixed: bool,
+    patched_virgl: bool,
+    script: &[u8],
+) -> io::Result<String> {
     let source = source.canonicalize()?;
     let mut digest = Sha256::new();
     digest.update(source.as_os_str().as_encoded_bytes());
     digest.update(BUILD_STAMP);
-    digest.update(SCRIPT);
+    digest.update(script);
     if fixed {
         digest.update(FIXED_QEMU_SHA256);
     }
@@ -464,7 +491,7 @@ mod tests {
         write_input_package(&source);
         fs::write(&renderer, b"unexpected renderer contents").unwrap();
 
-        let error = stage_launcher(&root, &source, None, Some(&renderer)).unwrap_err();
+        let error = stage_launcher(&root, &source, None, Some(&renderer), false).unwrap_err();
 
         assert!(error.contains("SHA-256"));
         assert!(!root.join(CACHE).exists());
@@ -498,8 +525,11 @@ mod tests {
         let source = dir.path().join("source with spaces");
         write_input_package(&source);
         let root = dir.path().join("data with spaces");
-        let wrapper = stage_launcher(&root, &source, None, None).unwrap();
-        assert_eq!(wrapper, stage_launcher(&root, &source, None, None).unwrap());
+        let wrapper = stage_launcher(&root, &source, None, None, false).unwrap();
+        assert_eq!(
+            wrapper,
+            stage_launcher(&root, &source, None, None, false).unwrap()
+        );
         let command = |args: &[&str]| {
             let output = std::process::Command::new(&wrapper)
                 .args(args)
@@ -580,8 +610,101 @@ mod tests {
         );
         fs::remove_file(marker).unwrap();
         fs::write(source.join("new-package-file"), b"new release").unwrap();
-        assert_ne!(wrapper, stage_launcher(&root, &source, None, None).unwrap());
+        assert_ne!(
+            wrapper,
+            stage_launcher(&root, &source, None, None, false).unwrap()
+        );
         assert!(wrapper.is_file());
+    }
+
+    #[test]
+    fn secure_launcher_requires_guesthouse_android_and_both_flash_drives() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let root = dir.path().join("data");
+        write_input_package(&source);
+        let plain = stage_launcher(&root, &source, None, None, false).unwrap();
+        let secure = stage_launcher(&root, &source, None, None, true).unwrap();
+        assert_ne!(plain, secure);
+        assert_eq!(
+            stage_launcher(&root, &source, None, None, true).unwrap(),
+            secure
+        );
+        let launch = |wrapper: &Path, args: &[&str]| {
+            std::process::Command::new(wrapper)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let args = [
+            "-machine",
+            "q35,accel=kvm",
+            "-drive",
+            "if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd",
+            "-drive",
+            "if=pflash,format=raw,unit=1,file=/data/path with,,comma/OVMF_VARS.fd",
+            "-device",
+            "virtconsole,chardev=android-shell",
+        ];
+        let output = launch(&secure, &args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let line = String::from_utf8(output.stdout).unwrap();
+        assert!(line.starts_with("-machine\nq35,smm=on\n-accel\nkvm,honor-guest-pat=auto\n"));
+        assert!(line.contains(args[5]));
+        assert!(line.ends_with(
+            "-action\nreboot=shutdown\n-global\ndriver=cfi.pflash01,property=secure,value=on\n"
+        ));
+        let ordinary = launch(&plain, &args);
+        assert!(ordinary.status.success());
+        let line = String::from_utf8(ordinary.stdout).unwrap();
+        assert!(!line.contains("smm=on"));
+        assert!(!line.contains("reboot=shutdown"));
+
+        for invalid in [
+            args[..6].to_vec(), // missing Android console
+            [&args[..2], &args[4..]].concat(),
+            [&args[..4], &args[6..]].concat(),
+            [&args[..], &args[..2]].concat(),
+            [&args[..], &args[4..6]].concat(),
+            [&args[..], &["-accel", "tcg"]].concat(),
+            [&args[..], &["-global", "cfi.pflash01.secure=off"]].concat(),
+            [
+                &args[..4],
+                &[
+                    "-drive",
+                    "if=pflash,format=raw,unit=1,file=/data,other=/OVMF_VARS.fd",
+                ],
+                &args[6..],
+            ]
+            .concat(),
+        ] {
+            let output = launch(&secure, &invalid);
+            assert!(
+                !output.status.success() && output.stdout.is_empty(),
+                "{invalid:?}"
+            );
+        }
+        let probe = [
+            "-nodefaults",
+            "-machine",
+            "none",
+            "-display",
+            "none",
+            "-netdev",
+            "user,id=probe,host-loopback=ask",
+        ];
+        for args in [&probe[..], &["-device", "help"], &["--version"]] {
+            let output = launch(&secure, args);
+            assert!(output.status.success());
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                args.join("\n") + "\n"
+            );
+        }
     }
 
     #[test]
@@ -594,7 +717,7 @@ mod tests {
         let root = dir.path().join("data");
         let profile = root.join("profile-Abc123");
         fs::create_dir_all(&profile).unwrap();
-        let previous = select_for_start(&profile, &program).unwrap();
+        let previous = select_for_start(&profile, &program, false).unwrap();
         let damaged = previous.with_file_name("library");
         fs::write(&damaged, b"modified bytes").unwrap();
 
@@ -613,7 +736,7 @@ mod tests {
         assert_ne!(again, repaired);
         assert_ne!(again, previous);
         assert_eq!(selected(&profile).unwrap(), Some(previous));
-        assert_eq!(select_for_start(&profile, &program).unwrap(), again);
+        assert_eq!(select_for_start(&profile, &program, false).unwrap(), again);
         assert_eq!(selected(&profile).unwrap(), Some(again));
     }
 }

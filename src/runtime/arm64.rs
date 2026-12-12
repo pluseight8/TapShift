@@ -3,6 +3,7 @@ mod bootstrap;
 mod download;
 mod image;
 mod qemu;
+mod secure;
 
 use super::{command::clean_command, lifecycle};
 use sha2::{Digest, Sha256};
@@ -39,11 +40,20 @@ const IMPORT_STATE: &str = "image-import-state";
 enum ImageImport {
     Pending,
     Verified,
+    SecurePending,
+    SecureVerified,
+}
+
+impl ImageImport {
+    fn secure(self) -> bool {
+        matches!(self, Self::SecurePending | Self::SecureVerified)
+    }
 }
 
 enum ProfileImage<'a> {
     BuiltIn,
     Imported(&'a str),
+    Secure(&'a str),
 }
 
 pub(crate) fn open_touch() -> Result<(), String> {
@@ -82,8 +92,9 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
         (Some("prepare"), None) => prepare(&root, &host_runtime),
         (Some("prepare"), Some(profile)) => {
             inspect_disks(&profile)?;
+            let secure = require_ready_image(&profile)?;
             let tools = Guesthouse::prepare(&root, &host_runtime)?;
-            qemu::launcher(&root, &tools.program)?;
+            qemu::launcher_for_mode(&root, &tools.program, secure)?;
             if !running_qmp(&profile_runtime(&profile, &host_runtime))? {
                 set_profile_disk_permissions(&profile)?;
             }
@@ -122,7 +133,7 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
         }
         (Some("start"), Some(profile)) => {
             inspect_disks(&profile)?;
-            require_ready_image(&profile)?;
+            let secure = require_ready_image(&profile)?;
             let headless = detail == Some("--headless");
             let touch = detail == Some("--touch");
             let input = if touch {
@@ -137,9 +148,20 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
             if touch && (tools.bin.is_none() || packaged_screen(&root)?.is_none()) {
                 return Err(TOUCH_VIEWER_REQUIRED.into());
             }
-            vm(&profile, &host_runtime, &["start", &machine_id(&profile)])?;
+            let machine = machine_id(&profile);
+            let report = vm(&profile, &host_runtime, &["start", &machine])?;
+            if (headless || secure)
+                && let Err(error) = wait_for_boot(&profile, &host_runtime, BOOT_TIMEOUT)
+            {
+                // A second viewer must never stop an existing Android session.
+                if secure && started_here(&report, &machine)
+                    && let Err(stop_error) = vm(&profile, &host_runtime, &["stop", &machine])
+                {
+                    return Err(format!("{error}\n{stop_error}"));
+                }
+                return Err(error);
+            }
             if headless {
-                wait_for_boot(&profile, &host_runtime, BOOT_TIMEOUT)?;
                 return Ok("Android 17 загрузился в фоновом режиме.".into());
             }
             open_screen(&profile, &host_runtime, touch, input.as_ref())?;
@@ -148,16 +170,25 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
         (Some("status"), Some(profile)) => {
             inspect_disks(&profile)?;
             let status = vm(&profile, &host_runtime, &["status", &machine_id(&profile)])?;
-            if import_state(&profile)? == Some(ImageImport::Verified) {
-                Ok(format!("{status}\nЛокальный образ Guesthouse · SHA-256 {}", image_hash(&profile)?))
-            } else {
-                Ok(status)
+            match import_state(&profile) {
+                Ok(Some(ImageImport::SecureVerified)) => Ok(format!(
+                    "{status}\nИмпорт с Secure Boot и Android Verified Boot · SHA-256 диска {} · SHA-256 исходных OVMF VARS {}",
+                    image_hash(&profile)?,
+                    secure::seed_hash(&profile)?,
+                )),
+                Ok(Some(ImageImport::Verified)) => Ok(format!(
+                    "{status}\nЛокальный образ Guesthouse · SHA-256 {}",
+                    image_hash(&profile)?,
+                )),
+                Err(error) => Err(format!("{status}\n{error}")),
+                _ => Ok(status),
             }
         }
         (Some("stop"), Some(profile)) => stop_profile(&profile, &host_runtime),
         (Some("rollback"), Some(profile)) => {
             let shutdown = stop_profile(&profile, &host_runtime)?;
             fs::remove_file(root.join("active")).map_err(storage_error)?;
+            sync_directory(&root)?;
             Ok(format!(
                 "{shutdown}\nПрофиль отключён. Диски и настройки сохранены в {}.",
                 profile.display()
@@ -180,7 +211,7 @@ pub fn dispatch(action: &OsStr, detail: Option<&str>) -> Result<String, String> 
         (Some("start"), None) => {
             Err("Подготовьте профиль командой tapshift pc arm64 prepare.".into())
         }
-        _ => Err("Действия ARM64-среды: prepare, prepare-image IMAGE SHA256, start, status, network, stop, update, repair, profiles, rollback, restore.".into()),
+        _ => Err("Действия ARM64-среды: prepare, prepare-image IMAGE SHA256, prepare-verified-image IMAGE SHA256 VARS SHA256, start, status, network, stop, update, repair, profiles, rollback, restore.".into()),
     }
 }
 
@@ -209,13 +240,37 @@ fn lock_profiles(create: bool) -> Result<LockedProfiles, String> {
 }
 
 pub fn prepare_image(source: &Path, sha256: &OsStr) -> Result<String, String> {
-    let sha256 = sha256
+    let sha256 = parse_sha256(sha256)?;
+    let store = lock_profiles(true)?;
+    prepare_pinned_profile(&store.root, &store.host_runtime, source, &sha256, None)
+}
+
+pub fn prepare_verified_image(
+    source: &Path,
+    image_hash: &OsStr,
+    vars: &Path,
+    vars_hash: &OsStr,
+) -> Result<String, String> {
+    let image_hash = parse_sha256(image_hash)?;
+    let vars_hash = parse_sha256(vars_hash)?;
+    let seed = secure::load_vars(vars, &vars_hash)?;
+    secure::check_firmware()?;
+    let store = lock_profiles(true)?;
+    prepare_pinned_profile(
+        &store.root,
+        &store.host_runtime,
+        source,
+        &image_hash,
+        Some((&seed, &vars_hash)),
+    )
+}
+
+fn parse_sha256(sha256: &OsStr) -> Result<String, String> {
+    Ok(sha256
         .to_str()
         .filter(|value| valid_image_hash(value))
-        .ok_or("Укажите ожидаемую SHA-256 локального образа из 64 шестнадцатеричных цифр.")?
-        .to_ascii_lowercase();
-    let store = lock_profiles(true)?;
-    prepare_pinned_profile(&store.root, &store.host_runtime, source, &sha256)
+        .ok_or("Укажите ожидаемую SHA-256 из 64 шестнадцатеричных цифр.")?
+        .to_ascii_lowercase())
 }
 
 fn prepare_pinned_profile(
@@ -223,6 +278,7 @@ fn prepare_pinned_profile(
     host_runtime: &Path,
     source: &Path,
     sha256: &str,
+    secure_seed: Option<(&[u8], &str)>,
 ) -> Result<String, String> {
     let previous = read_profile(root)?;
     check_stopped_profiles(host_runtime)?;
@@ -230,7 +286,7 @@ fn prepare_pinned_profile(
     let tools = Guesthouse::prepare(root, host_runtime)?;
     tools.check_vm()?;
     tools.check_qemu_img()?;
-    qemu::launcher(root, &tools.program)?;
+    qemu::launcher_for_mode(root, &tools.program, secure_seed.is_some())?;
     image::ensure_standalone_qcow2(&disk, &tools.qemu_img())?;
     if let Some(previous) = &previous
         && !stopped_status(&vm_with_timeout(
@@ -242,8 +298,20 @@ fn prepare_pinned_profile(
     {
         return Err("Перед импортом образа остановите активный профиль Android 17.".into());
     }
-    let replacement =
-        create_profile_with_disk(root, host_runtime, &disk, ProfileImage::Imported(sha256))?;
+    let mode = if secure_seed.is_some() {
+        ProfileImage::Secure(sha256)
+    } else {
+        ProfileImage::Imported(sha256)
+    };
+    let replacement = create_profile_with_disk(root, host_runtime, &disk, mode)?;
+    if let Some((vars, hash)) = secure_seed {
+        secure::install_vars(
+            replacement.path(),
+            &machine_folder(replacement.path()),
+            vars,
+            hash,
+        )?;
+    }
     activate_verified_profile(root, host_runtime, replacement, Network::Off, false)?;
     Ok(previous.map_or_else(
         || "Локальный образ прошёл загрузку и штатное выключение. Профиль активирован.".into(),
@@ -505,13 +573,13 @@ fn image_hash(profile: &Path) -> Result<String, String> {
             IMAGE_HASH.into()
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err("Отсутствует SHA-256 локального образа. Повторите prepare-image.".into());
+            return Err("Отсутствует SHA-256 локального образа. Повторите импорт.".into());
         }
         Err(error) => return Err(storage_error(error)),
     };
     if !valid_image_hash(&hash) {
         return Err(
-            "Контрольная сумма образа профиля повреждена. Используйте tapshift pc arm64 repair."
+            "Контрольная сумма образа повреждена. Восстановите профиль или повторите импорт."
                 .into(),
         );
     }
@@ -523,38 +591,52 @@ fn valid_image_hash(value: &str) -> bool {
 }
 
 fn import_state(profile: &Path) -> Result<Option<ImageImport>, String> {
-    match read_regular(&profile.join(IMPORT_STATE), 16) {
-        Ok(state) if state == "pending\n" => Ok(Some(ImageImport::Pending)),
-        Ok(state) if state == "verified\n" => Ok(Some(ImageImport::Verified)),
-        Ok(_) => Err("Запись о проверке локального образа повреждена.".into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(storage_error(error)),
-    }
-}
-
-fn require_ready_image(profile: &Path) -> Result<(), String> {
-    let ready = match import_state(profile)? {
-        Some(ImageImport::Pending) => false,
-        Some(ImageImport::Verified) => {
-            image_hash(profile)?;
-            true
-        }
-        None => matches!(image_hash(profile)?.as_str(), IMAGE_HASH | image::REVISION),
+    let state = match read_regular(&profile.join(IMPORT_STATE), 32) {
+        Ok(state) if state == "pending\n" => Some(ImageImport::Pending),
+        Ok(state) if state == "verified\n" => Some(ImageImport::Verified),
+        Ok(state) if state == "secure-pending\n" => Some(ImageImport::SecurePending),
+        Ok(state) if state == "secure-verified\n" => Some(ImageImport::SecureVerified),
+        Ok(_) => return Err("Запись о проверке локального образа повреждена.".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(storage_error(error)),
     };
-    if !ready {
+    // A surviving enrollment record rules out a legacy or ordinary profile.
+    if state.is_some_and(ImageImport::secure) {
+        secure::seed_hash(profile)?;
+    } else if secure::has_seed(profile)? {
         return Err(
-            "Локальный образ не подтвердил загрузку и штатное выключение. Повторите prepare-image."
-                .into(),
+            "Повреждена запись защищённого импорта. Повторите prepare-verified-image.".into(),
         );
     }
-    Ok(())
+    Ok(state)
+}
+
+fn require_ready_image(profile: &Path) -> Result<bool, String> {
+    let state = import_state(profile)?;
+    let hash = image_hash(profile)?;
+    match state {
+        Some(ImageImport::SecureVerified) => {
+            secure::check_store(&machine_folder(profile))?;
+            Ok(true)
+        }
+        Some(ImageImport::Verified) => Ok(false),
+        None if matches!(hash.as_str(), IMAGE_HASH | image::REVISION) => Ok(false),
+        _ => Err(
+            "Локальный образ не подтвердил загрузку и штатное выключение. Повторите импорт.".into(),
+        ),
+    }
 }
 
 fn require_built_in_image(profile: &Path) -> Result<(), String> {
-    if import_state(profile)?.is_some() {
-        return Err(
-            "Для замены локального образа используйте prepare-image с новой SHA-256.".into(),
-        );
+    if let Some(state) = import_state(profile)? {
+        let command = if state.secure() {
+            "prepare-verified-image"
+        } else {
+            "prepare-image"
+        };
+        return Err(format!(
+            "Для замены локального образа используйте {command} с новыми контрольными суммами."
+        ));
     }
     Ok(())
 }
@@ -591,7 +673,7 @@ fn list_profiles(root: &Path, active: Option<&Path>) -> Result<String, String> {
                 .expect("profile directory name")
                 .to_string_lossy();
             let state = match (
-                require_ready_image(&profile).and_then(|()| inspect_disks(&profile)),
+                require_ready_image(&profile).and_then(|_| inspect_disks(&profile)),
                 active == Some(profile.as_path()),
             ) {
                 (Err(error), _) => error,
@@ -678,8 +760,9 @@ fn open_image_download(path: &Path) -> Result<File, String> {
 
 fn prepare(root: &Path, host_runtime: &Path) -> Result<String, String> {
     let profile = create_profile(root, host_runtime)?;
-    activate_when_stopped(root, host_runtime, profile.path())?;
-    let _ = profile.keep();
+    check_stopped_profiles(host_runtime)?;
+    // The pointer may already have been replaced if syncing its directory fails.
+    activate(root, &profile.keep())?;
     Ok("Профиль готов. Запуск через tapshift pc arm64 start.".into())
 }
 
@@ -710,6 +793,10 @@ fn new_profile_directory(
             write_import_state(profile.path(), ImageImport::Pending)?;
             hash
         }
+        ProfileImage::Secure(hash) => {
+            write_import_state(profile.path(), ImageImport::SecurePending)?;
+            hash
+        }
     };
     let mut origin = File::create(profile.path().join("image-sha256")).map_err(storage_error)?;
     origin.write_all(hash.as_bytes()).map_err(storage_error)?;
@@ -721,6 +808,8 @@ fn write_import_state(profile: &Path, state: ImageImport) -> Result<(), String> 
     let contents = match state {
         ImageImport::Pending => b"pending\n".as_slice(),
         ImageImport::Verified => b"verified\n".as_slice(),
+        ImageImport::SecurePending => b"secure-pending\n".as_slice(),
+        ImageImport::SecureVerified => b"secure-verified\n".as_slice(),
     };
     let mut marker = tempfile::NamedTempFile::new_in(profile).map_err(storage_error)?;
     marker.write_all(contents).map_err(storage_error)?;
@@ -728,7 +817,11 @@ fn write_import_state(profile: &Path, state: ImageImport) -> Result<(), String> 
     marker
         .persist(profile.join(IMPORT_STATE))
         .map_err(|error| storage_error(error.error))?;
-    File::open(profile)
+    sync_directory(profile)
+}
+
+fn sync_directory(path: &Path) -> Result<(), String> {
+    File::open(path)
         .and_then(|directory| directory.sync_all())
         .map_err(storage_error)
 }
@@ -941,12 +1034,13 @@ fn copy_profile_state(old: &Path, new: &Path) -> Result<(), String> {
 fn activate_verified_profile(
     root: &Path,
     host_runtime: &Path,
-    replacement: tempfile::TempDir,
+    mut staging: tempfile::TempDir,
     network: Network,
     preserve_userdata: bool,
 ) -> Result<(), String> {
     // Keep the staging directory even if Guesthouse starts and then fails to stop.
-    let replacement = replacement.keep();
+    staging.disable_cleanup(true);
+    let replacement = staging.path().to_owned();
     let machine = machine_id(&replacement);
     let boot = vm(&replacement, host_runtime, &["start", &machine])
         .and_then(|_| wait_for_boot(&replacement, host_runtime, BOOT_TIMEOUT));
@@ -978,12 +1072,38 @@ fn activate_verified_profile(
             "Не удалось остановить новый профиль {name}. {error}\nПовторите tapshift pc arm64 stop {name}."
         )
     })?;
-    boot.map_err(|error| {
-        format!(
+    if let Err(error) = boot {
+        // A failed fresh import can occupy several GiB. Never discard an existing
+        // profile, a migration, or a disk that Guesthouse might still be using.
+        if !preserve_userdata
+            && network == Network::Off
+            && matches!(
+                import_state(&replacement),
+                Ok(Some(ImageImport::SecurePending))
+            )
+            && read_profile(root).is_ok_and(|active| active.as_ref() != Some(&replacement))
+            && vm_with_timeout(
+                &replacement,
+                host_runtime,
+                &["status", &machine],
+                STATUS_TIMEOUT,
+            )
+            .is_ok_and(|status| stopped_status(&status))
+            && matches!(
+                running_qmp(&profile_runtime(&replacement, host_runtime)),
+                Ok(false)
+            )
+        {
+            staging
+                .close()
+                .map_err(|cleanup| format!("{error}\n{}", storage_error(cleanup)))?;
+            return Err(format!("Новый профиль не активирован. {error}"));
+        }
+        return Err(format!(
             "Новый профиль не активирован. {}. {error}\n{shutdown}",
             replacement.display()
-        )
-    })?;
+        ));
+    }
     if !clean_shutdown(&shutdown, &machine) {
         return Err(format!(
             "Guesthouse не подтвердил штатное выключение. Новый профиль не активирован. {}.\n{shutdown}",
@@ -1009,10 +1129,22 @@ fn activate_verified_profile(
     if network == Network::Nat {
         set_network(&replacement, host_runtime, network)?;
     }
-    if import_state(&replacement)? == Some(ImageImport::Pending) {
-        write_import_state(&replacement, ImageImport::Verified)?;
+    match import_state(&replacement)? {
+        Some(ImageImport::Pending) => write_import_state(&replacement, ImageImport::Verified)?,
+        Some(ImageImport::SecurePending) => {
+            write_import_state(&replacement, ImageImport::SecureVerified)?;
+        }
+        _ => {}
     }
     activate_when_stopped(root, host_runtime, &replacement)
+}
+
+fn started_here(report: &str, machine: &str) -> bool {
+    let started = format!("{machine} is running.");
+    report
+        .lines()
+        .last()
+        .is_some_and(|line| line.trim() == started)
 }
 
 fn clean_shutdown(report: &str, machine: &str) -> bool {
@@ -1176,9 +1308,16 @@ fn wait_for_boot(
     let log = directory.join("serial.log");
     let qmp = directory.join("qmp.sock");
     let deadline = Instant::now() + timeout;
+    let import = import_state(profile)?;
+    let secure = import.is_some_and(ImageImport::secure);
     let mut reader = BootLog::default();
     loop {
-        match reader.confirmed(&log) {
+        let ready = if secure {
+            secure::boot_ready(&log)
+        } else {
+            reader.confirmed(&log)
+        };
+        match ready {
             Ok(true) => {
                 if UnixStream::connect(&qmp).is_ok()
                     && running_slot(&vm(profile, host_runtime, &["status", &machine])?)
@@ -1190,6 +1329,14 @@ fn wait_for_boot(
             }
             Ok(false) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if secure && error.kind() == io::ErrorKind::Other => {
+                if import == Some(ImageImport::SecurePending) && secure::stalled_in_firmware(&log) {
+                    // This is a new, offline profile. No OS or user session has started.
+                    vm(profile, host_runtime, &["off", &machine])
+                        .map_err(|shutdown| format!("{error}\n{shutdown}"))?;
+                }
+                return Err(error.to_string());
+            }
             Err(error) => return Err(storage_error(error)),
         }
         if let Err(error) = UnixStream::connect(&qmp) {
@@ -1251,7 +1398,7 @@ fn activate(root: &Path, path: &Path) -> Result<(), String> {
     active
         .persist(root.join("active"))
         .map_err(|error| storage_error(error.error))?;
-    Ok(())
+    sync_directory(root)
 }
 
 fn profile_runtime(profile: &Path, host_runtime: &Path) -> PathBuf {
@@ -1436,7 +1583,7 @@ fn vm_with_timeout(
         .expect("profile directory inside data root");
     // Keep status and stop available if a dependency used only at startup
     // has disappeared from the private tool installation.
-    let control = matches!(args.first(), Some(&("status" | "stop")));
+    let control = matches!(args.first(), Some(&("status" | "stop" | "off")));
     let tools = Guesthouse::find(root, !control)?;
     let mut command = clean_command("timeout");
     command
@@ -1454,7 +1601,12 @@ fn vm_with_timeout(
         && (previous.is_none()
             || stopped_status(&vm(profile, host_runtime, &["status", &machine_id(profile)])?))
     {
-        Some(qemu::select_for_start(profile, &tools.program)?)
+        let secure = import_state(profile)?.is_some_and(ImageImport::secure);
+        if secure {
+            secure::check_firmware()?;
+            secure::check_store(&machine_folder(profile))?;
+        }
+        Some(qemu::select_for_start(profile, &tools.program, secure)?)
     } else {
         previous
     };
@@ -1641,12 +1793,77 @@ mod tests {
         let original = [71; 4096];
         fs::write(&source, original).unwrap();
 
-        let error = prepare_pinned_profile(root.path(), runtime.path(), &source, &"0".repeat(64))
-            .unwrap_err();
+        let error =
+            prepare_pinned_profile(root.path(), runtime.path(), &source, &"0".repeat(64), None)
+                .unwrap_err();
         assert!(error.contains("SHA-256"), "{error}");
         assert_eq!(read_profile(root.path()).unwrap(), Some(previous.clone()));
         assert_eq!(profile_dirs(root.path()).unwrap(), vec![previous]);
         assert_eq!(fs::read(source).unwrap(), original);
+    }
+
+    #[test]
+    fn reconnecting_to_a_running_vm_does_not_take_ownership() {
+        let name = "tapshift-profile-abc123";
+        assert!(started_here(
+            &format!("Note: GPU\n{name} is running.\n"),
+            name
+        ));
+        assert!(!started_here(&format!("{name} is already running."), name));
+        assert!(!started_here("tapshift-profile-xyz789 is running.", name));
+        assert!(!started_here("", name));
+    }
+
+    #[test]
+    fn a_protected_import_cannot_be_downgraded_or_reseeded() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("enrolled.fd");
+        let bytes = vec![37u8; 128 * 1024];
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        fs::write(&input, &bytes).unwrap();
+        assert!(secure::load_vars(&input, &"0".repeat(64)).is_err());
+        let link = root.path().join("link");
+        symlink(&input, &link).unwrap();
+        assert!(secure::load_vars(&link, &digest).is_err());
+        let vars = secure::load_vars(&input, &digest).unwrap();
+
+        // Even a built-in disk digest cannot silently switch off Secure Boot.
+        let dir = new_profile_directory(root.path(), ProfileImage::Secure(IMAGE_HASH)).unwrap();
+        let profile = dir.path();
+        let machine = machine_folder(profile);
+        fs::create_dir_all(&machine).unwrap();
+        let store = machine.join("OVMF_VARS.fd");
+        fs::write(&store, vec![0u8; bytes.len()]).unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o600)).unwrap();
+        secure::install_vars(profile, &machine, &vars, &digest).unwrap();
+        assert!(require_ready_image(profile).is_err());
+        write_import_state(profile, ImageImport::SecureVerified).unwrap();
+        assert!(require_ready_image(profile).unwrap());
+        assert_eq!(fs::read(&store).unwrap(), bytes);
+        // A guest's NVRAM is writable, the pin describes only the original seed.
+        let changed = vec![16u8; bytes.len()];
+        fs::write(&store, &changed).unwrap();
+        assert!(require_ready_image(profile).unwrap());
+        assert!(secure::install_vars(profile, &machine, &vars, &digest).is_err());
+        assert_eq!(fs::read(&store).unwrap(), changed);
+        assert_eq!(secure::seed_hash(profile).unwrap(), digest);
+        assert_eq!(fs::read(input).unwrap(), bytes);
+        assert!(
+            require_built_in_image(profile)
+                .unwrap_err()
+                .contains("prepare-verified-image")
+        );
+        write_import_state(profile, ImageImport::Verified).unwrap();
+        assert!(require_ready_image(profile).is_err());
+        fs::remove_file(profile.join(IMPORT_STATE)).unwrap();
+        assert!(require_ready_image(profile).is_err());
+        assert!(require_built_in_image(profile).is_err());
+        write_import_state(profile, ImageImport::SecureVerified).unwrap();
+        fs::write(store, "truncated").unwrap();
+        assert!(require_ready_image(profile).is_err());
+        fs::remove_file(profile.join("uefi-vars-sha256")).unwrap();
+        assert!(import_state(profile).is_err());
     }
 
     #[test]
