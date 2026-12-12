@@ -2,7 +2,10 @@
 
 use std::{
     fs,
-    os::unix::{fs::PermissionsExt, net::UnixListener},
+    os::unix::{
+        fs::{PermissionsExt, symlink},
+        net::UnixListener,
+    },
     path::Path,
     process::{Command, Output},
 };
@@ -10,21 +13,25 @@ use std::{
 const TAPSHIFT: &str = env!("CARGO_BIN_EXE_tapshift");
 const PLAY: &str = "com.android.vending";
 
-fn waydroid_fixture(script: &str) -> tempfile::TempDir {
+fn waydroid_fixture(script: &str, programs: &[&str]) -> tempfile::TempDir {
     let dir = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()
         .unwrap();
-    let command = dir.path().join("waydroid");
-    fs::write(&command, script).unwrap();
-    fs::set_permissions(command, fs::Permissions::from_mode(0o700)).unwrap();
+    // Never open the executable for writing. A concurrent fork can inherit
+    // that descriptor and cause ETXTBSY before the fixture logs its first call.
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(script);
+    assert_ne!(source.metadata().unwrap().permissions().mode() & 0o111, 0);
+    for program in programs {
+        symlink(&source, dir.path().join(program)).unwrap();
+    }
     dir
 }
 
 fn session_fixture() -> tempfile::TempDir {
-    let temp = waydroid_fixture(include_str!("fixtures/waydroid_setup.sh"));
-    fs::hard_link(temp.path().join("waydroid"), temp.path().join("gdbus")).unwrap();
-    temp
+    waydroid_fixture("waydroid_setup.sh", &["waydroid", "gdbus"])
 }
 
 fn fixture_env(command: &mut Command, path: &Path) {
@@ -37,16 +44,22 @@ fn fixture_env(command: &mut Command, path: &Path) {
         .env("XDG_CURRENT_DESKTOP", "KDE");
 }
 
+fn fixture_calls(path: &Path, output: &Output) -> String {
+    fs::read_to_string(path.join("calls")).unwrap_or_else(|error| {
+        panic!("Cannot read Waydroid calls: {error}. TapShift exited with {output:?}")
+    })
+}
+
 #[test]
 fn without_adb_store_opens_google_play_directly() {
-    let temp = waydroid_fixture(include_str!("fixtures/waydroid.sh"));
+    let temp = waydroid_fixture("waydroid.sh", &["waydroid"]);
     let path = temp.path();
     // A previous launch may have left Google Play in the window-selection property.
     fs::write(path.join("active"), PLAY).unwrap();
     let mut cli = Command::new(TAPSHIFT);
     fixture_env(&mut cli, path);
     let output = cli.arg("store").output().unwrap();
-    let calls = fs::read_to_string(path.join("calls")).unwrap();
+    let calls = fixture_calls(path, &output);
     assert!(output.status.success(), "{output:?}\n{calls}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("В магазине найдите Brawl Stars"));
     let dispatches: Vec<_> = calls
@@ -78,7 +91,7 @@ fn run_setup(event: &str, package: &str, session: &str) -> (Output, String) {
         .env("TEST_SESSION", session)
         .output()
         .unwrap();
-    let calls = fs::read_to_string(path.join("calls")).unwrap();
+    let calls = fixture_calls(path, &output);
     let attaches = Path::new("/var/lib/waydroid/waydroid.cfg")
         .try_exists()
         .unwrap();
