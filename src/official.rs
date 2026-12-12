@@ -150,8 +150,11 @@ fn format_windows_report(
 }
 
 #[cfg(any(windows, test))]
+const GAME_SCHEME: &str = "googleplaygames://launch/?";
+
+#[cfg(any(windows, test))]
 fn game_parameters(text: &str) -> Option<(&str, Option<&str>)> {
-    let query = text.strip_prefix("googleplaygames://launch/?")?;
+    let query = text.strip_prefix(GAME_SCHEME)?;
     let (mut game, mut player, mut library) = (false, None, None);
     for field in query.split('&') {
         let (key, value) = field.split_once('=')?;
@@ -209,11 +212,90 @@ fn internet_shortcut(bytes: &[u8]) -> Option<String> {
 }
 
 #[cfg(any(windows, test))]
-fn shortcut(path: &Path) -> Option<String> {
+fn game_argument(args: &str) -> Option<String> {
+    let arg = args
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(args);
+    game_uri(arg).map(str::to_owned)
+}
+
+// MS-SHLLINK §§2.1–2.4. For unrelated filenames, read just the stored
+// arguments as data. Never ask Shell to load the file or resolve a target.
+#[cfg(any(windows, test))]
+fn link_argument(mut file: impl Read + io::Seek) -> Option<String> {
+    fn read<const N: usize>(file: &mut impl Read) -> Option<[u8; N]> {
+        let mut bytes = [0; N];
+        file.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    const HEADER: usize = 0x4c;
+    const CLSID: [u8; 16] = [1, 0x14, 2, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+    let header = read::<HEADER>(&mut file)?;
+    if header[..4] != (HEADER as u32).to_le_bytes() || header[4..20] != CLSID {
+        return None;
+    }
+    // All the flags governing the sections up to the arguments are in byte 0.
+    let flags = header[20];
+    if flags & 0x20 == 0 {
+        return None;
+    }
+    if flags & 0x01 != 0 {
+        let size = u16::from_le_bytes(read(&mut file)?);
+        file.seek_relative(i64::from(size)).ok()?;
+    }
+    if flags & 0x02 != 0 {
+        // LinkInfoSize includes itself, unlike IDListSize.
+        let size = u32::from_le_bytes(read(&mut file)?);
+        if !(0x1c..=65536).contains(&size) {
+            return None;
+        }
+        file.seek_relative(i64::from(size) - 4).ok()?;
+    }
+    let unicode = flags & 0x80 != 0;
+    let width = if unicode { 2 } else { 1 };
+    // Seek past description, relative path and working directory.
+    for field in [0x04, 0x08, 0x10] {
+        if flags & field != 0 {
+            let count = u16::from_le_bytes(read(&mut file)?);
+            file.seek_relative(i64::from(count) * width).ok()?;
+        }
+    }
+    let count = usize::from(u16::from_le_bytes(read(&mut file)?));
+    if count > 256 {
+        return None;
+    }
+    // A supported URI is ASCII. Stop on any unrelated argument prefix.
+    let mut args = String::with_capacity(count);
+    for _ in 0..count {
+        let [ch] = read(&mut file)?;
+        if !ch.is_ascii() || (unicode && read::<1>(&mut file)? != [0]) {
+            return None;
+        }
+        args.push(char::from(ch));
+        let prefix = args.strip_prefix('"').unwrap_or(&args);
+        if prefix.len() <= GAME_SCHEME.len() && !GAME_SCHEME.starts_with(prefix) {
+            return None;
+        }
+    }
+    game_argument(&args)
+}
+
+#[cfg(any(windows, test))]
+fn shortcut(path: &Path, allow_shell: bool) -> Option<String> {
     let extension = path.extension()?.to_str()?;
-    #[cfg(windows)]
-    if extension.eq_ignore_ascii_case("lnk") {
-        return win::read_link(path);
+    let link = extension.eq_ignore_ascii_case("lnk");
+    if link {
+        if allow_shell {
+            #[cfg(windows)]
+            return win::read_link(path);
+        }
+        let file = File::open(path).ok()?;
+        if file.metadata().ok()?.len() > 65536 {
+            return None;
+        }
+        return link_argument(io::BufReader::with_capacity(256, file));
     }
     if !extension.eq_ignore_ascii_case("url") {
         return None;
@@ -233,8 +315,8 @@ fn shortcut(path: &Path) -> Option<String> {
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct Shortcuts {
-    named: Vec<PathBuf>,
-    renamed: Vec<PathBuf>,
+    named: Vec<(PathBuf, bool)>,
+    renamed: Vec<(PathBuf, bool)>,
     first_error: Option<String>,
 }
 
@@ -260,14 +342,22 @@ impl Shortcuts {
                 .is_some_and(|name| name.eq_ignore_ascii_case(BRAWL_STARS.title));
             // Outside the client's directory, never load unrelated Shell links via COM.
             if path.extension().is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("url")
-                    || (named || vendor_dir) && ext.eq_ignore_ascii_case("lnk")
+                ext.eq_ignore_ascii_case("url") || ext.eq_ignore_ascii_case("lnk")
             }) && entry.file_type()?.is_file()
             {
+                #[cfg(windows)]
+                if !named && !vendor_dir {
+                    use std::os::windows::fs::MetadataExt;
+                    // Do not hydrate cloud placeholders while discovering renamed links.
+                    const OFFLINE_OR_RECALL: u32 = 0x1000 | 0x40000 | 0x400000;
+                    if entry.metadata()?.file_attributes() & OFFLINE_OR_RECALL != 0 {
+                        continue;
+                    }
+                }
                 if named {
-                    self.named.push(path);
+                    self.named.push((path, true));
                 } else {
-                    self.renamed.push(path);
+                    self.renamed.push((path, vendor_dir));
                 }
             }
         }
@@ -290,8 +380,10 @@ impl Shortcuts {
 }
 
 #[cfg(any(windows, test))]
-fn unique_game(paths: Vec<PathBuf>, hint: &str) -> Result<Option<String>, String> {
-    let mut urls = paths.into_iter().filter_map(|path| shortcut(&path));
+fn unique_game(paths: Vec<(PathBuf, bool)>, hint: &str) -> Result<Option<String>, String> {
+    let mut urls = paths
+        .into_iter()
+        .filter_map(|(path, shell)| shortcut(&path, shell));
     let Some(first) = urls.next() else {
         return Ok(None);
     };
@@ -481,12 +573,8 @@ mod win {
             if link.GetArguments(&mut args).is_ok() {
                 let end = args.iter().position(|&c| c == 0)?;
                 let args = String::from_utf16(&args[..end]).ok()?;
-                let arg = args
-                    .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .unwrap_or(&args);
-                if let Some(uri) = game_uri(arg) {
-                    return Some(uri.to_owned());
+                if let Some(uri) = super::game_argument(&args) {
+                    return Some(uri);
                 }
             }
             let pidl = link.GetIDList().ok()?;
@@ -560,7 +648,7 @@ mod win {
                 file.Save(&HSTRING::from(path.as_os_str()), true).unwrap();
                 let mut root = Shortcuts::default();
                 root.scan(temp.path(), false);
-                assert_eq!(root.resolve().unwrap(), None);
+                assert_eq!(root.resolve().unwrap(), expected);
                 let mut vendor = Shortcuts::default();
                 vendor.scan(temp.path(), true);
                 assert_eq!(vendor.resolve().unwrap(), expected);
@@ -602,6 +690,72 @@ mod tests {
     use super::*;
 
     const EXAMPLE: &str = "googleplaygames://launch/?pid=2&id=com.supercell.brawlstars";
+
+    #[test]
+    fn renamed_links_only_accept_a_complete_game_argument() {
+        fn sample(unicode: bool, arg: &str) -> Vec<u8> {
+            let mut bytes = vec![0; 76];
+            bytes[0] = 76;
+            bytes[4..8].copy_from_slice(&0x21401u32.to_le_bytes());
+            bytes[12] = 0xc0;
+            bytes[19] = 0x46;
+            bytes[20] = if unicode { 0xbf } else { 0x3f };
+            bytes.extend([2, 0, 0, 0]); // ID list containing only its terminator
+            bytes.extend(28u32.to_le_bytes());
+            bytes.extend(28u32.to_le_bytes());
+            bytes.extend([0; 20]);
+            for value in [EXAMPLE, "game.exe", ".", arg] {
+                bytes.extend((value.len() as u16).to_le_bytes());
+                if unicode {
+                    bytes.extend(value.encode_utf16().flat_map(u16::to_le_bytes));
+                } else {
+                    bytes.extend_from_slice(value.as_bytes());
+                }
+            }
+            bytes
+        }
+
+        let parse = |bytes: &[u8]| link_argument(io::Cursor::new(bytes));
+        for unicode in [true, false] {
+            let mut bytes = sample(unicode, &format!("\"{EXAMPLE}\""));
+            assert_eq!(parse(&bytes).as_deref(), Some(EXAMPLE));
+            for len in 0..bytes.len() {
+                assert!(parse(&bytes[..len]).is_none());
+            }
+            for invalid in [
+                String::new(),
+                format!("{EXAMPLE} --other"),
+                format!("{EXAMPLE}\0"),
+                EXAMPLE.replace("brawlstars", "other"),
+                format!("cmd {EXAMPLE}"),
+            ] {
+                assert!(parse(&sample(unicode, &invalid)).is_none());
+            }
+            for (offset, bad) in [(0, 0), (12, 0), (20, 0), (76, 255), (80, 3), (83, 255)] {
+                let saved = std::mem::replace(&mut bytes[offset], bad);
+                assert!(parse(&bytes).is_none());
+                bytes[offset] = saved;
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let discover = || {
+            let mut shortcuts = Shortcuts::default();
+            shortcuts.scan(dir, false);
+            shortcuts.resolve()
+        };
+        fs::write(dir.join("Игра (1).LNK"), sample(true, EXAMPLE)).unwrap();
+        assert_eq!(discover().unwrap().as_deref(), Some(EXAMPLE));
+        let other = EXAMPLE.replace("pid=2", "pid=3");
+        fs::write(dir.join("Copy.lnk"), sample(false, &other)).unwrap();
+        assert!(discover().is_err());
+        fs::write(
+            dir.join("Brawl Stars.url"),
+            format!("[InternetShortcut]\nURL={other}"),
+        )
+        .unwrap();
+        assert_eq!(discover().unwrap(), Some(other));
+    }
 
     #[test]
     fn renamed_internet_shortcuts_require_one_unambiguous_game_target() {
