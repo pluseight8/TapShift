@@ -77,6 +77,6 @@ case "$program $1" in
         esac ;;
     "waydroid app")
         [ "$*" = "app list" ]
-        printf 'packageName: %s\n' "$TEST_LAUNCHABLE_PACKAGE" ;;
+        printf 'packageName: %s\ncategories:\n\tandroid.intent.category.LAUNCHER\n' "$TEST_LAUNCHABLE_PACKAGE" ;;
     *) exit 64 ;;
 esac

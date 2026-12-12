@@ -13,7 +13,7 @@ case "$*" in
         if [ -n "${TEST_WAYDROID_IP:-}" ]; then
             echo 'packageName: com.android.deskclock'
         else
-            echo 'packageName: com.android.vending'
+            printf 'Name: Google Play Store\npackageName: com.android.vending\ncategories:\n\tandroid.intent.category.%s\n' "${TEST_CATEGORY:-LAUNCHER}"
         fi ;;
     'app launch com.android.vending')
         [ -z "${TEST_WAYDROID_IP:-}" ]

@@ -503,6 +503,7 @@ impl App {
 
     #[cfg(target_os = "linux")]
     fn desktop_store_actions(&mut self, ui: &mut egui::Ui, colors: &Palette) {
+        const UNVERIFIED: &str = "Без подключения ADB подпись магазина не проверяется. Не вводите данные аккаунта в непроверенном магазине.";
         let busy = self.pending.is_some();
         let store = self.status.as_ref().map(|status| status.store);
         if let Some(error) = &self.status_error {
@@ -515,13 +516,18 @@ impl App {
             }
             Some(Store::EnableWindows) => {
                 ui.label("Текущая сессия Android будет перезапущена.");
+                ui.label(UNVERIFIED);
                 Some((
                     "Настроить окно Waydroid и открыть Play",
                     Action::EnablePlayWindows,
                 ))
             }
+            Some(Store::CheckOnOpen) => {
+                ui.label(UNVERIFIED);
+                Some(("Открыть Google Play", Action::OpenStore))
+            }
             Some(Store::Open) => {
-                ui.label("Войдите в Google Play, чтобы установить или обновить игру.");
+                ui.label("Подпись Google Play подтверждена. Сертификацию устройства показывает сам магазин.");
                 Some(("Открыть Google Play", Action::OpenStore))
             }
             Some(Store::Unavailable) => {

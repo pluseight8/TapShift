@@ -51,6 +51,22 @@ fn fixture_calls(path: &Path, output: &Output) -> String {
 }
 
 #[test]
+fn without_adb_a_store_package_without_a_launcher_is_not_opened() {
+    let temp = waydroid_fixture("waydroid.sh", &["waydroid"]);
+    let mut cli = Command::new(TAPSHIFT);
+    fixture_env(&mut cli, temp.path());
+    let output = cli
+        .env("TEST_CATEGORY", "INFO")
+        .arg("store")
+        .output()
+        .unwrap();
+    let calls = fixture_calls(temp.path(), &output);
+    assert!(!output.status.success(), "{output:?}\n{calls}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Google Play"));
+    assert!(!calls.contains("app launch") && !calls.contains("app intent"));
+}
+
+#[test]
 fn without_adb_store_opens_google_play_directly() {
     let temp = waydroid_fixture("waydroid.sh", &["waydroid"]);
     let path = temp.path();
@@ -146,7 +162,7 @@ fn setup_confirms_google_play_after_the_initializer_finishes() {
             if success {
                 assert_eq!(
                     String::from_utf8_lossy(&output.stdout).trim(),
-                    "Android загрузился. Google Play найден.",
+                    "Android загрузился. Найдена точка запуска магазина.",
                     "{evidence}"
                 );
             } else {

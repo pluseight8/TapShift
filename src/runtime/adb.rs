@@ -65,20 +65,47 @@ fn devices(deadline: Instant) -> io::Result<String> {
     String::from_utf8(bytes).map_err(io::Error::other)
 }
 
-pub(super) fn transport_id<'a>(devices: &'a str, serial: &str) -> Option<&'a str> {
-    devices.lines().find_map(|line| {
+fn transport_id<'a>(devices: &'a str, serial: &str) -> Result<Option<&'a str>, &'static str> {
+    let mut matching = devices.lines().filter_map(|line| {
         let mut fields = line.split_whitespace();
-        if fields.next()? != serial || fields.next()? != "device" {
-            return None;
+        (fields.next() == Some(serial)).then_some(fields)
+    });
+    let Some(mut fields) = matching.next() else {
+        return Ok(None);
+    };
+    if matching.next().is_some() {
+        return Err("ADB сообщил несколько подключений к этому Waydroid.");
+    }
+    match fields.next() {
+        Some("device") => {}
+        Some("unauthorized") => {
+            return Err(
+                "Android не разрешил подключение ADB к Waydroid. Проверка подписей недоступна.",
+            );
         }
-        let id = fields.find_map(|s| s.strip_prefix("transport_id:"))?;
-        id.parse::<u64>().ok().filter(|&n| n > 0).map(|_| id)
-    })
+        _ => return Err("Соединение ADB с Waydroid прервано. Проверьте подключение."),
+    }
+    let mut ids = fields.filter_map(|s| s.strip_prefix("transport_id:"));
+    let id = ids.next().filter(|id| {
+        id.bytes().all(|c| c.is_ascii_digit()) && id.parse::<u64>().is_ok_and(|n| n > 0)
+    });
+    if id.is_none() || ids.next().is_some() {
+        return Err("ADB не указал однозначный идентификатор подключения к Waydroid.");
+    }
+    Ok(id)
 }
 
-pub(super) fn connected_transport(serial: &str, deadline: Instant) -> Option<String> {
+pub(super) fn connected_transport(
+    serial: &str,
+    deadline: Instant,
+) -> Result<Option<String>, String> {
     let deadline = deadline.min(Instant::now() + Duration::from_millis(400));
-    transport_id(&devices(deadline).ok()?, serial).map(str::to_owned)
+    let list = match devices(deadline) {
+        Ok(list) => list,
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => return Ok(None),
+        Err(_) => return Err("Не удалось получить список подключений локального ADB.".into()),
+    };
+    Ok(transport_id(&list, serial)?.map(str::to_owned))
 }
 
 pub(super) fn active_user(transport: &str, deadline: Instant) -> Option<u32> {
@@ -125,24 +152,30 @@ pub(super) fn shell(transport: &str, command: &str, deadline: Instant) -> io::Re
     Ok(text)
 }
 
-pub(super) fn resumed(text: &str, user: u32, package: &str) -> bool {
-    text.lines().any(|line| {
-        let line = line.trim_start();
-        if !line.starts_with("topResumedActivity=")
-            && !line.starts_with("mResumedActivity:")
-            && !line.starts_with("mResumedActivity=")
-        {
-            return false;
-        }
-        let Some((_, record)) = line.split_once("ActivityRecord{") else {
-            return false;
-        };
+pub(super) fn resumed_activity<'a>(text: &'a str, user: u32, package: &str) -> Option<&'a str> {
+    let parse = |record: &'a str| {
+        let record = record.trim_start().strip_prefix("ActivityRecord{")?;
         let mut fields = record.split_whitespace();
-        let activity_user = fields.nth(1).and_then(|field| field.strip_prefix('u'));
-        let activity_package = fields.next().and_then(|field| field.split_once('/'));
-        activity_user.and_then(|value| value.parse::<u32>().ok()) == Some(user)
-            && activity_package
-                .is_some_and(|(name, activity)| name == package && !activity.is_empty())
+        let owner = fields.nth(1)?.strip_prefix('u')?.parse::<u32>().ok()?;
+        let (name, activity) = fields.next()?.split_once('/')?;
+        // Android 13 can close the component record before the task number.
+        let activity = activity.strip_suffix('}').unwrap_or(activity);
+        (owner == user && name == package && !activity.is_empty()).then_some(activity)
+    };
+    // Waydroid also lists resumed activities in the launcher and other tasks.
+    // Only fall back to per-task records on versions without a top marker.
+    let mut lines = text.lines().map(str::trim_start);
+    if let Some(record) = lines
+        .clone()
+        .find_map(|s| s.strip_prefix("topResumedActivity="))
+    {
+        return parse(record);
+    }
+    lines.find_map(|line| {
+        parse(
+            line.strip_prefix("mResumedActivity:")
+                .or_else(|| line.strip_prefix("mResumedActivity="))?,
+        )
     })
 }
 
@@ -182,8 +215,17 @@ mod tests {
     #[test]
     fn selects_only_an_authorized_matching_transport() {
         let devices = "phone device transport_id:5\n192.168.240.2:5555 unauthorized transport_id:6\n192.168.240.3:5555 device product:waydroid transport_id:12";
-        assert_eq!(transport_id(devices, "192.168.240.3:5555"), Some("12"));
-        assert!(transport_id(devices, "192.168.240.2:5555").is_none());
+        assert_eq!(transport_id(devices, "192.168.240.3:5555"), Ok(Some("12")));
+        assert!(transport_id(devices, "192.168.240.2:5555").is_err());
+        assert_eq!(transport_id(devices, "192.168.240.4:5555"), Ok(None));
+        for invalid in [
+            "local offline transport_id:5",
+            "local device transport_id:0",
+            "local device transport_id:5 transport_id:6",
+            "local device transport_id:5\nlocal device transport_id:6",
+        ] {
+            assert!(transport_id(invalid, "local").is_err());
+        }
     }
 
     #[test]
@@ -211,17 +253,39 @@ mod tests {
     }
 
     #[test]
+    fn focused_activity_wins_over_resumed_background_tasks() {
+        let background = "    mResumedActivity: ActivityRecord{a u0 com.game/.Main t5}";
+        for top in [
+            "topResumedActivity=ActivityRecord{c u0 com.other/.Main} t9}",
+            "topResumedActivity=ActivityRecord{c u10 com.game/.Main} t9}",
+            "topResumedActivity=null",
+        ] {
+            assert!(resumed_activity(&format!("{background}\n{top}"), 0, "com.game").is_none());
+            assert!(resumed_activity(&format!("{top}\n{background}"), 0, "com.game").is_none());
+        }
+        let play = "    topResumedActivity=ActivityRecord{96aa19e u0 com.android.vending/com.google.android.finsky.unauthenticated.activity.UnauthenticatedMainActivity} t9}\n      topResumedActivity=ActivityRecord{6287915 u0 com.android.launcher3/.uioverrides.QuickstepLauncher} t6}";
+        assert_eq!(
+            resumed_activity(play, 0, "com.android.vending"),
+            Some("com.google.android.finsky.unauthenticated.activity.UnauthenticatedMainActivity")
+        );
+        assert!(resumed_activity(play, 0, "com.android.launcher3").is_none());
+    }
+
+    #[test]
     fn resumed_activity_must_match_the_active_profile_and_exact_package() {
         let dump = "    topResumedActivity=ActivityRecord{ab7 u10 com.game/.Main t34}\n\
                     Hist #0: ActivityRecord{ced u10 com.game.extra/.Main t35}";
-        assert!(resumed(dump, 10, "com.game"));
-        assert!(!resumed(dump, 0, "com.game"));
-        assert!(!resumed(dump, 10, "com.game.extra"));
-        assert!(!resumed("topResumedActivity=null", 10, "com.game"));
-        assert!(resumed(
-            "mResumedActivity: ActivityRecord{a17 u0 com.game/.Main t3}",
-            0,
-            "com.game"
-        ));
+        assert_eq!(resumed_activity(dump, 10, "com.game"), Some(".Main"));
+        assert!(resumed_activity(dump, 0, "com.game").is_none());
+        assert!(resumed_activity(dump, 10, "com.game.extra").is_none());
+        assert!(resumed_activity("topResumedActivity=null", 10, "com.game").is_none());
+        assert_eq!(
+            resumed_activity(
+                "mResumedActivity: ActivityRecord{a17 u0 com.game/.Main t3}",
+                0,
+                "com.game"
+            ),
+            Some(".Main")
+        );
     }
 }

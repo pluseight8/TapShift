@@ -12,15 +12,30 @@ STORE = "com.android.vending"
 GAME = "com.supercell.brawlstars"
 CURRENT = "am get-current-user"
 PACKAGES = "pm list packages -e -i --user 10 "
+STORE_SIGNATURE = f"pm get-app-links {STORE}"
+GAME_SIGNATURE = f"pm get-app-links {GAME}"
+PLAY_SHA256 = "F0:FD:6C:5B:41:0F:25:CB:25:C3:B5:33:46:C8:97:2F:AE:30:F8:EE:74:11:DF:91:04:80:AD:6B:2D:60:DB:83"
+GAME_SHA256 = "73:1A:29:E8:0B:7C:A8:9C:7E:9B:39:D3:81:82:1E:E8:DC:CD:1B:04:56:78:2F:78:86:50:94:5E:7D:60:D8:D3"
 LAUNCHER = "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER"
 RESOLVE = f"cmd package resolve-activity --brief --user 10 {LAUNCHER} -p "
-LISTING = f"am start -W --user 10 -a android.intent.action.VIEW -d 'market://details?id={GAME}' -p {STORE}"
+MARKET = f"-d 'market://details?id={GAME}' -p {STORE}"
+RESOLVE_MARKET = ("cmd package resolve-activity --brief --user 10 "
+                  f"-a android.intent.action.VIEW -c android.intent.category.DEFAULT {MARKET}")
+LISTING = f"am start -W --user 10 -a android.intent.action.VIEW {MARKET}"
 ACTIVITIES = "dumpsys activity activities"
 ADDRESS = "192.0.2.50"
+REJECTED_STORES = ("wrong-signature", "missing-signature", "unlaunchable-store")
+REJECTED_GAMES = ("wrong-game-signature", "missing-game-signature", "other-installer")
 
 
 def start_main(package):
     return f"am start -W --user 10 {LAUNCHER} -n '{package}/.Main'"
+
+
+def app_links(package, digest, domain):
+    return (f"  {package}:\n    ID: 12345678-1234-1234-1234-123456789abc\n"
+            f"    Signatures: [{digest}]\n    Domain verification state:\n"
+            f"      {domain}: verified\n")
 
 
 class Case:
@@ -45,15 +60,38 @@ class Case:
             return "10\n"
         if command == PACKAGES + STORE:
             return f"package:{STORE} installer=null\n"
+        if command == STORE_SIGNATURE:
+            if self.mode == "missing-signature":
+                return ""
+            changed = self.mode == "wrong-signature" or (transport == 18 and self.mode == "window-signature")
+            digest = PLAY_SHA256[:-2] + "84" if changed else PLAY_SHA256
+            return app_links(STORE, digest, "play.google.com")
         if command == PACKAGES + GAME:
             if self.mode == "disabled-game":
                 return ""
             other = self.mode == "other-installer" or (transport == 18 and self.mode == "window-installer")
             installer = "com.android.shell" if other else STORE
             return f"package:{GAME} installer={installer}\n"
+        if command == GAME_SIGNATURE:
+            if self.mode == "missing-game-signature":
+                return ""
+            changed = self.mode == "wrong-game-signature" or (
+                transport == 18 and self.mode == "window-game-signature"
+            )
+            # The store's own certificate must never be accepted for the game.
+            return app_links(GAME, PLAY_SHA256 if changed else GAME_SHA256, "link.brawlstars.com")
+        if command == RESOLVE_MARKET:
+            if self.mode == "missing-market":
+                return "No activity found\n"
+            if self.mode == "foreign-market":
+                return "android/.ResolverActivity\n"
+            return f"priority=0 preferredOrder=0 match=0x208000 specificIndex=-1 isDefault=true\n{STORE}/.Details\n"
         if command in (RESOLVE + GAME, RESOLVE + STORE):
             package = command.rsplit(" ", 1)[1]
-            component = "android/.ResolverActivity" if self.mode == "resolver" else f"{package}/.Main"
+            if package == STORE and self.mode == "unlaunchable-store":
+                return "No activity found\n"
+            resolver = package == GAME and self.mode == "resolver"
+            component = "android/.ResolverActivity" if resolver else f"{package}/.Main"
             return f"priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false\n{component}\n"
         if command in (LISTING, start_main(GAME), start_main(STORE)):
             if self.mode == "listing-fallback" and command == LISTING:
@@ -65,7 +103,15 @@ class Case:
         raise ValueError(f"Unexpected shell command: {command}")
 
     def activities(self, command):
-        if self.mode == "long-history":
+        if self.mode == "sign-in":
+            # Observed in the offline Android 13 GAPPS profile, even though
+            # ActivityManager had already reported Status: ok.
+            stages = ["activities.MarketDeepLinkHandlerActivity", "activities.MainActivity",
+                      "unauthenticated.activity.UnauthenticatedMainActivity"]
+            activity = stages[min(self.shell.count(command) - 1, 2)]
+            dump = (f"    topResumedActivity=ActivityRecord{{a1 u10 {STORE}/com.google.android.finsky.{activity}}} t8}}\n"
+                    "      topResumedActivity=ActivityRecord{123 u10 com.android.launcher3/.QuickstepLauncher} t6}\n")
+        elif self.mode == "long-history":
             dump = "".join(f"      Hist #{i}: ActivityRecord{{b0 u10 {GAME}/.Main t23}}\n"
                            for i in range(6000))
             dump += (f"    mLastPausedActivity: ActivityRecord{{c1 u10 {GAME}/.Main t23}}\n"
@@ -102,7 +148,8 @@ class AdbRequest(socketserver.StreamRequestHandler):
             request = self.service()
             transport = case.transport()
             if request == "host:devices-l":
-                devices = f"phone device transport_id:5\n{ADDRESS}:5555 device transport_id:{transport}\n".encode()
+                state = case.mode if case.mode in ("unauthorized", "offline") else "device"
+                devices = f"phone device transport_id:5\n{ADDRESS}:5555 {state} transport_id:{transport}\n".encode()
                 self.wfile.write(b"OKAY" + f"{len(devices):04x}".encode() + devices)
                 return
             if request != f"host:transport-id:{transport}":
@@ -126,7 +173,9 @@ def run_case(server, binary, root, mode, action, expected):
     home.mkdir(mode=0o700)
     case = Case(mode, home)
     server.case = case
-    cold = mode in ("window-owned", "window-installer", "window-switch", "other-installer")
+    cold = mode in REJECTED_STORES or mode in REJECTED_GAMES or mode in (
+        "window-owned", "window-installer", "window-switch", "window-signature", "window-game-signature"
+    )
     (home / "prepared").touch()
     (home / "booting").touch()
     if not cold and mode != "window-external":
@@ -134,7 +183,7 @@ def run_case(server, binary, root, mode, action, expected):
     env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(home),
                XDG_RUNTIME_DIR=str(home), TEST_WAYDROID_IP=ADDRESS,
                WAYLAND_DISPLAY=str(root / "wayland-test"),
-               TEST_LAUNCHABLE_PACKAGE="com.android.deskclock",
+               TEST_LAUNCHABLE_PACKAGE=STORE if mode in ("unauthorized", "offline") else "com.android.deskclock",
                TEST_SESSION="stopped" if cold else "running")
     result = subprocess.run([binary, action], env=env, capture_output=True,
                             text=True, timeout=24)
@@ -145,38 +194,75 @@ def run_case(server, binary, root, mode, action, expected):
     assert "app list" in calls, evidence
     assert not any(c.startswith(("app intent ", "app launch ")) for c in calls), evidence
     changes = [c for c in calls if c.startswith(("session ", "prop set persist.")) or "Manager.Stop" in c]
-    if mode == "other-installer":
+    starts = [c for c in case.shell if c.startswith("am start ")]
+    assert starts == expected, evidence
+    if not expected:
+        assert not any(c.startswith("prop set waydroid.active_apps ") for c in calls), evidence
+    if mode in ("unauthorized", "offline"):
+        assert not case.shell and not changes and "ADB" in result.stderr, evidence
+        return
+    signature_check = [CURRENT, PACKAGES + STORE, STORE_SIGNATURE]
+    if mode in REJECTED_STORES:
+        # A cold start must not change any window setting or inspect the game
+        # before the store passes both signature and launcher checks.
+        attempted = [RESOLVE + STORE] if mode == "unlaunchable-store" else []
+        assert case.shell == signature_check + attempted, evidence
         assert changes == ["session start"] and not case.on_transport[18], evidence
-        assert "другого установщика" in result.stderr, evidence
+        return
+    inventory = signature_check + [RESOLVE + STORE]
+    if action == "launch":
+        inventory.append(PACKAGES + GAME)
+        if mode not in ("other-installer", "disabled-game", "disconnect"):
+            inventory.append(GAME_SIGNATURE)
+    assert case.on_transport[17][:len(inventory)] == inventory, evidence
+    if mode in REJECTED_GAMES:
+        assert changes == ["session start"] and not case.on_transport[18], evidence
+        assert case.shell == inventory, evidence
+        if mode == "other-installer":
+            assert "другого установщика" in result.stderr, evidence
+        return
     elif cold:
         assert changes == ["session start", "prop set persist.waydroid.multi_windows true",
                            "gdbus call --session --dest :1.42 --object-path /SessionManager --method id.waydro.SessionManager.Stop",
                            "session start"], evidence
-        inventory = [CURRENT, PACKAGES + STORE, PACKAGES + GAME]
         assert case.on_transport[17] == inventory + [CURRENT], evidence
         if mode == "window-switch":
             assert case.on_transport[18] == [CURRENT], evidence
-        else:
-            assert case.on_transport[18][:3] == inventory, evidence
+            return
+        if mode == "window-signature":
+            assert case.on_transport[18] == signature_check, evidence
+            return
         if mode == "window-installer":
+            assert case.on_transport[18] == inventory[:-1], evidence
             assert "другого установщика" in result.stderr, evidence
+            return
+        if mode == "window-game-signature":
+            assert case.on_transport[18] == inventory, evidence
+            return
+        assert case.on_transport[18][:len(inventory)] == inventory, evidence
     else:
         assert not changes, evidence
     if mode == "window-external":
         assert "Настройте окно Waydroid" in result.stderr, evidence
-    if not expected and (cold or mode == "window-external"):
-        assert not any(c.startswith("prop set waydroid.active_apps ") for c in calls), evidence
-    assert PACKAGES + STORE in case.shell, evidence
-    if action == "launch":
-        assert PACKAGES + GAME in case.shell, evidence
-    starts = [c for c in case.shell if c.startswith("am start ")]
-    assert starts == expected, evidence
     package = GAME if action == "launch" else STORE
-    resolutions = [c for c in case.shell if c.startswith("cmd package resolve-activity ")]
-    if start_main(package) in expected or mode == "resolver":
-        assert resolutions == [RESOLVE + package], evidence
-        if start_main(package) in expected:
-            assert case.shell.index(RESOLVE + package) < case.shell.index(start_main(package)), evidence
+    dispatch = (case.on_transport[18] or case.on_transport[17])[len(inventory):]
+    assert GAME_SIGNATURE not in dispatch, evidence
+    resolutions = [c for c in dispatch if c.startswith("cmd package resolve-activity ")]
+    if action == "store":
+        queries = [c for c in dispatch if c.startswith(ACTIVITIES)]
+        assert len(queries) == (3 if mode == "sign-in" else 2), evidence
+        assert ("экран входа" in result.stdout) == (mode == "sign-in"), evidence
+        fallback = [RESOLVE + STORE] if start_main(STORE) in expected else []
+        assert resolutions == [RESOLVE_MARKET] + fallback, evidence
+        assert dispatch.index(RESOLVE_MARKET) < dispatch.index(starts[0]), evidence
+        if fallback:
+            assert dispatch.index(RESOLVE + STORE) < dispatch.index(start_main(STORE)), evidence
+            if LISTING in starts:
+                assert dispatch.index(LISTING) < dispatch.index(RESOLVE + STORE), evidence
+    elif start_main(GAME) in expected or mode == "resolver":
+        assert resolutions == [RESOLVE + GAME], evidence
+        if start_main(GAME) in expected:
+            assert dispatch.index(RESOLVE + GAME) < dispatch.index(start_main(GAME)), evidence
     elif mode == "switch":
         # A client can resolve within u10 before checking for a profile switch.
         assert all(c == RESOLVE + package for c in resolutions), evidence
@@ -213,7 +299,17 @@ def main():
                 ("game", "launch", [start_main(GAME)]),
                 ("long-history", "launch", [start_main(GAME)]),
                 ("listing", "store", [LISTING]),
+                ("sign-in", "store", [LISTING]),
                 ("listing-fallback", "store", [LISTING, start_main(STORE)]),
+                ("missing-market", "store", [start_main(STORE)]),
+                ("foreign-market", "store", [start_main(STORE)]),
+                ("wrong-signature", "launch", []),
+                ("unauthorized", "store", []),
+                ("offline", "store", []),
+                ("missing-signature", "store", []),
+                ("unlaunchable-store", "store", []),
+                ("wrong-game-signature", "launch", []),
+                ("missing-game-signature", "launch", []),
                 ("switch", "launch", []),
                 ("other-installer", "launch", []),
                 ("disabled-game", "launch", []),
@@ -222,6 +318,8 @@ def main():
                 ("window-owned", "launch", [start_main(GAME)]),
                 ("window-external", "launch", []),
                 ("window-installer", "launch", []),
+                ("window-signature", "launch", []),
+                ("window-game-signature", "launch", []),
                 ("window-switch", "launch", []),
             ]:
                 run_case(server, binary, Path(root), mode, action, expected)

@@ -20,6 +20,8 @@ pub enum Store {
     #[cfg(target_os = "linux")]
     PreparePc,
     #[cfg(target_os = "linux")]
+    CheckOnOpen,
+    #[cfg(target_os = "linux")]
     EnableWindows,
 }
 
@@ -104,7 +106,7 @@ pub fn inspect() -> Result<Status, String> {
 
 #[cfg(target_os = "linux")]
 fn waydroid_status(availability: runtime::Availability) -> Status {
-    use runtime::{Availability, GameState};
+    use runtime::{Availability, GameState, PlayState};
     match availability {
         Availability::Uninitialized => Status {
             game: "Установите Android с Google Apps в разделе Google Play.".into(),
@@ -114,27 +116,32 @@ fn waydroid_status(availability: runtime::Availability) -> Status {
         Availability::Stopped | Availability::Frozen => Status {
             game: "TapShift запустит или возобновит Android и проверит установку игры.".into(),
             launch_label: Some("Проверить и запустить"),
-            store: Store::Open,
+            store: Store::CheckOnOpen,
         },
         Availability::Running {
             store,
             game,
             windows,
         } => {
-            let (message, ready) = if !store {
+            let (message, ready) = if store == PlayState::Missing {
                 ("В этой Android-среде нет Google Play.", false)
             } else {
                 match game {
                     GameState::Missing => ("Игра недоступна. Проверьте её в Google Play.", false),
-                    GameState::Play if windows => {
-                        ("Android указал Google Play как установщик игры.", true)
-                    }
+                    GameState::Play if windows && store == PlayState::Signed => (
+                        "Подписи игры и магазина подтверждены. Игра установлена через Google Play.",
+                        true,
+                    ),
                     GameState::Play => (
                         "Игра установлена. Настройте окно Waydroid в разделе Google Play.",
                         false,
                     ),
                     GameState::Unverified => (
-                        "Источник установки игры неизвестен. Откройте Brawl Stars в Google Play и нажмите «Играть».",
+                        "Источник установки не подтверждён. Проверьте игру в официальном Google Play.",
+                        false,
+                    ),
+                    GameState::UnknownSigner => (
+                        "Не удалось подтвердить подпись Brawl Stars. Запуск недоступен.",
                         false,
                     ),
                     GameState::OtherInstaller => (
@@ -147,9 +154,10 @@ fn waydroid_status(availability: runtime::Availability) -> Status {
                 game: message.into(),
                 launch_label: ready.then_some("Запустить Brawl Stars"),
                 store: match (store, windows) {
-                    (true, true) => Store::Open,
-                    (true, false) => Store::EnableWindows,
-                    (false, _) => Store::Unavailable,
+                    (PlayState::Missing, _) => Store::Unavailable,
+                    (_, false) => Store::EnableWindows,
+                    (PlayState::LauncherOnly, true) => Store::CheckOnOpen,
+                    (PlayState::Signed, true) => Store::Open,
                 },
             }
         }
@@ -203,12 +211,18 @@ pub fn local_store() -> Result<&'static str, String> {
 #[cfg(target_os = "linux")]
 fn open_pc_store(enable_windows: bool) -> Result<&'static str, String> {
     match runtime::open_store(enable_windows)? {
+        runtime::PlayOpen::SignIn => {
+            Ok("Google Play открыл экран входа. Доступность Brawl Stars пока неизвестна.")
+        }
         runtime::PlayOpen::Listing => {
             Ok("Запрос на открытие карточки Brawl Stars передан Google Play.")
         }
         runtime::PlayOpen::Store => {
             Ok("Запрос на открытие Google Play передан. В магазине найдите Brawl Stars.")
         }
+        runtime::PlayOpen::LauncherOnly => Ok(
+            "Запрос передан Waydroid. Подпись магазина не проверена. В магазине найдите Brawl Stars только если доверяете его источнику.",
+        ),
         runtime::PlayOpen::NeedsWindows => Err(
             "Настройте окно Waydroid в TapShift или командой tapshift store --enable-windows."
                 .into(),
@@ -218,7 +232,7 @@ fn open_pc_store(enable_windows: bool) -> Result<&'static str, String> {
 
 #[cfg(target_os = "linux")]
 pub fn prepare_pc() -> Result<&'static str, String> {
-    runtime::open_setup().map(|()| "Android загрузился. Google Play найден.")
+    runtime::open_setup().map(|()| "Android загрузился. Найдена точка запуска магазина.")
 }
 
 #[cfg(target_os = "linux")]
@@ -233,14 +247,14 @@ pub fn open_web() -> Result<(), String> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use runtime::{Availability, GameState};
+    use runtime::{Availability, GameState, PlayState};
 
     #[test]
     fn offers_a_checked_game_launch_when_android_is_inactive() {
         for availability in [Availability::Stopped, Availability::Frozen] {
             let status = waydroid_status(availability);
             assert_eq!(status.launch_label, Some("Проверить и запустить"));
-            assert!(matches!(status.store, Store::Open));
+            assert!(matches!(status.store, Store::CheckOnOpen));
         }
         assert!(
             waydroid_status(Availability::Uninitialized)
@@ -251,10 +265,11 @@ mod tests {
             GameState::Missing,
             GameState::OtherInstaller,
             GameState::Unverified,
+            GameState::UnknownSigner,
         ] {
             assert!(
                 waydroid_status(Availability::Running {
-                    store: true,
+                    store: PlayState::Signed,
                     game,
                     windows: true,
                 })
@@ -262,5 +277,25 @@ mod tests {
                 .is_none()
             );
         }
+    }
+
+    #[test]
+    fn only_a_signed_store_is_offered_directly_from_the_game_page() {
+        let status = |store| {
+            waydroid_status(Availability::Running {
+                store,
+                game: GameState::Missing,
+                windows: true,
+            })
+        };
+        assert!(matches!(
+            status(PlayState::LauncherOnly).store,
+            Store::CheckOnOpen
+        ));
+        assert!(matches!(status(PlayState::Signed).store, Store::Open));
+        assert!(matches!(
+            status(PlayState::Missing).store,
+            Store::Unavailable
+        ));
     }
 }

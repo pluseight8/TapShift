@@ -42,12 +42,17 @@ mod linux {
 
     const CLOCK: &str = "com.android.deskclock";
     const STORE: &str = "com.android.vending";
+    // The Play Store's SHA-256 signing certificate, published for this exact
+    // package at https://play.google.com/.well-known/assetlinks.json.
+    const PLAY_SIGNER: &str = "F0:FD:6C:5B:41:0F:25:CB:25:C3:B5:33:46:C8:97:2F:AE:30:F8:EE:74:11:DF:91:04:80:AD:6B:2D:60:DB:83";
+    // com.supercell.brawlstars in https://link.brawlstars.com/.well-known/assetlinks.json.
+    const BRAWL_SIGNER: &str = "73:1A:29:E8:0B:7C:A8:9C:7E:9B:39:D3:81:82:1E:E8:DC:CD:1B:04:56:78:2F:78:86:50:94:5E:7D:60:D8:D3";
     const ARM64_PROBE: &str = "io.github.pluseight8.tapshiftarm64/.Arm64Probe";
     const LAUNCHER_INTENT: &str =
         "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER";
     // Keep task history off the ADB socket. Android 11 and 13 name the resumed record differently.
     const RESUMED_ACTIVITIES: &str = "dumpsys activity activities | grep -E \
-        '^[[:space:]]*(topResumedActivity=|mResumedActivity[:=])[[:space:]]*ActivityRecord[{]'";
+        '^[[:space:]]*(topResumedActivity=|mResumedActivity[:=])[[:space:]]*(ActivityRecord[{]|null)'";
     const READY_TIMEOUT: Duration = Duration::from_secs(90);
     const INSPECT_TIMEOUT: Duration = Duration::from_secs(12);
     const SOURCE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -58,6 +63,14 @@ mod linux {
         Play,
         OtherInstaller,
         Unverified,
+        UnknownSigner,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PlayState {
+        Missing,
+        LauncherOnly,
+        Signed,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +79,7 @@ mod linux {
         Stopped,
         Frozen,
         Running {
-            store: bool,
+            store: PlayState,
             game: GameState,
             windows: bool,
         },
@@ -74,7 +87,9 @@ mod linux {
 
     pub enum PlayOpen {
         Store,
+        LauncherOnly,
         Listing,
+        SignIn,
         NeedsWindows,
     }
 
@@ -111,9 +126,10 @@ mod linux {
             deadline: Instant,
         ) -> Result<Option<Self>, String> {
             let deadline = deadline.min(Instant::now() + SOURCE_TIMEOUT);
-            let Some(transport) =
-                serial.and_then(|serial| adb::connected_transport(serial, deadline))
-            else {
+            let Some(serial) = serial else {
+                return Ok(None);
+            };
+            let Some(transport) = adb::connected_transport(serial, deadline)? else {
                 return Ok(None);
             };
             let id = adb::active_user(&transport, deadline)
@@ -142,17 +158,66 @@ mod linux {
             Ok(())
         }
 
-        fn launcher(&self, package: &str, deadline: Instant) -> Result<Option<String>, String> {
-            // Launcher activities need not declare CATEGORY_DEFAULT. Resolve
-            // with Package Manager, then start the exact scoped component.
+        fn resolve(
+            &self,
+            package: &str,
+            intent: &str,
+            deadline: Instant,
+        ) -> Result<Option<String>, String> {
             let command = format!(
-                "cmd package resolve-activity --brief --user {} {LAUNCHER_INTENT} -p {package}",
+                "cmd package resolve-activity --brief --user {} {intent} -p {package}",
                 self.id
             );
             let deadline = deadline.min(Instant::now() + SOURCE_TIMEOUT);
             let output = adb::shell(&self.transport, &command, deadline)
                 .map_err(|error| format!("Не удалось найти активность {package}. {error}"))?;
             Ok(launcher_component(&output, package).map(str::to_owned))
+        }
+
+        fn launcher(&self, package: &str, deadline: Instant) -> Result<Option<String>, String> {
+            // Launcher activities need not declare CATEGORY_DEFAULT.
+            self.resolve(package, LAUNCHER_INTENT, deadline)
+        }
+
+        fn signed_by(
+            &self,
+            package: &str,
+            signer: &str,
+            deadline: Instant,
+        ) -> Result<bool, String> {
+            // Signing keys are package-wide. Omitting --user avoids fetching
+            // per-user link preferences. This is a read, not a verification request.
+            let links = adb::shell(
+                &self.transport,
+                &format!("pm get-app-links {package}"),
+                deadline.min(Instant::now() + SOURCE_TIMEOUT),
+            )
+            .map_err(|_| format!("Не удалось запросить сертификат {package} у Android."))?;
+            Ok(signer_matches(&links, package, signer))
+        }
+
+        fn check_store(&self, deadline: Instant) -> Result<bool, String> {
+            if self.package(STORE, deadline)?.is_none() {
+                return Ok(false);
+            }
+            if !self.signed_by(STORE, PLAY_SIGNER, deadline)? {
+                return Err("Не удалось подтвердить подпись Google Play. Проверьте происхождение магазина перед входом в аккаунт.".into());
+            }
+            Ok(self.launcher(STORE, deadline)?.is_some())
+        }
+
+        fn check_game(&self, deadline: Instant) -> Result<GameState, String> {
+            let Some(game) = self.package(BRAWL_STARS.package, deadline)? else {
+                return Ok(GameState::Missing);
+            };
+            Ok(match game.installer.as_deref() {
+                None => GameState::Unverified,
+                Some(STORE) if self.signed_by(BRAWL_STARS.package, BRAWL_SIGNER, deadline)? => {
+                    GameState::Play
+                }
+                Some(STORE) => GameState::UnknownSigner,
+                Some(_) => GameState::OtherInstaller,
+            })
         }
 
         fn start_activity(
@@ -163,6 +228,12 @@ mod linux {
             deadline: Instant,
         ) -> Result<bool, String> {
             let intent = if let Some(link) = listing {
+                let view = format!(
+                    "-a android.intent.action.VIEW -c android.intent.category.DEFAULT -d '{link}'"
+                );
+                if self.resolve(package, &view, deadline)?.is_none() {
+                    return Ok(false);
+                }
                 format!("-a android.intent.action.VIEW -d '{link}' -p {package}")
             } else {
                 let Some(component) = self.launcher(package, deadline)? else {
@@ -180,17 +251,42 @@ mod linux {
             Ok(activity_started(&output, package))
         }
 
-        fn wait_for_activity(&self, package: &str, deadline: Instant) -> Result<(), String> {
+        fn wait_for_activity(&self, package: &str, deadline: Instant) -> Result<String, String> {
             while Instant::now() < deadline {
                 let dump = adb::shell(&self.transport, RESUMED_ACTIVITIES, deadline).map_err(|error| {
                     format!("Запрос запуска передан. Не удалось проверить активность Android: {error}")
                 })?;
-                if adb::resumed(&dump, self.id, package) {
-                    return self.require_current(deadline);
+                if let Some(activity) = adb::resumed_activity(&dump, self.id, package) {
+                    self.require_current(deadline)?;
+                    return Ok(activity.to_owned());
                 }
                 pause(deadline);
             }
             Err(format!("Android не подтвердил активность {package}."))
+        }
+
+        fn confirm_play(&self, request: PlayOpen, deadline: Instant) -> Result<PlayOpen, String> {
+            // A cold start can transition through several Play activities even
+            // after am start -W returns. Sample until the same destination is
+            // resumed twice. This is only done for the store, never the game.
+            let deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+            let mut last = None;
+            loop {
+                let activity = self.wait_for_activity(STORE, deadline)?;
+                if activity
+                    == "com.google.android.finsky.unauthenticated.activity.UnauthenticatedMainActivity"
+                {
+                    return Ok(PlayOpen::SignIn);
+                }
+                if last.as_ref() == Some(&activity)
+                    && activity
+                        != "com.google.android.finsky.activities.MarketDeepLinkHandlerActivity"
+                {
+                    return Ok(request);
+                }
+                last = Some(activity);
+                pause(deadline);
+            }
         }
     }
 
@@ -267,13 +363,56 @@ mod linux {
             .any(|value| value.trim() == package)
     }
 
-    fn game_state(present: bool, installer: Option<&str>) -> GameState {
-        match (present, installer) {
-            (false, _) => GameState::Missing,
-            (true, Some(STORE)) => GameState::Play,
-            (true, Some(_)) => GameState::OtherInstaller,
-            (true, None) => GameState::Unverified,
+    fn listed_launcher(apps: &str, package: &str) -> bool {
+        let mut selected = false;
+        let mut categories = false;
+        for line in apps.lines() {
+            if let Some(name) = line.strip_prefix("packageName:") {
+                selected = name.trim() == package;
+                categories = false;
+            } else if selected && line.trim_end() == "categories:" {
+                categories = true;
+            } else if categories && line.starts_with('\t') {
+                if line.trim() == "android.intent.category.LAUNCHER" {
+                    return true;
+                }
+            } else {
+                selected = false;
+                categories = false;
+            }
         }
+        false
+    }
+
+    fn signer_matches(output: &str, package: &str, expected: &str) -> bool {
+        let mut lines = output
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty());
+        if lines.next().and_then(|line| line.strip_suffix(':')) != Some(package) {
+            return false;
+        }
+        let mut verified = false;
+        for line in lines {
+            if let Some(value) = line.strip_prefix("Signatures:") {
+                let signer = value
+                    .trim()
+                    .strip_prefix('[')
+                    .and_then(|v| v.strip_suffix(']'));
+                if verified || !signer.is_some_and(|v| v.eq_ignore_ascii_case(expected)) {
+                    return false;
+                }
+                verified = true;
+            } else if line.ends_with(':')
+                && !matches!(
+                    line,
+                    "Domain verification state:" | "Invalid autoVerify domains:"
+                )
+            {
+                return false;
+            }
+        }
+        verified
     }
 
     fn store_available(
@@ -282,8 +421,8 @@ mod linux {
         deadline: Instant,
     ) -> Result<bool, String> {
         match user {
-            Some(user) => Ok(user.package(STORE, deadline)?.is_some()),
-            None => Ok(listed(apps, STORE)),
+            Some(user) => user.check_store(deadline),
+            None => Ok(listed_launcher(apps, STORE)),
         }
     }
 
@@ -293,18 +432,22 @@ mod linux {
         deadline: Instant,
     ) -> Result<Availability, String> {
         let user = AndroidUser::from_existing_transport(serial, deadline)?;
-        let store = store_available(apps, user.as_ref(), deadline)?;
-        let windows = store && WindowSetup::inspect(deadline)?.is_ready();
+        let store = if !store_available(apps, user.as_ref(), deadline)? {
+            PlayState::Missing
+        } else if user.is_some() {
+            PlayState::Signed
+        } else {
+            PlayState::LauncherOnly
+        };
+        let windows = store != PlayState::Missing && WindowSetup::inspect(deadline)?.is_ready();
         let game = match user {
-            Some(user) => {
-                let package = user.package(BRAWL_STARS.package, deadline)?;
+            Some(user) if store == PlayState::Signed => {
+                let game = user.check_game(deadline)?;
                 user.require_current(deadline)?;
-                game_state(
-                    package.is_some(),
-                    package.as_ref().and_then(|p| p.installer.as_deref()),
-                )
+                game
             }
-            None => game_state(listed(apps, BRAWL_STARS.package), None),
+            _ if listed(apps, BRAWL_STARS.package) => GameState::Unverified,
+            _ => GameState::Missing,
         };
         Ok(Availability::Running {
             store,
@@ -369,19 +512,21 @@ mod linux {
         let _ = write!(
             report,
             "\nAndroid загрузился\nGoogle Play: {}\nBrawl Stars: {}",
-            if store {
-                "пакет найден"
-            } else {
-                "пакет отсутствует"
+            match store {
+                PlayState::Signed => "подпись совпала с сертификатом Google",
+                PlayState::LauncherOnly => "найден com.android.vending, подпись не проверена",
+                PlayState::Missing => "нет доступного приложения",
             },
             match game {
                 GameState::Missing => "пакет отсутствует",
-                GameState::Play => "установщик Google Play",
+                GameState::Play =>
+                    "установщик Google Play, подпись совпала с сертификатом Supercell",
+                GameState::UnknownSigner => "подпись игры не подтверждена",
                 GameState::OtherInstaller => "другой установщик",
                 GameState::Unverified => "установщик неизвестен",
             },
         );
-        if store {
+        if store != PlayState::Missing {
             let _ = write!(
                 report,
                 "\nОкно Waydroid: {}",
@@ -431,7 +576,7 @@ mod linux {
         }
         let transport = serial
             .as_deref()
-            .and_then(|serial| adb::connected_transport(serial, deadline));
+            .and_then(|serial| adb::connected_transport(serial, deadline).ok().flatten());
         if game != GameState::Missing
             && let Some(transport) = &transport
         {
@@ -679,9 +824,7 @@ mod linux {
             return Ok(false);
         }
         if let Some(user) = user {
-            let launchable = user.launcher(STORE, deadline)?.is_some();
             user.require_current(deadline)?;
-            return Ok(launchable);
         }
         Ok(true)
     }
@@ -690,10 +833,12 @@ mod linux {
         let (deadline, _lock) = action()?;
         let apps = ready_apps(deadline)?;
         let user = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline)?;
-        Ok(if ready_store(&apps, user.as_ref(), deadline)? {
-            "Android загрузился. Google Play найден."
-        } else {
+        Ok(if !ready_store(&apps, user.as_ref(), deadline)? {
             "Android загрузился. В этой среде нет запускаемого Google Play."
+        } else if user.is_some() {
+            "Android загрузился. Подпись Google Play подтверждена."
+        } else {
+            "Android загрузился. Найден com.android.vending. Подпись магазина не проверена."
         }
         .into())
     }
@@ -809,15 +954,16 @@ mod linux {
         let serial = apps.serial.as_deref();
         if let Some(user) = user {
             if user.start_activity(STORE, Some(&BRAWL_STARS.market_url()), serial, deadline)? {
-                return Ok(PlayOpen::Listing);
+                return user.confirm_play(PlayOpen::Listing, deadline);
             }
             if !user.start_activity(STORE, None, serial, deadline)? {
                 return Err("Android не подтвердил открытие Google Play.".into());
             }
+            user.confirm_play(PlayOpen::Store, deadline)
         } else {
             launch_package(STORE, serial, deadline)?;
+            Ok(PlayOpen::LauncherOnly)
         }
-        Ok(PlayOpen::Store)
     }
 
     fn verified_game_user(
@@ -836,18 +982,20 @@ mod linux {
                 missing
             }.into());
         };
-        let game = user
-            .package(BRAWL_STARS.package, deadline)?
-            .ok_or(missing)?;
-        let installer = game.installer.as_deref().ok_or(
-            "TapShift не смог подтвердить источник установки. Откройте Brawl Stars в Google Play.",
-        )?;
-        if installer != STORE {
-            return Err(
-                "Android указал другого установщика Brawl Stars. Откройте Google Play.".into(),
-            );
+        match user.check_game(deadline)? {
+            GameState::Play => Ok(user),
+            GameState::Missing => Err(missing.into()),
+            GameState::Unverified => Err(
+                "TapShift не смог подтвердить источник установки. Проверьте игру в Google Play."
+                    .into(),
+            ),
+            GameState::OtherInstaller => {
+                Err("Android указал другого установщика Brawl Stars. Откройте Google Play.".into())
+            }
+            GameState::UnknownSigner => {
+                Err("Не удалось подтвердить подпись Brawl Stars. Запуск отменён.".into())
+            }
         }
-        Ok(user)
     }
 
     pub fn launch_game() -> Result<(), String> {
@@ -872,7 +1020,8 @@ mod linux {
         user.wait_for_activity(
             BRAWL_STARS.package,
             deadline.min(Instant::now() + Duration::from_secs(15)),
-        )
+        )?;
+        Ok(())
     }
 
     fn vanilla_channel(ota: &str) -> bool {
@@ -961,25 +1110,74 @@ mod linux {
         }
 
         #[test]
-        fn uses_exact_launchable_packages_and_reports_provenance_separately() {
+        fn signature_is_scoped_to_the_exact_package_and_single_public_certificate() {
+            let reply = format!(
+                "  com.android.vending:\r\n    ID: example\r\n    Signatures: [{PLAY_SIGNER}]\r\n    Domain verification state:\r\n      play.google.com: system_configured\r\n"
+            );
+            let play_signer_matches = |text: &str| signer_matches(text, STORE, PLAY_SIGNER);
+            assert!(play_signer_matches(&reply));
+            assert!(play_signer_matches(&reply.replace(
+                "Domain verification state:",
+                "Invalid autoVerify domains:\n      bad_host\n    Domain verification state:"
+            )));
+            let game = reply
+                .replace(STORE, BRAWL_STARS.package)
+                .replace(PLAY_SIGNER, BRAWL_SIGNER);
+            assert!(signer_matches(&game, BRAWL_STARS.package, BRAWL_SIGNER));
+            assert!(!signer_matches(&game, BRAWL_STARS.package, PLAY_SIGNER));
+            assert!(!signer_matches(&game, STORE, BRAWL_SIGNER));
+            assert!(play_signer_matches(
+                &reply.replace(PLAY_SIGNER, &PLAY_SIGNER.to_ascii_lowercase())
+            ));
+            for wrong in [
+                String::new(),
+                "  com.android.vending:\n".into(),
+                "Unknown command: get-app-links".into(),
+                reply.replace(STORE, "com.android.vending.other"),
+                reply.replace("F0:FD:", "11:FD:"),
+                reply.replace(PLAY_SIGNER, &format!("{PLAY_SIGNER}, {PLAY_SIGNER}")),
+                reply.replace("Signatures:", "unrelated.package:\nSignatures:"),
+                format!("{reply}Signatures: [{PLAY_SIGNER}]"),
+                format!("{reply}{reply}"),
+            ] {
+                assert!(!play_signer_matches(&wrong), "{wrong:?}");
+            }
+        }
+
+        #[test]
+        fn waydroid_launcher_category_must_belong_to_the_store() {
+            let store =
+                "Name: Google Play Store\r\npackageName: com.android.vending\r\ncategories:\r\n";
+            let launcher = "\tandroid.intent.category.LAUNCHER\r\n";
+            assert!(listed_launcher(
+                &format!("{store}\tandroid.intent.category.DEFAULT\n{launcher}"),
+                STORE
+            ));
+            assert!(!listed_launcher(
+                &format!(
+                    "{store}\tandroid.intent.category.INFO\npackageName: other\ncategories:\n{launcher}"
+                ),
+                STORE
+            ));
+            assert!(!listed_launcher(
+                &format!("{store}\tandroid.intent.category.LAUNCHER.extra"),
+                STORE
+            ));
+        }
+
+        #[test]
+        fn package_listing_uses_exact_names() {
             let list = "Name: Brawl Stars\npackageName: com.supercell.brawlstars.extra\npackageName: com.android.vending\ncategories:";
             assert!(!listed(list, BRAWL_STARS.package));
             assert!(listed(list, STORE));
-            assert_eq!(game_state(true, None), GameState::Unverified);
-            assert_eq!(game_state(true, Some(STORE)), GameState::Play);
-            assert_eq!(
-                game_state(true, Some("com.android.shell")),
-                GameState::OtherInstaller
-            );
-            assert_eq!(game_state(false, Some(STORE)), GameState::Missing);
         }
     }
 }
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    Availability, GameState, PlayOpen, availability, check_arm64, launch_game, open_setup,
-    open_store, report, run_probe, start_pc,
+    Availability, GameState, PlayOpen, PlayState, availability, check_arm64, launch_game,
+    open_setup, open_store, report, run_probe, start_pc,
 };
 
 #[cfg(windows)]
