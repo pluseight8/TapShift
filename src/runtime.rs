@@ -39,7 +39,10 @@ mod linux {
         env,
         fs::File,
         net::Ipv4Addr,
-        sync::atomic::{AtomicU8, Ordering},
+        sync::{
+            OnceLock,
+            atomic::{AtomicU8, Ordering},
+        },
         time::{Duration, Instant},
     };
 
@@ -1334,26 +1337,59 @@ mod linux {
         }
     }
 
+    type PromptHandler = Box<dyn FnOnce(&str) + Send>;
+
     // The GUI may cancel a pending authorization, but cannot take back an
     // activity start. Only one of these two transitions may win the race.
     #[derive(Default)]
-    pub struct Verification(AtomicU8);
+    pub struct Verification {
+        state: AtomicU8,
+        fingerprint: OnceLock<String>,
+        on_prompt: std::sync::Mutex<Option<PromptHandler>>,
+    }
 
     impl Verification {
         const PENDING: u8 = 0;
         const CANCELLED: u8 = 1;
         const DISPATCHED: u8 = 2;
 
+        pub fn with_prompt(handler: impl FnOnce(&str) + Send + 'static) -> Self {
+            Self {
+                on_prompt: std::sync::Mutex::new(Some(Box::new(handler))),
+                ..Self::default()
+            }
+        }
+
+        fn announce(&self, fingerprint: String) -> Result<(), String> {
+            self.check()?;
+            self.fingerprint
+                .set(fingerprint)
+                .map_err(|_| "Проверка ADB уже начата.")?;
+            let notify = self
+                .on_prompt
+                .lock()
+                .map_err(|_| "Проверка ADB прервана.")?
+                .take();
+            if let Some(handler) = notify {
+                handler(self.fingerprint.get().expect("public fingerprint was set"));
+            }
+            self.check()
+        }
+
+        pub fn fingerprint(&self) -> Option<&str> {
+            self.fingerprint.get().map(String::as_str)
+        }
+
         pub fn pending(&self) -> bool {
-            self.0.load(Ordering::Relaxed) == Self::PENDING
+            self.state.load(Ordering::Relaxed) == Self::PENDING
         }
 
         pub fn cancelled(&self) -> bool {
-            self.0.load(Ordering::Relaxed) == Self::CANCELLED
+            self.state.load(Ordering::Relaxed) == Self::CANCELLED
         }
 
         pub fn cancel(&self) {
-            let _ = self.0.compare_exchange(
+            let _ = self.state.compare_exchange(
                 Self::PENDING,
                 Self::CANCELLED,
                 Ordering::Relaxed,
@@ -1362,7 +1398,7 @@ mod linux {
         }
 
         fn dispatch(&self) -> Result<(), String> {
-            self.0
+            self.state
                 .compare_exchange(
                     Self::PENDING,
                     Self::DISPATCHED,
@@ -1441,9 +1477,9 @@ mod linux {
         let deadline = Instant::now() + READY_TIMEOUT;
         let result = (|| {
             let (server, transport) =
-                adb::private::Server::connect(&serial, deadline, check, || {
+                adb::private::Server::connect(&serial, deadline, check, |fingerprint| {
                     require_instance(&owner, &serial, deadline)?;
-                    check()?;
+                    request.announce(fingerprint)?;
                     run(
                         "waydroid",
                         &["prop", "set", "waydroid.active_apps", prompt],
@@ -1516,6 +1552,19 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_prompt_belongs_to_a_single_pending_request() {
+            let request = Verification::with_prompt(|fingerprint| assert_eq!(fingerprint, "A"));
+            assert_eq!(request.fingerprint(), None);
+            request.announce("A".into()).unwrap();
+            assert!(request.announce("B".into()).is_err());
+            assert_eq!(request.fingerprint(), Some("A"));
+            let next = Verification::default();
+            next.cancel();
+            assert!(next.announce("C".into()).is_err());
+            assert!(next.fingerprint().is_none());
+        }
 
         #[test]
         fn cancelled_connection_never_starts_waydroid() {

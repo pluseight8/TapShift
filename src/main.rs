@@ -61,10 +61,12 @@ fn main() -> ExitCode {
         [store, flag] if store == "store" && flag == "--verify" => {
             // A CLI invocation owns its temporary connection only until the
             // foreground activity has been confirmed. Never open unverified Play.
-            eprintln!(
-                "Если Waydroid запросит отладку ADB, разрешите её один раз. Оставьте «Всегда разрешать» выключенным."
-            );
-            runtime::connect_play(false, &runtime::Verification::default())
+            let request = runtime::Verification::with_prompt(|fingerprint| {
+                eprintln!(
+                    "Отпечаток ADB для этой проверки\n{fingerprint}\nРазрешите отладку только при совпадении. Оставьте «Всегда разрешать» выключенным."
+                );
+            });
+            runtime::connect_play(false, &request)
                 .and_then(|(_, opened)| desktop::linked_store_message(opened))
                 .map(str::to_owned)
         }

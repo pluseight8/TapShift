@@ -1,6 +1,7 @@
 //! A single user-initiated connection for the Waydroid session on this PC.
 use super::{Transport, query, transport_id};
 use crate::runtime::{command::run, lifecycle::runtime_dir};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
@@ -146,6 +147,34 @@ fn supervise(child: &mut Child, socket: &Path) -> Result<(), String> {
 
 pub(in crate::runtime) struct Server(Child);
 
+// Match the Android 13 ADB permission dialog (AdbDebuggingManager.getFingerprints).
+// This is only a display value. Android decides whether to authorize the
+// connection and the package signing certificates are checked with SHA-256.
+fn dialog_fingerprint(public_key: &[u8]) -> Option<String> {
+    let encoded = public_key.split(|b| b.is_ascii_whitespace()).next()?;
+    let bytes = STANDARD.decode(encoded).ok()?;
+    if bytes.len() != 524 {
+        return None;
+    }
+    let hash = md5::Md5::digest(bytes);
+    Some(
+        hash.iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(":"),
+    )
+}
+
+fn temporary_fingerprint(socket: &Path) -> Option<String> {
+    // Only the fresh server's public file. Never consult the host SDK or HOME.
+    let path = socket.parent()?.join(".android/adbkey.pub");
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    dialog_fingerprint(&fs::read(path).ok()?)
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         drop(self.0.stdin.take());
@@ -188,12 +217,14 @@ impl Server {
         serial: &str,
         deadline: Instant,
         check: impl Fn() -> Result<(), String>,
-        show_prompt: impl FnOnce() -> Result<(), String>,
+        show_prompt: impl FnOnce(String) -> Result<(), String>,
     ) -> Result<(Self, Transport), String> {
         let (server, path) = Self::spawn()?;
         check()?;
         require_bridge(serial, deadline)?;
-        show_prompt()?;
+        let fingerprint = temporary_fingerprint(&path)
+            .ok_or("Не удалось определить отпечаток временного ключа ADB. Подключение отменено.")?;
+        show_prompt(fingerprint)?;
         check()?;
         // connect can report failure while the ordinary confirmation is
         // pending. Only the server inventory can establish authorization.
@@ -225,7 +256,7 @@ impl Server {
             pending |= list.split_whitespace().nth(1) == Some("unauthorized");
             thread::sleep(Duration::from_millis(250));
         }
-        Err("Android не подтвердил разовое подключение за минуту. Проверка отменена.".into())
+        Err("Android не подтвердил подключение за минуту. Если запрос остался на экране, нажмите в нём «Отмена» перед повторной проверкой.".into())
     }
 }
 
@@ -254,6 +285,26 @@ fn authorized<'a>(
 mod tests {
     use super::*;
     const SERIAL: &str = "192.168.240.112:5555";
+
+    #[test]
+    fn adb_dialog_uses_only_the_new_public_key_without_its_comment() {
+        let data = (0..524).map(|i| i as u8).collect::<Vec<_>>();
+        let encoded = STANDARD.encode(data);
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("server.sock");
+        let android = dir.path().join(".android");
+        fs::create_dir(&android).unwrap();
+        assert!(temporary_fingerprint(&socket).is_none());
+        for suffix in ["", " test@lab\n"] {
+            fs::write(android.join("adbkey.pub"), format!("{encoded}{suffix}")).unwrap();
+            assert_eq!(
+                temporary_fingerprint(&socket).as_deref(),
+                Some("D1:FA:AD:19:50:F5:24:BB:39:77:DB:E2:1B:39:25:0A")
+            );
+        }
+        assert!(dialog_fingerprint(b"invalid?").is_none());
+        assert!(dialog_fingerprint(b"YQ==").is_none());
+    }
 
     #[test]
     fn only_a_direct_waydroid_route_can_be_contacted() {

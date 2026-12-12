@@ -1,5 +1,6 @@
 """Run the packaged Waydroid ADB worker without connecting to any device."""
 
+import base64
 import os
 from pathlib import Path
 import select
@@ -25,6 +26,12 @@ def check(image):
                 if not (endpoint.is_socket() and endpoint.parent.parent == runtime
                         and endpoint.parent.stat().st_mode & 0o077 == 0):
                     raise RuntimeError("Expected a private user socket")
+                public = endpoint.parent / ".android" / "adbkey.pub"
+                if public.is_symlink() or not public.is_file() or public.stat().st_size > 4096:
+                    raise RuntimeError("Missing temporary ADB public key")
+                encoded, *_ = public.read_bytes().split()
+                if len(base64.b64decode(encoded, validate=True)) != 524:
+                    raise RuntimeError("Unexpected Android ADB public key format")
                 with socket.socket(socket.AF_UNIX) as client:
                     client.settimeout(3)
                     client.connect(str(endpoint))

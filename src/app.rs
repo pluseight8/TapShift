@@ -245,7 +245,10 @@ impl App {
                 )
             });
         #[cfg(target_os = "linux")]
-        let cancel = Arc::new(Verification::default());
+        let cancel = {
+            let ctx = ctx.clone();
+            Arc::new(Verification::with_prompt(move |_| ctx.request_repaint()))
+        };
         #[cfg(target_os = "linux")]
         let canceled = cancel.clone();
         let task = thread::Builder::new()
@@ -307,7 +310,11 @@ impl App {
         let result = if pending.cancel.cancelled() {
             // The final ADB response and a click can arrive on the same frame.
             drop(result);
-            Err("Разовая проверка отменена.".into())
+            Err(if pending.cancel.fingerprint().is_some() {
+                "Если запрос отладки остался на экране Android, нажмите в нём «Отмена» перед повторной проверкой."
+            } else {
+                "Разовая проверка отменена."
+            }.into())
         } else {
             result
         };
@@ -439,9 +446,7 @@ impl App {
                 })
             }
             #[cfg(target_os = "linux")]
-            (_, Action::ConnectPlay { .. } | Action::CheckGame) => Some(
-                "Если Android запросит разрешение на отладку, подтвердите его в течение минуты. Оставьте «Всегда разрешать» выключенным.",
-            ),
+            (_, Action::ConnectPlay { .. } | Action::CheckGame) => None,
             (Page::Play, action) if action.opens_store() => Some(if slow {
                 "Ждём ответа магазина…"
             } else {
@@ -684,7 +689,13 @@ impl App {
         if task.cancel.cancelled() {
             ui.label("Закрываем подключение…");
         } else if task.cancel.pending() {
-            ui.label("Проверяем установку в Waydroid…");
+            if let Some(fingerprint) = task.cancel.fingerprint() {
+                ui.label("Отпечаток ADB для этой проверки");
+                ui.add(egui::Label::new(RichText::new(fingerprint).monospace()).wrap());
+                ui.label("Разрешите отладку только при совпадении отпечатка. Оставьте «Всегда разрешать» выключенным.");
+            } else {
+                ui.label("Проверяем установку в Waydroid…");
+            }
             if secondary(ui, true, "Отменить проверку") {
                 task.cancel.cancel();
             }
