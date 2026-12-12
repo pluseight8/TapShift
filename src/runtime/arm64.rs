@@ -1041,23 +1041,90 @@ fn activate_verified_profile(
     // Keep the staging directory even if Guesthouse starts and then fails to stop.
     staging.disable_cleanup(true);
     let replacement = staging.path().to_owned();
-    let machine = machine_id(&replacement);
-    let boot = vm(&replacement, host_runtime, &["start", &machine])
-        .and_then(|_| wait_for_boot(&replacement, host_runtime, BOOT_TIMEOUT));
-    let userdata = boot
-        .as_ref()
-        .ok()
-        .filter(|_| preserve_userdata)
-        .map_or(Ok(()), |log| confirm_reused_userdata(log));
+    let result = if import_state(&replacement)? == Some(ImageImport::SecurePending) {
+        // A fresh format can succeed even when the next boot cannot reopen /data.
+        // Keep both boots offline, with the original profile still active.
+        test_profile_boot(&replacement, host_runtime, |log| {
+            secure::check_import(log, None)
+        })
+        .and_then(|id| {
+            test_profile_boot(&replacement, host_runtime, |log| {
+                secure::check_import(log, Some(&id)).map(|_| ())
+            })
+            .map_err(|error| format!("Повторная загрузка Android не прошла проверку. {error}"))
+        })
+    } else {
+        test_profile_boot(&replacement, host_runtime, |log| {
+            if preserve_userdata {
+                confirm_reused_userdata(log)?;
+            }
+            Ok(())
+        })
+    };
+    if let Err(error) = result {
+        // A failed fresh import can occupy several GiB. Never discard an existing
+        // profile, a migration, or a disk that Guesthouse might still be using.
+        if !preserve_userdata
+            && network == Network::Off
+            && matches!(
+                import_state(&replacement),
+                Ok(Some(ImageImport::SecurePending))
+            )
+            && read_profile(root).is_ok_and(|active| active.as_ref() != Some(&replacement))
+            && vm_with_timeout(
+                &replacement,
+                host_runtime,
+                &["status", &machine_id(&replacement)],
+                STATUS_TIMEOUT,
+            )
+            .is_ok_and(|status| stopped_status(&status))
+            && matches!(
+                running_qmp(&profile_runtime(&replacement, host_runtime)),
+                Ok(false)
+            )
+        {
+            staging
+                .close()
+                .map_err(|cleanup| format!("{error}\n{}", storage_error(cleanup)))?;
+            return Err(format!("Новый профиль не активирован. {error}"));
+        }
+        return Err(format!(
+            "Новый профиль не активирован. {}. {error}",
+            replacement.display()
+        ));
+    }
+    if network == Network::Nat {
+        set_network(&replacement, host_runtime, network)?;
+    }
+    match import_state(&replacement)? {
+        Some(ImageImport::Pending) => write_import_state(&replacement, ImageImport::Verified)?,
+        Some(ImageImport::SecurePending) => {
+            write_import_state(&replacement, ImageImport::SecureVerified)?;
+        }
+        _ => {}
+    }
+    activate_when_stopped(root, host_runtime, &replacement)
+}
+
+// Always attempt shutdown, even if the storage check or opening the log fails.
+fn test_profile_boot<T>(
+    replacement: &Path,
+    host_runtime: &Path,
+    check: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    let machine = machine_id(replacement);
+    let boot = vm(replacement, host_runtime, &["start", &machine])
+        .and_then(|_| wait_for_boot(replacement, host_runtime, BOOT_TIMEOUT));
+    let result = boot.as_deref().map_err(Clone::clone).and_then(check);
     let shutdown_log = boot.as_ref().ok().map(|log| {
         let mut file = File::open(log)?;
         file.seek(SeekFrom::End(0))?;
         Ok::<_, io::Error>(file)
     });
     let shutdown = if boot.is_ok() {
-        stop_profile(&replacement, host_runtime)
+        stop_profile(replacement, host_runtime)
     } else {
-        vm(&replacement, host_runtime, &["stop", &machine])
+        vm(replacement, host_runtime, &["stop", &machine])
     };
     let shutdown = shutdown.map_err(|error| {
         let name = replacement
@@ -1073,41 +1140,11 @@ fn activate_verified_profile(
         )
     })?;
     if let Err(error) = boot {
-        // A failed fresh import can occupy several GiB. Never discard an existing
-        // profile, a migration, or a disk that Guesthouse might still be using.
-        if !preserve_userdata
-            && network == Network::Off
-            && matches!(
-                import_state(&replacement),
-                Ok(Some(ImageImport::SecurePending))
-            )
-            && read_profile(root).is_ok_and(|active| active.as_ref() != Some(&replacement))
-            && vm_with_timeout(
-                &replacement,
-                host_runtime,
-                &["status", &machine],
-                STATUS_TIMEOUT,
-            )
-            .is_ok_and(|status| stopped_status(&status))
-            && matches!(
-                running_qmp(&profile_runtime(&replacement, host_runtime)),
-                Ok(false)
-            )
-        {
-            staging
-                .close()
-                .map_err(|cleanup| format!("{error}\n{}", storage_error(cleanup)))?;
-            return Err(format!("Новый профиль не активирован. {error}"));
-        }
-        return Err(format!(
-            "Новый профиль не активирован. {}. {error}\n{shutdown}",
-            replacement.display()
-        ));
+        return Err(format!("{error}\n{shutdown}"));
     }
     if !clean_shutdown(&shutdown, &machine) {
         return Err(format!(
-            "Guesthouse не подтвердил штатное выключение. Новый профиль не активирован. {}.\n{shutdown}",
-            replacement.display()
+            "Guesthouse не подтвердил штатное выключение.\n{shutdown}"
         ));
     }
     let guest_powered_down = shutdown_log
@@ -1115,28 +1152,9 @@ fn activate_verified_profile(
         .and_then(guest_powered_down)
         .map_err(storage_error)?;
     if !guest_powered_down {
-        return Err(format!(
-            "В журнале Android нет подтверждения выключения. Новый профиль не активирован. {}.",
-            replacement.display()
-        ));
+        return Err("В журнале Android нет подтверждения выключения.".into());
     }
-    userdata.map_err(|error| {
-        format!(
-            "Новый профиль не активирован. {}. {error}",
-            replacement.display()
-        )
-    })?;
-    if network == Network::Nat {
-        set_network(&replacement, host_runtime, network)?;
-    }
-    match import_state(&replacement)? {
-        Some(ImageImport::Pending) => write_import_state(&replacement, ImageImport::Verified)?,
-        Some(ImageImport::SecurePending) => {
-            write_import_state(&replacement, ImageImport::SecureVerified)?;
-        }
-        _ => {}
-    }
-    activate_when_stopped(root, host_runtime, &replacement)
+    result
 }
 
 fn started_here(report: &str, machine: &str) -> bool {
@@ -1313,7 +1331,7 @@ fn wait_for_boot(
     let mut reader = BootLog::default();
     loop {
         let ready = if secure {
-            secure::boot_ready(&log, import == Some(ImageImport::SecurePending))
+            secure::boot_ready(&log)
         } else {
             reader.confirmed(&log)
         };

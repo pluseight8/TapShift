@@ -77,9 +77,18 @@ fi
 # No archive paths are extracted into the build directory.
 fstab=system/etc/fstab.virtio
 mkdir -p system/etc
+# Pin the complete Guesthouse fstab before editing it. The logical rows do
+# not cover the separate userdata disk, its encryption keys, cache or persist.
+cpio --quiet -i --to-stdout "$fstab" < vendor.cpio > vendor.fstab
+if ! echo '98b0c4d968d8b24abf51a415b321a05dad2329ea30624d2957dbe17055838a52  vendor.fstab' |
+    sha256sum --strict --check --status; then
+    echo "Unexpected vendor fstab.virtio. Review the guest partition and encryption settings." >&2
+    exit 1
+fi
+
 # Match both filesystem alternatives for every partition. A duplicate,
 # missing or changed row must never leave an unverified fallback.
-cpio --quiet -i --to-stdout "$fstab" < vendor.cpio | awk '
+awk '
     BEGIN {
         split("odm product system system_dlkm system_ext vendor vendor_dlkm", parts)
         for (i in parts) {
@@ -108,7 +117,7 @@ cpio --quiet -i --to-stdout "$fstab" < vendor.cpio | awk '
             exit 1
         }
     }
-' > "$fstab"
+' vendor.fstab > "$fstab"
 
 chmod 644 "$fstab"
 touch -d "@$epoch" "$fstab"

@@ -130,7 +130,7 @@ pub(super) fn stalled_in_firmware(path: &Path) -> bool {
 
 // Guesthouse caps serial.log at 64 MiB. A serial console can include binary bytes.
 // Check a bounded snapshot so an earlier sys.boot_completed can't mask a reboot.
-pub(super) fn boot_ready(path: &Path, first_import: bool) -> io::Result<bool> {
+fn read_console(path: &Path) -> io::Result<Vec<u8>> {
     const LIMIT: u64 = 64 << 20;
     let file = OpenOptions::new()
         .read(true)
@@ -145,21 +145,89 @@ pub(super) fn boot_ready(path: &Path, first_import: bool) -> io::Result<bool> {
     if bytes.len() as u64 > LIMIT {
         return Err(io::Error::other("Превышен размер журнала Guesthouse."));
     }
+    Ok(bytes)
+}
+
+pub(super) fn boot_ready(path: &Path) -> io::Result<bool> {
+    boot_protected(&String::from_utf8_lossy(&read_console(path)?))
+}
+
+pub(super) fn check_import(path: &Path, previous: Option<&str>) -> Result<String, String> {
+    let bytes = read_console(path).map_err(storage_error)?;
     let log = String::from_utf8_lossy(&bytes);
-    let ready = boot_protected(&log)?;
-    if first_import && ready {
-        check_first_boot(&log)?;
+    if !boot_protected(&log).map_err(|error| error.to_string())? {
+        return Err("Не удалось подтвердить текущую загрузку Android.".into());
     }
-    Ok(ready)
+    let boot = log
+        .rsplit_once("] Linux version ")
+        .map_or(log.as_ref(), |(_, tail)| tail);
+    check_graphics_and_format(boot).map_err(|error| error.to_string())?;
+    let (startup, _) = boot
+        .split_once("init: processing action (sys.boot_completed=1)")
+        .ok_or("Android не подтвердил завершение загрузки.")?;
+    for (device, path, fs) in [
+        ("metadata", "/metadata", "ext4"),
+        ("cache", "/cache", "ext4"),
+        ("persist", "/mnt/vendor/persist", "vfat"),
+    ] {
+        let mount = format!(
+            "init: [libfs_mgr] __mount(source=/dev/block/by-name/{device},target={path},type={fs})=0: Success"
+        );
+        if !startup.lines().any(|line| line.ends_with(&mount)) {
+            return Err(format!("Android не подтвердил подключение {path}."));
+        }
+    }
+    let id = userdata_id(startup, previous.is_some())
+        .ok_or("Android не подтвердил подключение зашифрованного диска /data.")?;
+    if previous.is_some_and(|expected| id != expected) {
+        return Err("Файловая система /data изменилась после перезапуска Android.".into());
+    }
+    Ok(id.to_owned())
+}
+
+// Guesthouse creates a blank vdb. The first boot provisions ext4, then vold
+// must reopen that same filesystem on the cold boot. Ignore the transient
+// mount before fsck and any unrelated filesystem UUIDs outside mount_all.
+fn userdata_id(startup: &str, reopen: bool) -> Option<&str> {
+    let mut calls = startup.lines().filter_map(|line| {
+        line.split_once("init: Calling: /system/bin/vdc cryptfs ")
+            .map(|(_, args)| args.trim_end())
+    });
+    let call = calls.next()?;
+    let expected = if reopen {
+        "mountFstab /dev/block/vdb /data false"
+    } else {
+        "encryptFstab /dev/block/vdb /data true ext4 false 0"
+    };
+    if call != expected || calls.next().is_some() {
+        return None;
+    }
+    let (_, after) = startup.split_once(call)?;
+    let (mount, result) = after.split_once("init: Command 'mount_all --late'")?;
+    if !result.lines().next()?.ends_with(" and succeeded") || mount.contains("vdc call failed") {
+        return None;
+    }
+    let (_, checked) = mount.split_once("e2fsck: /dev/block/mapper/userdata: clean,")?;
+    let mut ids = checked.lines().filter_map(|line| {
+        let (_, ext4) = line.split_once("EXT4-fs (dm-")?;
+        let (device, mounted) = ext4.split_once("): mounted filesystem ")?;
+        device.parse::<u32>().ok()?;
+        let (id, _) = mounted.split_once(" r/w ")?;
+        Some(id)
+    });
+    let id = ids.next()?;
+    let valid = id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        });
+    (valid && ids.next().is_none() && !checked.contains("unmounting filesystem")).then_some(id)
 }
 
 // Android can report sys.boot_completed even after a failed filesystem
 // format or SurfaceFlinger crash. Never promote that guest over a working one.
 // Existing profiles keep Android's normal service recovery behavior.
-fn check_first_boot(log: &str) -> io::Result<()> {
-    let boot = log
-        .rsplit_once("] Linux version ")
-        .map_or(log, |(_, tail)| tail);
+fn check_graphics_and_format(boot: &str) -> io::Result<()> {
     let mut started = false;
     for line in boot.lines() {
         if line.contains("init: [libfs_mgr] fs_mgr_mount_all(): Format failed.") {
@@ -291,6 +359,9 @@ mod tests {
     use super::*;
     const COMPLETE: &str =
         "init: processing action (sys.boot_completed=1) from (/system/etc/init/hw/init.rc:1)";
+    const CREATE: &str = "encryptFstab /dev/block/vdb /data true ext4 false 0";
+    const REOPEN: &str = "mountFstab /dev/block/vdb /data false";
+    const UUID: &str = "01234567-89ab-cdef-0123-456789abcdef";
 
     fn valid_boot() -> String {
         let mut log =
@@ -308,7 +379,17 @@ mod tests {
                 index + PARTITIONS.len()
             ));
         }
-        log.push_str(COMPLETE);
+        log.push_str(&format!(
+            "init: [libfs_mgr] __mount(source=/dev/block/by-name/metadata,target=/metadata,type=ext4)=0: Success\r\n\
+             init: [libfs_mgr] __mount(source=/dev/block/by-name/persist,target=/mnt/vendor/persist,type=vfat)=0: Success\r\n\
+             init: [libfs_mgr] __mount(source=/dev/block/by-name/cache,target=/cache,type=ext4)=0: Success\r\n\
+             init: Calling: /system/bin/vdc cryptfs {CREATE}  \r\n\
+             EXT4-fs (dm-64): mounted filesystem {UUID} r/w with ordered data mode.\r\n\
+             EXT4-fs (dm-64): unmounting filesystem {UUID}.\r\n\
+             e2fsck: /dev/block/mapper/userdata: clean, 12/1048576 files\r\n\
+             EXT4-fs (dm-64): mounted filesystem {UUID} r/w with ordered data mode.\r\n\
+             init: Command 'mount_all --late' action=late-fs took 110ms and succeeded\r\n{COMPLETE}"
+        ));
         log
     }
 
@@ -361,7 +442,7 @@ mod tests {
         let mut serial = tempfile::NamedTempFile::new().unwrap();
         serial.write_all(b"\xff\xfe\n").unwrap();
         serial.write_all(valid_boot().as_bytes()).unwrap();
-        assert!(boot_ready(serial.path(), false).unwrap());
+        assert!(boot_ready(serial.path()).unwrap());
     }
 
     #[test]
@@ -375,9 +456,9 @@ mod tests {
         );
         let serial = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(serial.path(), log).unwrap();
-        assert!(boot_ready(serial.path(), false).unwrap());
-        let error = boot_ready(serial.path(), true).unwrap_err();
-        assert!(error.to_string().contains("отформатировать"));
+        assert!(boot_ready(serial.path()).unwrap());
+        let error = check_import(serial.path(), None).unwrap_err();
+        assert!(error.contains("отформатировать"));
     }
 
     #[test]
@@ -395,10 +476,53 @@ mod tests {
             log.replace(START, &format!("{START}{START}")),
         ] {
             std::fs::write(serial.path(), bad).unwrap();
-            assert!(boot_ready(serial.path(), true).is_err());
-            assert!(boot_ready(serial.path(), false).unwrap());
+            assert!(check_import(serial.path(), None).is_err());
+            assert!(boot_ready(serial.path()).unwrap());
         }
         std::fs::write(serial.path(), format!("{CRASH}{log}")).unwrap();
-        assert!(boot_ready(serial.path(), true).unwrap());
+        assert!(check_import(serial.path(), None).is_ok());
+    }
+
+    #[test]
+    fn import_requires_reopening_the_same_encrypted_filesystem_after_a_cold_boot() {
+        let serial = tempfile::NamedTempFile::new().unwrap();
+        let first = valid_boot().replace(
+            COMPLETE,
+            &format!("init: ... started service 'surfaceflinger' has pid 671\r\n{COMPLETE}"),
+        );
+        let next = first.replace(CREATE, REOPEN);
+        let check = |log: &str, previous| {
+            std::fs::write(serial.path(), log).unwrap();
+            check_import(serial.path(), previous)
+        };
+        let id = check(&first, None).unwrap();
+        assert_eq!(id, UUID);
+        assert_eq!(check(&next, Some(&id)).unwrap(), UUID);
+        assert!(check(&first, Some(&id)).is_err());
+        assert!(check(&next, None).is_err());
+        for (old, new) in [
+            ("target=/metadata,", "target=/other,"),
+            ("target=/cache,", "target=/other,"),
+            ("type=vfat)=0: Success", "type=vfat)=-1: Invalid argument"),
+            (REOPEN, "mountFstab /dev/block/vdc /data false"),
+            (
+                REOPEN,
+                "mountFstab /dev/block/vdb /data false\ninit: vdc call failed",
+            ),
+            (
+                REOPEN,
+                "encryptFstab /dev/block/vdb /data true ext4 false 0\ninit: Calling: /system/bin/vdc cryptfs mountFstab /dev/block/vdb /data false",
+            ),
+            ("userdata: clean,", "userdata: errors,"),
+            (UUID, "12345678-89ab-cdef-0123-456789abcdef"),
+            (" r/w ", " ro "),
+            (" and succeeded", " and failed"),
+        ] {
+            let broken = next.replace(old, new);
+            assert!(
+                check(&format!("{next}\n{broken}"), Some(&id)).is_err(),
+                "{old}"
+            );
+        }
     }
 }
