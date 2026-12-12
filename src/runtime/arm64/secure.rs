@@ -148,20 +148,25 @@ pub(super) fn boot_ready(path: &Path, first_import: bool) -> io::Result<bool> {
     let log = String::from_utf8_lossy(&bytes);
     let ready = boot_protected(&log)?;
     if first_import && ready {
-        check_graphics_startup(&log)?;
+        check_first_boot(&log)?;
     }
     Ok(ready)
 }
 
-// Android can report sys.boot_completed after init recovers from a fatal
-// SurfaceFlinger crash. Do not promote that image over a working profile.
+// Android can report sys.boot_completed even after a failed filesystem
+// format or SurfaceFlinger crash. Never promote that guest over a working one.
 // Existing profiles keep Android's normal service recovery behavior.
-fn check_graphics_startup(log: &str) -> io::Result<()> {
+fn check_first_boot(log: &str) -> io::Result<()> {
     let boot = log
         .rsplit_once("] Linux version ")
         .map_or(log, |(_, tail)| tail);
     let mut started = false;
     for line in boot.lines() {
+        if line.contains("init: [libfs_mgr] fs_mgr_mount_all(): Format failed.") {
+            return Err(io::Error::other(
+                "Android не смог отформатировать раздел при первой загрузке. Проверьте подготовку файловых систем образа.",
+            ));
+        }
         if let Some((_, pid)) =
             line.split_once("init: ... started service 'surfaceflinger' has pid ")
             && pid.parse::<u32>().is_ok_and(|pid| pid != 0)
@@ -357,6 +362,22 @@ mod tests {
         serial.write_all(b"\xff\xfe\n").unwrap();
         serial.write_all(valid_boot().as_bytes()).unwrap();
         assert!(boot_ready(serial.path(), false).unwrap());
+    }
+
+    #[test]
+    fn failed_partition_format_prevents_promotion_even_if_android_reports_success() {
+        let failure = "init: [libfs_mgr] fs_mgr_mount_all(): Format failed. Suggest recovery...";
+        let log = valid_boot().replace(
+            COMPLETE,
+            &format!(
+                "{failure}\ninit: ... started service 'surfaceflinger' has pid 611\n{COMPLETE}"
+            ),
+        );
+        let serial = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(serial.path(), log).unwrap();
+        assert!(boot_ready(serial.path(), false).unwrap());
+        let error = boot_ready(serial.path(), true).unwrap_err();
+        assert!(error.to_string().contains("отформатировать"));
     }
 
     #[test]
