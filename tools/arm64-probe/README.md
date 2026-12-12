@@ -1,11 +1,11 @@
 # Проверка ARM64 в Waydroid
 
-Проба TapShift запускает библиотеку JNI, собранную только для `arm64-v8a`. Android должен установить пакет и загрузить AArch64 ELF в 64-битном процессе. Проверка сверяет результат 200 000 операций с независимым вычислением на Java и контрольным вычислением на стороне TapShift.
+Команда `tapshift pc check-arm64` проверяет, что Android выбрал для пробы `arm64-v8a` в активном профиле. Дважды запускает 64-битный процесс с разными входными данными и сверяет результаты ARM64 с независимыми вычислениями Java и Rust. Проверяются поиск JNI-метода по имени и регистрация двух методов через `RegisterNatives`. У них одинаковая сигнатура `(JI)J`, но [`@CriticalNative`](https://developer.android.com/ndk/guides/jni-tips#faster-native-calls) принимает только числовые аргументы, без `JNIEnv*` и `jclass`. Это отдельная проверка соглашения о вызовах. Она не устанавливает, какие функции использует конкретная игра.
 
-Соберите пакет в корне репозитория. Нужны JDK, Android SDK Platform 35, Build Tools 35.0.0, `clang`, `ld.lld` и `zip`. Переменные `ANDROID_HOME` и `JAVA_HOME` должны указывать на установленные SDK и JDK. При необходимости задайте пути к инструментам через `CLANG` и `LLD`.
+Соберите пакет в корне репозитория. Нужны JDK, Android SDK Platform 35, Build Tools 35.0.0, [Android NDK r29](https://developer.android.com/ndk/downloads) для Linux x86-64 и `zip`. Переменные `ANDROID_HOME` и `JAVA_HOME` должны указывать на установленные SDK и JDK.
 
 ```sh
-bash tools/arm64-probe/build.sh /tmp/tapshift-arm64-probe.apk
+ANDROID_NDK_HOME=/path/to/android-ndk-r29 bash tools/arm64-probe/build.sh /tmp/tapshift-arm64-probe.apk
 ```
 
 В тестовой сессии Waydroid с уже установленным ARM64-мостом подключите авторизованный локальный ADB. При необходимости используйте `waydroid adb connect` с установленными Android Platform Tools и подтвердите запрос в своей тестовой среде. В `adb devices` найдите адрес этой сессии. Значение `SERIAL` должно совпасть с IPv4 из `waydroid status` и портом `5555`.
@@ -16,16 +16,21 @@ tapshift pc check-arm64
 adb -s "$SERIAL" uninstall io.github.pluseight8.tapshiftarm64
 ```
 
-Каждая сборка подписывается своим временным ключом. Перед установкой пересобранной пробы удалите предыдущий экземпляр этого пакета. В стенде с разрешённым доступом к Android shell пробу также можно вызвать непосредственно, например `am instrument -w -e seed 734126251 -e rounds 200000 io.github.pluseight8.tapshiftarm64/.Arm64Probe`. Ожидаются `tapshift_arm64=pass`, одинаковые `actual` и `expected` и финальный `INSTRUMENTATION_CODE: -1`.
+Каждая сборка подписывается своим временным ключом. Перед установкой пересобранной пробы удалите предыдущий экземпляр этого пакета. В тестовой среде с разрешённым доступом к Android shell можно вызвать пробу напрямую.
 
-Время в выводе относится к вызову JNI внутри теста.
+```sh
+am instrument -w -e jni registered -e seed 734126251 -e rounds 200000 io.github.pluseight8.tapshiftarm64/.Arm64Probe
+```
+
+Для этих аргументов ожидаются `tapshift_arm64=pass`, `tapshift_jni=pass`, одинаковые `actual` и `expected`, `registered=22de775b7c40785`, `critical=6cfc05e05a0cfd76` и `INSTRUMENTATION_CODE: -1`. При сборке без NDK с помощью `clang` и `ld.lld` доступен только вызов по имени без `-e jni registered`. Такой APK не проходит полную проверку.
+
+Время в выводе относится только к вычислению `fold`.
 
 ## Графика из ARM64
 
-Чтобы добавить графические пробы в APK, задайте `ANDROID_NDK_HOME` с путём к Android NDK r29 для Linux x86-64 перед сборкой. NDK компилирует все библиотеки, включая CPU-пробу. [Android NDK](https://developer.android.com/ndk/downloads)
+Сборка с NDK включает и графические пробы.
 
 ```sh
-ANDROID_NDK_HOME=/path/to/android-ndk-r29 bash tools/arm64-probe/build.sh /tmp/tapshift-arm64-probe.apk
 adb -s "$SERIAL" install /tmp/tapshift-arm64-probe.apk
 adb -s "$SERIAL" shell am instrument -w -e gpu gles io.github.pluseight8.tapshiftarm64/.Arm64Probe
 adb -s "$SERIAL" shell am instrument -w -e gpu rgba io.github.pluseight8.tapshiftarm64/.Arm64Probe

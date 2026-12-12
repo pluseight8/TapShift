@@ -45,6 +45,17 @@ case "$program $1" in
         case "$2" in
             start)
                 launcher_pid=$PPID
+                case "$TEST_SESSION" in
+                    cold|offline)
+                        if [ "$TEST_SESSION" = offline ] || [ ! -f "$XDG_DATA_HOME/retry" ]; then
+                            touch "$XDG_DATA_HOME/retry"
+                            echo '[14:43:54] WayDroid container is not listening'
+                            exit 0
+                        fi ;;
+                    failed)
+                        echo '[14:43:54] OSError: Container failed to start'
+                        exit 0 ;;
+                esac
                 if [ -f "$windows" ]; then echo ':1.43'; else echo ':1.42'; fi > "$owner"
                 echo "$$" > "$manager"
                 while [ -d "/proc/$launcher_pid" ] && [ "$(cat "$manager" 2>/dev/null)" = "$$" ]; do
@@ -54,6 +65,8 @@ case "$program $1" in
         esac ;;
     "waydroid prop")
         case "$*" in
+            'prop get ro.product.cpu.abilist') echo 'x86_64,arm64-v8a,x86' ;;
+            'prop get ro.dalvik.vm.native.bridge') echo 'libberberis_arm64.so' ;;
             'prop get sys.boot_completed')
                 if [ -f "$XDG_DATA_HOME/booting" ]; then
                     echo 1

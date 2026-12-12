@@ -28,7 +28,7 @@ mod linux {
         abi, adb,
         command::{UNINITIALIZED_STATUS, run},
         lifecycle::{
-            Startup, lock_launcher, pause, require_wayland, session_manager_owner,
+            Startup, StartupState, lock_launcher, pause, require_wayland, session_manager_owner,
             session_manager_present, stop_owned_session, thaw, uid,
         },
         presentation::{MULTI_WINDOWS, WindowSetup},
@@ -50,7 +50,7 @@ mod linux {
     const PLAY_SIGNER: &str = "F0:FD:6C:5B:41:0F:25:CB:25:C3:B5:33:46:C8:97:2F:AE:30:F8:EE:74:11:DF:91:04:80:AD:6B:2D:60:DB:83";
     // com.supercell.brawlstars in https://link.brawlstars.com/.well-known/assetlinks.json.
     const BRAWL_SIGNER: &str = "73:1A:29:E8:0B:7C:A8:9C:7E:9B:39:D3:81:82:1E:E8:DC:CD:1B:04:56:78:2F:78:86:50:94:5E:7D:60:D8:D3";
-    const ARM64_PROBE: &str = "io.github.pluseight8.tapshiftarm64/.Arm64Probe";
+    const ARM64_PROBE: &str = "io.github.pluseight8.tapshiftarm64";
     const LAUNCHER_INTENT: &str =
         "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER";
     // Keep task history off the ADB socket. Android 11 and 13 name the resumed record differently.
@@ -275,7 +275,7 @@ mod linux {
         fn confirm_play(&self, request: PlayOpen, deadline: Instant) -> Result<PlayOpen, String> {
             // A cold start can transition through several Play activities even
             // after am start -W returns. Sample until the same destination is
-            // resumed twice. This is only done for the store, never the game.
+            // resumed twice. Only Play has a known deep link and sign-in flow.
             let deadline = deadline.min(Instant::now() + Duration::from_secs(5));
             let mut last = None;
             loop {
@@ -677,29 +677,45 @@ mod linux {
         )?;
         let rounds = 200_000;
         let mut report = String::new();
-        for seed in [734_126_251, 82_716_291] {
+        for seed in [734_126_251, 7_019_232_145_678_901_234] {
+            let dump = adb::shell(
+                &user.transport,
+                &format!("dumpsys package {ARM64_PROBE}"),
+                deadline.min(Instant::now() + SOURCE_TIMEOUT),
+            )
+            .map_err(|error| format!("Не удалось проверить ABI пробы в Android. {error}"))?;
+            if abi::installed_package_abi(&dump, ARM64_PROBE, user.id) != Some("arm64-v8a") {
+                return Err("Android не подтвердил установку ARM64-пробы для arm64-v8a в текущем профиле. Установите сборку tools/arm64-probe с NDK.".into());
+            }
+            user.require_current(deadline)?;
             let command = format!(
-                "am instrument -w --user {} -e seed {seed} -e rounds {rounds} {ARM64_PROBE}",
+                "am instrument -w --user {} -e seed {seed} -e rounds {rounds} -e jni registered {ARM64_PROBE}/.Arm64Probe",
                 user.id,
             );
             let output = adb::shell(&user.transport, &command, deadline)
                 .map_err(|error| format!("Проверка ARM64 прервана: {error}"))?;
+            user.require_current(deadline)?;
             let elapsed = abi::arm64_probe_result(&output, seed, rounds).ok_or_else(|| {
+                if output.lines().any(|line| line == "INSTRUMENTATION_RESULT: shortMsg=Process crashed.") {
+                    return "Процесс ARM64-пробы аварийно завершился. Проверьте поддержку JNI в Native Bridge этой версии Android.".into();
+                }
                 let details = output.lines().find_map(|line| {
                     line.strip_prefix("INSTRUMENTATION_RESULT: error=")
                         .or_else(|| line.strip_prefix("INSTRUMENTATION_FAILED: "))
                 });
                 match details {
+                    Some("normal") => "ARM64 вернул неверный результат для обычного метода RegisterNatives.".into(),
+                    Some("critical") => "ARM64 вернул неверный результат для метода @CriticalNative через RegisterNatives.".into(),
                     Some(details) => format!(
                         "Android не подтвердил выполнение ARM64. {}",
                         details.chars().filter(|ch| !ch.is_control()).take(300).collect::<String>()
                     ),
-                    None => "Android не подтвердил выполнение ARM64. Проверьте вывод am instrument собственного диагностического пакета.".into(),
+                    None => "Android не подтвердил все вызовы ARM64. Проверьте версию пробы с NDK и результаты RegisterNatives и CriticalNative.".into(),
                 }
             })?;
             let _ = writeln!(
                 report,
-                "ARM64 JNI · seed {seed} · {rounds} итераций · {elapsed} нс · результат совпал"
+                "ARM64 JNI · seed {seed} · {rounds} итераций за {elapsed} нс · fold, RegisterNatives и CriticalNative совпали с эталоном"
             );
         }
         Ok(report.trim_end().into())
@@ -715,6 +731,7 @@ mod linux {
     ) -> Result<ReadyApps, String> {
         let mut startup: Option<Startup> = None;
         let mut starting = false;
+        let mut retried_container = false;
         let mut thawed = false;
         let mut last_error = "Waydroid не подтвердил готовность Android.".to_owned();
         while Instant::now() < deadline {
@@ -739,8 +756,17 @@ mod linux {
                     );
                 }
                 Session::Stopped => {
-                    if let Some(startup) = &mut startup {
-                        startup.result(deadline)?;
+                    if let Some(attempt) = &mut startup {
+                        if let StartupState::NoListener = attempt.result(deadline)? {
+                            last_error = "Системная служба Waydroid недоступна.".into();
+                            if retried_container {
+                                return Err(last_error);
+                            }
+                            // Recheck cancellation, state and bus ownership on
+                            // the next poll. Never replay a store or game intent.
+                            retried_container = true;
+                            startup = None;
+                        }
                     } else if !session_manager_present(deadline)? {
                         startup = Some(Startup::spawn()?);
                     }
@@ -1136,10 +1162,26 @@ mod linux {
         if !user.start_activity(BRAWL_STARS.package, None, serial, deadline)? {
             return Err("Android не подтвердил запрос запуска Brawl Stars.".into());
         }
+        // A launcher activity can briefly resume before native libraries
+        // finish loading. Observe the package again without replaying the
+        // intent or requiring the same activity after the splash screen.
+        let deadline = deadline.min(Instant::now() + Duration::from_secs(15));
+        user.wait_for_activity(BRAWL_STARS.package, deadline)?;
+        let settle = Duration::from_secs(1);
+        if deadline.saturating_duration_since(Instant::now()) <= settle {
+            return Err("Не хватило времени, чтобы подтвердить запуск Brawl Stars.".into());
+        }
+        std::thread::sleep(settle);
+        user.require_current(deadline)?;
         user.wait_for_activity(
             BRAWL_STARS.package,
-            deadline.min(Instant::now() + Duration::from_secs(15)),
-        )?;
+            deadline.min(Instant::now() + Duration::from_secs(2)),
+        )
+        .map_err(|error| {
+            format!(
+                "Окно Brawl Stars появилось, но повторно подтвердить запуск не удалось. {error}"
+            )
+        })?;
         Ok(())
     }
 

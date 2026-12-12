@@ -85,6 +85,60 @@ fn without_adb_store_opens_google_play_directly() {
     assert_eq!(dispatches, ["app launch com.android.vending"]);
 }
 
+#[test]
+fn cold_start_retries_only_a_stopped_session_without_a_listener_once() {
+    for (state, attempts, success) in [
+        ("cold", 2, true),
+        ("offline", 2, false),
+        ("failed", 1, false),
+    ] {
+        let temp = session_fixture();
+        let path = temp.path();
+        let _wayland = UnixListener::bind(path.join("wayland-test")).unwrap();
+        fs::write(path.join("prepared"), "").unwrap();
+        let mut cli = Command::new("timeout");
+        fixture_env(&mut cli, path);
+        let output = cli
+            .args(["10", TAPSHIFT, "pc", "start"])
+            .env("WAYLAND_DISPLAY", "wayland-test")
+            .env("TEST_LAUNCHABLE_PACKAGE", PLAY)
+            .env("TEST_SESSION", state)
+            .output()
+            .unwrap();
+        let calls = fixture_calls(path, &output);
+        let evidence = format!("{state}: {output:?}\n{calls}");
+        assert_eq!(output.status.success(), success, "{evidence}");
+        assert_eq!(
+            calls.matches("waydroid session start").count(),
+            attempts,
+            "{evidence}"
+        );
+        assert_eq!(
+            calls.matches("waydroid app list").count(),
+            usize::from(success),
+            "{evidence}"
+        );
+        assert!(
+            !calls.contains("Manager.Stop")
+                && !calls.contains("session stop")
+                && !calls.contains("app launch")
+                && !calls.contains("app intent"),
+            "{evidence}"
+        );
+        if !success {
+            let expected = if state == "offline" {
+                "служба Waydroid недоступна"
+            } else {
+                "не смог запустить контейнер"
+            };
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(expected),
+                "{evidence}"
+            );
+        }
+    }
+}
+
 fn run_setup(event: &str, package: &str, session: &str) -> (Output, String) {
     let temp = session_fixture();
     let path = temp.path();

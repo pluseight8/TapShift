@@ -43,6 +43,8 @@
 
 ## Сборка пакета
 
+Если компоненты уже скачаны, задайте `TAPSHIFT_APPIMAGE_INPUTS` с путём к каталогу, содержащему `appimagetool`, `runtime-x86_64` и `platform-tools.zip` указанных ниже версий. Упаковщик использует локальные копии и сверяет их SHA-256. При отсутствии файла или несовпадении суммы сборка остановится. В этом режиме на этапе упаковки `curl` не требуется.
+
 Соберите исполняемый файл на x86-64 Linux. Для публикуемой сборки используйте Ubuntu 24.04 или среду со столь же старой glibc. Пакет сохраняет требования ELF к ABI системы сборки. Скрипту нужны `curl`, `file`, `unzip`, Git и утилиты GNU. При наличии `appstreamcli` метаданные проверяются локально без обращения к внешним ссылкам. Из архива Android Platform Tools 37.0.3 для Linux в обе сборки входят только `adb` и полный `NOTICE.txt`. Сборщик проверяет SHA-256 архива и обоих файлов. Для проверки готового пакета предусмотрен `python3 packaging/linux/check-adb-worker.py dist/TapShift-x86_64.AppImage`. [Исходники ADB](https://android.googlesource.com/platform/packages/modules/adb/) · [Условия SDK Google, п. 3.5](https://developer.android.com/studio/terms)
 
 Скрипт загружает `appimagetool` 1.9.1 и runtime 20251108 из официальных релизов AppImage, проверяет их SHA-256 и использует валидатор и упаковщик из проверенного инструмента. Запись идёт в переданный каталог вывода. [appimagetool 1.9.1](https://github.com/AppImage/appimagetool/releases/tag/1.9.1) · [Runtime 20251108](https://github.com/AppImage/type2-runtime/releases/tag/20251108)

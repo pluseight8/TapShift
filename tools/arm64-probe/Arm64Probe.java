@@ -5,6 +5,7 @@ import android.app.Instrumentation;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Process;
+import dalvik.annotation.optimization.CriticalNative;
 
 public final class Arm64Probe extends Instrumentation {
     private static final long STEP = 0x9e3779b97f4a7c15L;
@@ -19,6 +20,9 @@ public final class Arm64Probe extends Instrumentation {
     }
 
     private static native long fold(long seed, int rounds);
+    private static native long registered(long seed, int rounds);
+    @CriticalNative
+    private static native long critical(long seed, int rounds);
     private static native boolean glesReadback(Bundle result);
     private static native boolean rgbaReadback(Bundle result);
     private static native boolean vulkanReadback(Bundle result, boolean prefill);
@@ -34,7 +38,13 @@ public final class Arm64Probe extends Instrumentation {
     @Override
     public void onStart() {
         Bundle result = new Bundle();
+        String jni = options.getString("jni", "");
         String gpu = options.getString("gpu", "");
+        if (!jni.isEmpty() && (!jni.equals("registered") || !gpu.isEmpty())) {
+            result.putString("error", "Expected jni=registered without gpu");
+            finish(Activity.RESULT_CANCELED, result);
+            return;
+        }
         if (!gpu.isEmpty()) {
             runGraphics(gpu, result);
             return;
@@ -56,17 +66,35 @@ public final class Arm64Probe extends Instrumentation {
             result.putString("abis", String.join(",", Build.SUPPORTED_ABIS));
             result.putString("seed", Long.toString(seed));
             result.putString("rounds", Integer.toString(rounds));
-            result.putString("actual", Long.toHexString(actual));
             result.putString("expected", Long.toHexString(expected));
             result.putString("native_elapsed_ns", Long.toString(elapsed));
             if (actual != expected) {
                 throw new IllegalStateException("ARM64 computation did not match the reference");
             }
+            result.putString("actual", Long.toHexString(actual));
+            if (jni.equals("registered")) {
+                System.loadLibrary("registered");
+                long normal = registered(seed, rounds);
+                if (normal != Long.rotateRight(seed + STEP + rounds, 17) * MULTIPLIER) {
+                    throw new IllegalStateException("normal");
+                }
+                result.putString("registered", Long.toHexString(normal));
+                long fast = critical(seed, rounds);
+                if (fast != Long.rotateRight((seed ^ MULTIPLIER) + STEP + rounds, 17) * MULTIPLIER) {
+                    throw new IllegalStateException("critical");
+                }
+                result.putString("critical", Long.toHexString(fast));
+                result.putString("tapshift_jni", "pass");
+            }
             result.putString("tapshift_arm64", "pass");
             finish(Activity.RESULT_OK, result);
         } catch (RuntimeException | LinkageError error) {
             result.putString("tapshift_arm64", "fail");
-            result.putString("error", error.toString());
+            if (jni.equals("registered")) {
+                result.putString("tapshift_jni", "fail");
+            }
+            result.putString("error", error instanceof IllegalStateException
+                    ? error.getMessage() : error.toString());
             finish(Activity.RESULT_CANCELED, result);
         }
     }

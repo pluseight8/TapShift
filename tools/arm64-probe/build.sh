@@ -23,6 +23,8 @@ if [[ -n ${ANDROID_NDK_HOME:-} ]]; then
     flags=(-O2 -Wall -Wextra -Werror -fPIC -fvisibility=hidden -shared -Wl,--no-undefined)
     "$cc" "${flags[@]}" -ffreestanding -fno-stack-protector -nostdlib \
         -Wl,-soname,libtapshift_arm64_probe.so "$src/arm64.c" -o "$lib/libtapshift_arm64_probe.so"
+    "$cc" "${flags[@]}" -Wl,-soname,libregistered.so \
+        "$src/registered.c" -o "$lib/libregistered.so"
     "$cc" "${flags[@]}" -Wl,-soname,libtapshift_arm64_gles.so \
         "$src/gles.c" -landroid -lEGL -lGLESv2 -o "$lib/libtapshift_arm64_gles.so"
     "$cc" "${flags[@]}" -Wl,-soname,libtapshift_arm64_vulkan.so -DTAPSHIFT_VK_LIBRARY \

@@ -29,7 +29,13 @@ def check(image):
                     client.settimeout(3)
                     client.connect(str(endpoint))
                     client.sendall(b"000ehost:devices-l")
-                    if client.recv(8, socket.MSG_WAITALL) != b"OKAY0000":
+                    # The status and hexadecimal length may arrive separately.
+                    # Timed sockets can return a short recv even with MSG_WAITALL.
+                    with client.makefile("rb") as response:
+                        header = response.read(8)
+                    if len(header) < 8:
+                        raise RuntimeError("ADB closed before returning the device list length")
+                    if header != b"OKAY0000":
                         raise RuntimeError("ADB started with unexpected devices")
             finally:
                 process.stdin.close()

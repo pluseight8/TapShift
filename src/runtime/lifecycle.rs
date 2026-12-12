@@ -94,8 +94,14 @@ pub(super) fn require_wayland() -> Result<(), String> {
 #[derive(Default)]
 struct StartupLog {
     failure: Option<String>,
+    no_listener: bool,
     concurrent: bool,
     stream_closed: bool,
+}
+
+pub(super) enum StartupState {
+    Waiting,
+    NoListener,
 }
 
 pub(super) struct Startup {
@@ -130,10 +136,13 @@ impl Startup {
         thread::spawn(move || {
             for line in BufReader::new(input).lines().map_while(Result::ok) {
                 if let Ok(mut log) = log.lock() {
-                    log.concurrent |= line
-                        .to_ascii_lowercase()
-                        .contains("session is already running");
-                    if let Some(error) = waydroid_error(&line, "") {
+                    let lower = line.trim_end().to_ascii_lowercase();
+                    log.concurrent |= lower.contains("session is already running");
+                    // The Python client also exits with status zero on a Start
+                    // D-Bus timeout. Keep unrelated failures terminal.
+                    if lower.ends_with("waydroid container is not listening") {
+                        log.no_listener = true;
+                    } else if let Some(error) = waydroid_error(&line, "") {
                         log.failure = Some(error.chars().take(350).collect());
                     }
                 }
@@ -144,7 +153,7 @@ impl Startup {
         });
     }
 
-    pub(super) fn result(&mut self, deadline: Instant) -> Result<(), String> {
+    pub(super) fn result(&mut self, deadline: Instant) -> Result<StartupState, String> {
         let exited = self
             .child
             .as_mut()
@@ -157,13 +166,16 @@ impl Startup {
             return Err(error.clone());
         }
         if !exited || !log.stream_closed || log.concurrent {
-            return Ok(());
+            return Ok(StartupState::Waiting);
         }
+        let no_listener = log.no_listener;
         drop(log);
         // A competing ordinary Waydroid launcher can hold the session
         // bus name before its Start method makes it visible in status.
         if session_manager_present(deadline)? {
-            Ok(())
+            Ok(StartupState::Waiting)
+        } else if no_listener {
+            Ok(StartupState::NoListener)
         } else {
             Err("Waydroid завершился до запуска Android.".into())
         }

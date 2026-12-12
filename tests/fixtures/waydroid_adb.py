@@ -26,6 +26,40 @@ ACTIVITIES = "dumpsys activity activities"
 ADDRESS = "192.0.2.50"
 REJECTED_STORES = ("wrong-signature", "missing-signature", "unlaunchable-store")
 REJECTED_GAMES = ("wrong-game-signature", "missing-game-signature", "other-installer")
+PROBE = "io.github.pluseight8.tapshiftarm64"
+PROBE_DUMP = f"dumpsys package {PROBE}"
+ROUNDS = 200_000
+PROBE_COMMANDS = {
+    f"am instrument -w --user 10 -e seed {seed} -e rounds {ROUNDS} "
+    f"-e jni registered {PROBE}/.Arm64Probe": seed
+    for seed in (734_126_251, 7_019_232_145_678_901_234)
+}
+
+
+def probe_output(mode, seed):
+    if mode == "arm64-crash":
+        return "INSTRUMENTATION_RESULT: shortMsg=Process crashed.\nINSTRUMENTATION_CODE: 0\n"
+
+    # Reproduce the Java probe's overflow and unsigned rotate in Python.
+    mask = (1 << 64) - 1
+    multiplier = 0xd6e8feb86659fd93
+
+    def mix(state, i):
+        state = (state + 0x9e3779b97f4a7c15 + i) & mask
+        return ((state >> 17 | state << 47) * multiplier) & mask
+
+    folded = seed
+    for i in range(ROUNDS):
+        folded = mix(folded, i)
+    fields = {
+        "abis": "x86_64,arm64-v8a,x86", "seed": seed, "rounds": ROUNDS,
+        "actual": f"{folded:x}", "expected": f"{folded:x}",
+        "native_elapsed_ns": 2106767, "tapshift_arm64": "pass",
+    }
+    if mode != "arm64-legacy":
+        fields.update(registered=f"{mix(seed, ROUNDS):x}",
+                      critical=f"{mix(seed ^ multiplier, ROUNDS):x}", tapshift_jni="pass")
+    return "".join(f"INSTRUMENTATION_RESULT: {k}={v}\n" for k, v in fields.items()) + "INSTRUMENTATION_CODE: -1\n"
 
 
 def start_main(package):
@@ -55,9 +89,17 @@ class Case:
         self.on_transport[transport].append(command)
         if command == CURRENT:
             if ((self.mode == "switch" and PACKAGES + GAME in self.shell)
+                    or (self.mode == "arm64-switch" and PROBE_DUMP in self.shell)
+                    or (self.mode == "arm64-switch-after" and any(c in PROBE_COMMANDS for c in self.shell))
                     or (self.mode == "window-switch" and transport == 18)):
                 return "11\n"
             return "10\n"
+        if command == PROBE_DUMP:
+            abi = "x86_64" if self.mode == "arm64-wrong-abi" else "arm64-v8a"
+            return (f"Packages:\n  Package [{PROBE}] (badca11):\n    primaryCpuAbi={abi}\n"
+                    "    User 0: installed=false\n    User 10: ceDataInode=4 installed=true hidden=false\n")
+        if command in PROBE_COMMANDS:
+            return probe_output(self.mode, PROBE_COMMANDS[command])
         if command == PACKAGES + STORE:
             return f"package:{STORE} installer=null\n"
         if command == STORE_SIGNATURE:
@@ -120,6 +162,11 @@ class Case:
             if self.shell.count(command) >= 2:
                 dump += f"    mResumedActivity: ActivityRecord{{f4 u10 {GAME}/.Main t23}}\n"
             assert len(dump) > 262_144
+        elif self.mode in ("game-exit", "game-splash"):
+            component = f"{GAME}/.Splash"
+            if self.shell.count(command) > 1:
+                component = f"{GAME}/.Main" if self.mode == "game-splash" else f"{STORE}/.Details"
+            dump = f"    topResumedActivity=ActivityRecord{{a1 u10 {component} t12}}\n"
         else:
             package = GAME if start_main(GAME) in self.shell else STORE
             dump = f"    topResumedActivity=ActivityRecord{{a1 u10 {package}/.Main t12}}\n"
@@ -185,12 +232,18 @@ def run_case(server, binary, root, mode, action, expected):
                WAYLAND_DISPLAY=str(root / "wayland-test"),
                TEST_LAUNCHABLE_PACKAGE=STORE if mode in ("unauthorized", "offline") else "com.android.deskclock",
                TEST_SESSION="stopped" if cold else "running")
-    result = subprocess.run([binary, action], env=env, capture_output=True,
+    args = ["pc", action] if action == "check-arm64" else [action]
+    result = subprocess.run([binary, *args], env=env, capture_output=True,
                             text=True, timeout=24)
     calls = [line.removeprefix("waydroid ") for line in (home / "calls").read_text().splitlines()]
     evidence = f"{mode}: {result.stdout}{result.stderr}\nWaydroid: {calls}\nADB: {case.shell}"
     assert not case.errors, (case.errors, evidence)
-    assert (result.returncode == 0) == bool(expected), evidence
+    if action == "check-arm64":
+        assert result.returncode == (0 if mode == "arm64-pass" else 1), evidence
+        assert case.shell == expected, evidence
+        assert all(c == "status" or c.startswith("prop get ") for c in calls), evidence
+        return
+    assert (result.returncode == 0) == (bool(expected) and mode != "game-exit"), evidence
     assert "app list" in calls, evidence
     assert not any(c.startswith(("app intent ", "app launch ")) for c in calls), evidence
     changes = [c for c in calls if c.startswith(("session ", "prop set persist.")) or "Manager.Stop" in c]
@@ -280,7 +333,10 @@ def run_case(server, binary, root, mode, action, expected):
         if action == "launch":
             after_start = case.shell[case.shell.index(start_main(GAME)) + 1:]
             queries = [c for c in after_start if c.startswith(ACTIVITIES)]
-            assert len(queries) == (2 if mode == "long-history" else 1), evidence
+            if mode == "game-exit":
+                assert len(queries) >= 2 and "повторно подтвердить" in result.stderr, evidence
+            else:
+                assert len(queries) == (3 if mode == "long-history" else 2), evidence
     elif mode == "switch":
         assert CURRENT in case.shell[case.shell.index(PACKAGES + GAME) + 1:], evidence
     elif mode == "disconnect":
@@ -295,8 +351,22 @@ def main():
         worker = threading.Thread(target=server.serve_forever)
         worker.start()
         try:
+            first, second = PROBE_COMMANDS
+            before = [CURRENT, PROBE_DUMP, CURRENT]
+            once = before + [first, CURRENT]
+            for mode, commands in [
+                ("arm64-pass", once + [PROBE_DUMP, CURRENT, second, CURRENT]),
+                ("arm64-legacy", once),
+                ("arm64-crash", once),
+                ("arm64-wrong-abi", [CURRENT, PROBE_DUMP]),
+                ("arm64-switch", before),
+                ("arm64-switch-after", once),
+            ]:
+                run_case(server, binary, Path(root), mode, "check-arm64", commands)
             for mode, action, expected in [
                 ("game", "launch", [start_main(GAME)]),
+                ("game-exit", "launch", [start_main(GAME)]),
+                ("game-splash", "launch", [start_main(GAME)]),
                 ("long-history", "launch", [start_main(GAME)]),
                 ("listing", "store", [LISTING]),
                 ("sign-in", "store", [LISTING]),
