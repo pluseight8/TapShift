@@ -130,7 +130,7 @@ pub(super) fn stalled_in_firmware(path: &Path) -> bool {
 
 // Guesthouse caps serial.log at 64 MiB. A serial console can include binary bytes.
 // Check a bounded snapshot so an earlier sys.boot_completed can't mask a reboot.
-pub(super) fn boot_ready(path: &Path) -> io::Result<bool> {
+pub(super) fn boot_ready(path: &Path, first_import: bool) -> io::Result<bool> {
     const LIMIT: u64 = 64 << 20;
     let file = OpenOptions::new()
         .read(true)
@@ -145,7 +145,45 @@ pub(super) fn boot_ready(path: &Path) -> io::Result<bool> {
     if bytes.len() as u64 > LIMIT {
         return Err(io::Error::other("Превышен размер журнала Guesthouse."));
     }
-    boot_protected(&String::from_utf8_lossy(&bytes))
+    let log = String::from_utf8_lossy(&bytes);
+    let ready = boot_protected(&log)?;
+    if first_import && ready {
+        check_graphics_startup(&log)?;
+    }
+    Ok(ready)
+}
+
+// Android can report sys.boot_completed after init recovers from a fatal
+// SurfaceFlinger crash. Do not promote that image over a working profile.
+// Existing profiles keep Android's normal service recovery behavior.
+fn check_graphics_startup(log: &str) -> io::Result<()> {
+    let boot = log
+        .rsplit_once("] Linux version ")
+        .map_or(log, |(_, tail)| tail);
+    let mut started = false;
+    for line in boot.lines() {
+        if let Some((_, pid)) =
+            line.split_once("init: ... started service 'surfaceflinger' has pid ")
+            && pid.parse::<u32>().is_ok_and(|pid| pid != 0)
+        {
+            if started {
+                return Err(io::Error::other(
+                    "SurfaceFlinger перезапустился при загрузке Android.",
+                ));
+            }
+            started = true;
+        } else if line.contains("init: Service 'surfaceflinger' (pid ") {
+            return Err(io::Error::other(
+                "SurfaceFlinger завершился при загрузке Android.",
+            ));
+        }
+    }
+    if !started {
+        return Err(io::Error::other(
+            "Android не подтвердил запуск SurfaceFlinger.",
+        ));
+    }
+    Ok(())
 }
 
 fn boot_protected(log: &str) -> io::Result<bool> {
@@ -318,6 +356,28 @@ mod tests {
         let mut serial = tempfile::NamedTempFile::new().unwrap();
         serial.write_all(b"\xff\xfe\n").unwrap();
         serial.write_all(valid_boot().as_bytes()).unwrap();
-        assert!(boot_ready(serial.path()).unwrap());
+        assert!(boot_ready(serial.path(), false).unwrap());
+    }
+
+    #[test]
+    fn fresh_import_requires_a_single_surfaceflinger_process_in_the_current_boot() {
+        const START: &str = "init: ... started service 'surfaceflinger' has pid 671\r\n";
+        const CRASH: &str = "init: Service 'surfaceflinger' (pid 671) received SIGABRT\r\n";
+        let valid = valid_boot();
+        let log = valid.replace(COMPLETE, &format!("{START}{COMPLETE}"));
+        let serial = tempfile::NamedTempFile::new().unwrap();
+        for bad in [
+            valid.clone(),
+            format!("{log}\n{valid}"),
+            format!("{log}\n{CRASH}"),
+            log.replace(START, &format!("{START}{CRASH}{START}")),
+            log.replace(START, &format!("{START}{START}")),
+        ] {
+            std::fs::write(serial.path(), bad).unwrap();
+            assert!(boot_ready(serial.path(), true).is_err());
+            assert!(boot_ready(serial.path(), false).unwrap());
+        }
+        std::fs::write(serial.path(), format!("{CRASH}{log}")).unwrap();
+        assert!(boot_ready(serial.path(), true).unwrap());
     }
 }

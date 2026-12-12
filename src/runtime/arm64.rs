@@ -1313,7 +1313,7 @@ fn wait_for_boot(
     let mut reader = BootLog::default();
     loop {
         let ready = if secure {
-            secure::boot_ready(&log)
+            secure::boot_ready(&log, import == Some(ImageImport::SecurePending))
         } else {
             reader.confirmed(&log)
         };

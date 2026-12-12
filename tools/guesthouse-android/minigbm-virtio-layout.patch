@@ -1,6 +1,28 @@
 --- a/virtgpu_virgl.c
 +++ b/virtgpu_virgl.c
-@@ -929,85 +929,152 @@
+@@ -891,7 +891,7 @@
+
+ static int virgl_blob_do_create(struct driver *drv, uint32_t width, uint32_t height,
+ 				uint32_t use_flags, uint32_t virgl_format, uint32_t total_size,
+-				uint32_t *bo_handle)
++				bool layout_only, uint32_t *bo_handle)
+ {
+ 	int ret;
+ 	uint32_t cur_blob_id;
+@@ -901,6 +901,12 @@
+ 	uint32_t virgl_bind_flags = compute_virgl_bind_flags(use_flags);
+ 	uint32_t blob_flags = blob_flags_from_use_flags(use_flags);
+
++	/* The temporary resource is never CPU-mapped. Requesting a guest
++	 * mapping here makes virtio-gpu map an object whose padded size is
++	 * still unknown. Keep all bind flags so GBM picks the real layout. */
++	if (layout_only)
++		blob_flags &= ~VIRTGPU_BLOB_FLAG_USE_MAPPABLE;
++
+ 	cur_blob_id = atomic_fetch_add(&priv->next_blob_id, 1);
+
+ 	cmd[0] = VIRGL_CMD0(VIRGL_CCMD_PIPE_RESOURCE_CREATE, 0, VIRGL_PIPE_RES_CREATE_SIZE);
+@@ -929,85 +935,152 @@
  	return 0;
  }
 
@@ -105,7 +127,7 @@
 +
 +	uint32_t handle;
 +	int ret = virgl_blob_do_create(drv, layout->width, layout->height, layout->use_flags,
-+	                               translate_format(layout->format), minimum_size, &handle);
++	                               translate_format(layout->format), minimum_size, true, &handle);
 +	if (ret)
 +		return ret;
 +
@@ -214,7 +236,7 @@
  			lru_insert(&priv->virgl_blob_metadata_cache, &entry->entry);
  		}
 
-@@ -1016,29 +1083,29 @@
+@@ -1016,29 +1089,29 @@
  		memcpy(meta->strides, entry->meta.strides, sizeof(meta->strides));
  		meta->total_size = entry->meta.total_size;
  		meta->format_modifier = entry->meta.format_modifier;
@@ -243,7 +265,7 @@
 -				   virgl_format, bo->meta.total_size, &bo_handle);
 +	uint32_t bo_handle;
 +	ret = virgl_blob_do_create(drv, layout.width, layout.height, layout.use_flags,
-+	                           translate_format(layout.format), layout.total_size, &bo_handle);
++	                           translate_format(layout.format), layout.total_size, false, &bo_handle);
  	if (ret)
  		return ret;
 
@@ -253,7 +275,7 @@
  	return 0;
  }
 
-@@ -1083,8 +1150,12 @@
+@@ -1083,8 +1156,12 @@
  			   uint64_t use_flags)
  {
  	if (params[param_resource_blob].value && params[param_host_visible].value &&
@@ -268,7 +290,7 @@
 
  	if (params[param_3d].value)
  		return virgl_3d_bo_create(bo, width, height, format, use_flags);
-@@ -1435,35 +1506,27 @@
+@@ -1435,35 +1512,27 @@
  }
 
  static int virgl_resource_info(struct bo *bo, uint32_t strides[DRV_MAX_PLANES],

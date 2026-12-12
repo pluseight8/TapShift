@@ -1,0 +1,25 @@
+diff --git a/configs/init/init.virt.rc b/configs/init/init.virt.rc
+index 338b5c6..a4e2797 100644
+--- a/configs/init/init.virt.rc
++++ b/configs/init/init.virt.rc
+@@ -22,11 +22,6 @@ on property:persist.sys.theme=*
+ on early-init
+     setprop ro.sf.lcd_density ${ro.boot.lcd_density:-160}
+
+-# Firmware
+-on early-init
+-    mount vfat /dev/block/by-name/firmware /vendor/firmware_mnt rw shortname=lower,uid=0,gid=1000,dmask=007,fmask=117,context=u:object_r:firmware_file:s0
+-    write /sys/module/firmware_class/parameters/path /vendor/firmware_mnt/
+-
+ # Graphics
+ on property:ro.vendor.graphics=mesa
+     setprop ro.hardware.egl mesa
+diff --git a/configs/init/ueventd.virt.rc b/configs/init/ueventd.virt.rc
+index b0d24ed..e9c586b 100644
+--- a/configs/init/ueventd.virt.rc
++++ b/configs/init/ueventd.virt.rc
+@@ -1,4 +1,2 @@
+-firmware_directories /vendor/firmware_mnt
+-
+ # Serial console
+ /dev/hvc*	0666	system	system
