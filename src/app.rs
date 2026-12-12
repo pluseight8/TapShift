@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use crate::runtime::{self, PlayLink};
 use crate::{
     controls::Controls,
     desktop::{self, Store, Target},
@@ -8,6 +10,11 @@ use crate::{
 #[cfg(windows)]
 use desktop::WindowsStore;
 use eframe::egui::{self, Align, Button, Frame, Layout, Margin, RichText, Stroke, pos2, vec2};
+#[cfg(target_os = "linux")]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{
     panic::catch_unwind,
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -43,6 +50,10 @@ enum Action {
     PreparePc,
     #[cfg(target_os = "linux")]
     EnablePlayWindows,
+    #[cfg(target_os = "linux")]
+    ConnectPlay {
+        enable_windows: bool,
+    },
     PreparePhone,
     Inspect,
     LaunchGame,
@@ -51,7 +62,11 @@ enum Action {
 }
 
 impl Action {
-    fn run(self, target: Target) -> Result<Outcome, String> {
+    fn run(
+        self,
+        target: Target,
+        #[cfg(target_os = "linux")] cancel: &AtomicBool,
+    ) -> Result<Outcome, String> {
         match self {
             Self::OpenWeb => desktop::open_web().map(|()| Outcome::WebOpened),
             #[cfg(windows)]
@@ -61,6 +76,12 @@ impl Action {
             Self::PreparePc => desktop::prepare_pc().map(Outcome::StoreRequested),
             #[cfg(target_os = "linux")]
             Self::EnablePlayWindows => desktop::setup_play_windows().map(Outcome::StoreRequested),
+            #[cfg(target_os = "linux")]
+            Self::ConnectPlay { enable_windows } => {
+                let (link, opened) = runtime::connect_play(enable_windows, cancel)?;
+                let message = desktop::linked_store_message(opened)?;
+                Ok(Outcome::PlayConnected(Arc::new(link), message))
+            }
             Self::PreparePhone => phone::prepare().map(|()| Outcome::PhonePrepared),
             Self::Inspect => target.inspect().map(Outcome::Inspected),
             Self::LaunchGame => target.launch().map(|()| Outcome::LaunchRequested),
@@ -68,6 +89,24 @@ impl Action {
             Self::OpenArm64Touch => {
                 crate::runtime::arm64::open_touch().map(|()| Outcome::Arm64TouchOpened)
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_linked(self, link: &PlayLink, cancel: &AtomicBool) -> Result<Outcome, String> {
+        // Never fall back to a different transport when this connection fails.
+        match self {
+            Self::Inspect => link
+                .availability()
+                .and_then(desktop::linked_status)
+                .map(Outcome::Inspected),
+            Self::OpenStore => link
+                .open_store()
+                .and_then(desktop::linked_store_message)
+                .map(Outcome::StoreRequested),
+            Self::LaunchGame => link.launch_game().map(|()| Outcome::LaunchRequested),
+            Self::OpenWeb | Self::OpenArm64Touch => self.run(Target::Desktop, cancel),
+            _ => Err("Сначала отключите временное подключение ADB.".into()),
         }
     }
 
@@ -84,6 +123,8 @@ impl Action {
 enum Outcome {
     WebOpened,
     StoreRequested(&'static str),
+    #[cfg(target_os = "linux")]
+    PlayConnected(Arc<PlayLink>, &'static str),
     PhonePrepared,
     Inspected(desktop::Status),
     LaunchRequested,
@@ -92,6 +133,8 @@ enum Outcome {
 }
 
 struct Pending {
+    #[cfg(target_os = "linux")]
+    cancel: Arc<AtomicBool>,
     action: Action,
     receiver: Receiver<Result<Outcome, String>>,
     started: Instant,
@@ -122,6 +165,10 @@ struct App {
     status: Option<desktop::Status>,
     status_error: Option<String>,
     pending: Option<Pending>,
+    #[cfg(target_os = "linux")]
+    play_link: Option<Arc<PlayLink>>,
+    #[cfg(target_os = "linux")]
+    verification_failed: bool,
     inspect_when_idle: bool,
     mirror_running: bool,
     store_notice: Option<Notice>,
@@ -151,6 +198,10 @@ impl App {
             status: None,
             status_error: None,
             pending: None,
+            #[cfg(target_os = "linux")]
+            play_link: None,
+            #[cfg(target_os = "linux")]
+            verification_failed: false,
             inspect_when_idle: false,
             mirror_running: false,
             store_notice: None,
@@ -177,17 +228,53 @@ impl App {
         let (sender, receiver) = mpsc::channel();
         let wake = ctx.clone();
         let target = self.target;
+        #[cfg(target_os = "linux")]
+        let link = self.play_link.clone();
+        #[cfg(target_os = "linux")]
+        let checked_store = target == Target::Desktop
+            && self.status.as_ref().is_some_and(|status| {
+                matches!(
+                    status.store,
+                    Store::Open | Store::EnableWindows { signed: true }
+                )
+            });
+        #[cfg(target_os = "linux")]
+        let cancel = Arc::new(AtomicBool::new(false));
+        #[cfg(target_os = "linux")]
+        let canceled = cancel.clone();
         let task = thread::Builder::new()
             .name("tapshift-desktop-action".into())
             .spawn(move || {
-                let result = catch_unwind(|| action.run(target))
-                    .unwrap_or_else(|_| Err("Действие прервано. Попробуйте ещё раз.".into()));
+                let result = catch_unwind(|| {
+                    #[cfg(target_os = "linux")]
+                    if let Some(link) = link.as_deref() {
+                        return action.run_linked(link, &canceled);
+                    }
+                    #[cfg(target_os = "linux")]
+                    if checked_store
+                        && matches!(action, Action::OpenStore | Action::EnablePlayWindows)
+                    {
+                        return runtime::open_store(action == Action::EnablePlayWindows, true)
+                            .and_then(desktop::linked_store_message)
+                            .map(Outcome::StoreRequested);
+                    }
+                    action.run(
+                        target,
+                        #[cfg(target_os = "linux")]
+                        &canceled,
+                    )
+                })
+                .unwrap_or_else(|_| Err("Действие прервано. Попробуйте ещё раз.".into()));
+                #[cfg(target_os = "linux")]
+                drop(link);
                 let _ = sender.send(result);
                 wake.request_repaint();
             });
         match task {
             Ok(_) => {
                 self.pending = Some(Pending {
+                    #[cfg(target_os = "linux")]
+                    cancel,
                     action,
                     receiver,
                     started: Instant::now(),
@@ -210,11 +297,19 @@ impl App {
             Err(TryRecvError::Disconnected) => Err("Действие прервано. Попробуйте ещё раз.".into()),
         };
         let action = pending.action;
+        #[cfg(target_os = "linux")]
+        let result = if pending.cancel.load(Ordering::Relaxed) {
+            // The final ADB response and a click can arrive on the same frame.
+            drop(result);
+            Err("Разовая проверка отменена.".into())
+        } else {
+            result
+        };
         // Starting or reconfiguring Waydroid can change the inventory.
         let refresh_pc = match action {
             Action::OpenStore => self.target == Target::Desktop,
             #[cfg(target_os = "linux")]
-            Action::PreparePc | Action::EnablePlayWindows => true,
+            Action::PreparePc | Action::EnablePlayWindows | Action::ConnectPlay { .. } => true,
             #[cfg(windows)]
             Action::OpenWindowsStore(_) => true,
             _ => false,
@@ -236,6 +331,14 @@ impl App {
                 self.store_notice = Some(Notice::Info("Запрос передан системному браузеру."));
             }
             Ok(Outcome::StoreRequested(message)) => {
+                self.store_notice = Some(Notice::Info(message));
+            }
+            #[cfg(target_os = "linux")]
+            Ok(Outcome::PlayConnected(link, message)) => {
+                self.verification_failed = false;
+                self.play_link = Some(link);
+                self.status = None;
+                self.game_notice = None;
                 self.store_notice = Some(Notice::Info(message));
             }
             Ok(Outcome::PhonePrepared) => {
@@ -260,12 +363,25 @@ impl App {
                 self.game_notice = Some(Notice::Info("Запрос на открытие Android 17 передан."));
             }
             Err(error) => match action {
+                #[cfg(target_os = "linux")]
+                Action::ConnectPlay { .. } => {
+                    // A passive refresh can only see a launcher after the
+                    // private connection closes. Do not offer a downgrade.
+                    self.verification_failed = true;
+                    self.store_notice = Some(Notice::Error(error));
+                }
                 Action::LaunchGame => self.game_notice = Some(Notice::Error(error)),
                 #[cfg(target_os = "linux")]
                 Action::OpenArm64Touch => self.game_notice = Some(Notice::Error(error)),
                 Action::Inspect => {
                     self.status = None;
                     self.status_error = Some(error);
+                    #[cfg(target_os = "linux")]
+                    if self.play_link.is_some()
+                        && matches!(self.store_notice, Some(Notice::Info(_)))
+                    {
+                        self.store_notice = None;
+                    }
                 }
                 _ => self.store_notice = Some(Notice::Error(error)),
             },
@@ -287,6 +403,10 @@ impl App {
             (Page::Play, Action::EnablePlayWindows) => {
                 Some("Настраиваем окно и перезапускаем Android…")
             }
+            #[cfg(target_os = "linux")]
+            (_, Action::ConnectPlay { .. }) => Some(
+                "Если Android запросит разрешение на отладку, подтвердите его в течение минуты. Оставьте «Всегда разрешать» выключенным.",
+            ),
             (Page::Play, action) if action.opens_store() => Some(if slow {
                 "Ждём ответа магазина…"
             } else {
@@ -455,11 +575,23 @@ impl App {
                         self.select_target(target, ui.ctx());
                     }
                 }
+                #[cfg(target_os = "linux")]
+                if self.play_link.is_some() && ui.button("Отключить ADB").clicked() {
+                    self.play_link = None;
+                    self.status = None;
+                    self.game_notice = None;
+                    self.store_notice = Some(Notice::Info("Временное подключение ADB закрыто."));
+                    self.request(Action::Inspect, ui.ctx());
+                }
             });
         });
     }
 
     fn select_target(&mut self, target: Target, ctx: &egui::Context) {
+        #[cfg(target_os = "linux")]
+        {
+            self.play_link = None;
+        }
         if self.target == Target::Phone {
             phone::close_mirror();
             self.mirror_running = false;
@@ -488,6 +620,11 @@ impl App {
             ui.label(heading(BRAWL_STARS.title, 24.0, colors.ink));
             ui.label(RichText::new("Supercell").color(colors.muted));
             ui.add_space(5.0);
+            if self.pending.is_none()
+                && let Some(Notice::Error(error)) = &self.store_notice
+            {
+                ui.label(RichText::new(error).color(colors.error));
+            }
             if self.target == Target::Phone {
                 self.phone_store_actions(ui, colors);
             } else {
@@ -495,7 +632,7 @@ impl App {
             }
             if let Some(message) = self.pending_text(Page::Play) {
                 Notice::Info(message).show(ui, colors);
-            } else if let Some(notice) = &self.store_notice {
+            } else if let Some(notice @ Notice::Info(_)) = &self.store_notice {
                 notice.show(ui, colors);
             }
         });
@@ -503,9 +640,29 @@ impl App {
 
     #[cfg(target_os = "linux")]
     fn desktop_store_actions(&mut self, ui: &mut egui::Ui, colors: &Palette) {
-        const UNVERIFIED: &str = "Без подключения ADB подпись магазина не проверяется. Не вводите данные аккаунта в непроверенном магазине.";
         let busy = self.pending.is_some();
         let store = self.status.as_ref().map(|status| status.store);
+        if let Some(task) = &self.pending
+            && matches!(task.action, Action::ConnectPlay { .. })
+        {
+            if task.cancel.load(Ordering::Relaxed) {
+                ui.label("Закрываем подключение…");
+            } else {
+                ui.label("Подключаем ADB к Waydroid и проверяем подпись Google Play…");
+                if secondary(ui, true, "Отменить подключение") {
+                    task.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            return;
+        }
+        let offer_check = self.play_link.is_none()
+            && matches!(
+                store,
+                Some(Store::CheckOnOpen | Store::EnableWindows { signed: false })
+            );
+        if self.play_link.is_some() {
+            ui.label("Для проверки используется временное подключение ADB. Оно закроется при смене среды или выходе из TapShift.");
+        }
         if let Some(error) = &self.status_error {
             ui.label(RichText::new(error).color(colors.error));
         }
@@ -514,18 +671,14 @@ impl App {
                 ui.label("Waydroid скачает около 1,4 ГБ с официального канала. Система может запросить подтверждение администратора.");
                 Some(("Установить Android с Google Apps", Action::PreparePc))
             }
-            Some(Store::EnableWindows) => {
+            Some(Store::EnableWindows { .. }) => {
                 ui.label("Текущая сессия Android будет перезапущена.");
-                ui.label(UNVERIFIED);
                 Some((
                     "Настроить окно Waydroid и открыть Play",
                     Action::EnablePlayWindows,
                 ))
             }
-            Some(Store::CheckOnOpen) => {
-                ui.label(UNVERIFIED);
-                Some(("Открыть Google Play", Action::OpenStore))
-            }
+            Some(Store::CheckOnOpen) => Some(("Открыть Google Play", Action::OpenStore)),
             Some(Store::Open) => {
                 ui.label("Подпись Google Play подтверждена. Сертификацию устройства показывает сам магазин.");
                 Some(("Открыть Google Play", Action::OpenStore))
@@ -538,14 +691,37 @@ impl App {
             }
             _ => None,
         };
+        if offer_check {
+            ui.label("Для проверки подписей магазина и игры TapShift временно подключит ADB к Waydroid. В Android разрешите отладку один раз, без «Всегда разрешать».");
+            if primary(ui, !busy, "Проверить и открыть Play", colors) {
+                self.request(
+                    Action::ConnectPlay {
+                        enable_windows: matches!(store, Some(Store::EnableWindows { .. })),
+                    },
+                    ui.ctx(),
+                );
+            }
+            if self.verification_failed {
+                ui.label("Чтобы открыть магазин после прерванной проверки, повторите подключение.");
+            } else {
+                ui.label("Без ADB подпись магазина не проверяется. Не вводите данные аккаунта в непроверенном магазине.");
+            }
+        }
         let retry = self.status_error.is_some()
             || matches!(store, Some(Store::PreparePc | Store::Unavailable))
             || matches!(&self.store_notice, Some(Notice::Error(_)));
         ui.horizontal_wrapped(|ui| {
             if let Some((label, action)) = primary_action
-                && primary(ui, !busy, label, colors)
+                && !(offer_check && self.verification_failed)
             {
-                self.request(action, ui.ctx());
+                let clicked = if offer_check {
+                    secondary(ui, !busy, label)
+                } else {
+                    primary(ui, !busy, label, colors)
+                };
+                if clicked {
+                    self.request(action, ui.ctx());
+                }
             }
             if retry && secondary(ui, !busy, "Проверить ещё раз") {
                 self.request(Action::Inspect, ui.ctx());

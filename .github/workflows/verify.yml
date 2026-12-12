@@ -46,7 +46,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libdrm-dev libwayland-dev libudev-dev libvulkan-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config zstd
+          sudo apt-get install -y --no-install-recommends libdrm-dev libwayland-dev libudev-dev libvulkan-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config unzip zstd
       - name: Test Android buffer allocation with standard and extended VirtIO layouts
         run: |
           recipe="$PWD/tools/guesthouse-android"
@@ -83,6 +83,7 @@ jobs:
           packaging/linux/build-appimage.sh target/release/tapshift dist "$TAPSHIFT_QEMU_RENDERER_BUNDLE"
           dist/TapShift-x86_64.AppImage --appimage-extract-and-run --version
           dist/TapShift-x86_64-120Hz.AppImage --appimage-extract-and-run --version
+          python3 packaging/linux/check-adb-worker.py dist/TapShift-x86_64{,-120Hz}.AppImage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TapShift-Linux-x86_64

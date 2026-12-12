@@ -1,12 +1,28 @@
-//! Read from an existing local ADB server. Never start a daemon or connect a device.
+//! Passive queries use an existing server. A private endpoint is only created
+//! by the explicit Waydroid verification action and never falls back to TCP.
+pub(super) mod private;
+
 use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
+// IDs are meaningful only on the server that supplied them.
+pub(super) struct Transport {
+    id: String,
+    endpoint: Option<PathBuf>,
+}
+
+enum Stream {
+    Shared(TcpStream),
+    Private(UnixStream),
+}
+
 struct Socket {
-    stream: TcpStream,
+    stream: Stream,
     deadline: Instant,
 }
 
@@ -21,27 +37,46 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
 
 impl Read for Socket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream
-            .set_read_timeout(Some(remaining(self.deadline)?))?;
-        self.stream.read(buf)
+        let timeout = Some(remaining(self.deadline)?);
+        match &mut self.stream {
+            Stream::Shared(s) => {
+                s.set_read_timeout(timeout)?;
+                s.read(buf)
+            }
+            Stream::Private(s) => {
+                s.set_read_timeout(timeout)?;
+                s.read(buf)
+            }
+        }
     }
 }
 
-fn socket(deadline: Instant) -> io::Result<Socket> {
+fn socket(endpoint: Option<&Path>, deadline: Instant) -> io::Result<Socket> {
     let timeout = remaining(deadline)?.min(Duration::from_millis(300));
-    let stream =
-        TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, 5037)), timeout)?;
+    let stream = match endpoint {
+        Some(path) => Stream::Private(UnixStream::connect(path)?),
+        None => Stream::Shared(TcpStream::connect_timeout(
+            &SocketAddr::from((Ipv4Addr::LOCALHOST, 5037)),
+            timeout,
+        )?),
+    };
     Ok(Socket { stream, deadline })
 }
 
 // ADB smart-socket requests carry a four-digit hexadecimal length and receive OKAY/FAIL.
 fn request(socket: &mut Socket, service: &str) -> io::Result<()> {
-    socket
-        .stream
-        .set_write_timeout(Some(remaining(socket.deadline)?))?;
-    socket
-        .stream
-        .write_all(format!("{:04x}{service}", service.len()).as_bytes())?;
+    let timeout = Some(remaining(socket.deadline)?);
+    let frame = format!("{:04x}{service}", service.len());
+    match &mut socket.stream {
+        Stream::Shared(s) => {
+            s.set_write_timeout(timeout)?;
+            s.write_all(frame.as_bytes())?;
+        }
+        Stream::Private(s) => {
+            s.set_write_timeout(timeout)?;
+            s.write_all(frame.as_bytes())?;
+        }
+    }
     let mut status = [0; 4];
     socket.read_exact(&mut status)?;
     if &status == b"OKAY" {
@@ -51,9 +86,9 @@ fn request(socket: &mut Socket, service: &str) -> io::Result<()> {
     }
 }
 
-fn devices(deadline: Instant) -> io::Result<String> {
-    let mut stream = socket(deadline)?;
-    request(&mut stream, "host:devices-l")?;
+fn query(endpoint: Option<&Path>, service: &str, deadline: Instant) -> io::Result<String> {
+    let mut stream = socket(endpoint, deadline)?;
+    request(&mut stream, service)?;
     let mut header = [0; 4];
     stream.read_exact(&mut header)?;
     let len = std::str::from_utf8(&header)
@@ -98,17 +133,20 @@ fn transport_id<'a>(devices: &'a str, serial: &str) -> Result<Option<&'a str>, &
 pub(super) fn connected_transport(
     serial: &str,
     deadline: Instant,
-) -> Result<Option<String>, String> {
+) -> Result<Option<Transport>, String> {
     let deadline = deadline.min(Instant::now() + Duration::from_millis(400));
-    let list = match devices(deadline) {
+    let list = match query(None, "host:devices-l", deadline) {
         Ok(list) => list,
         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => return Ok(None),
         Err(_) => return Err("Не удалось получить список подключений локального ADB.".into()),
     };
-    Ok(transport_id(&list, serial)?.map(str::to_owned))
+    Ok(transport_id(&list, serial)?.map(|id| Transport {
+        id: id.into(),
+        endpoint: None,
+    }))
 }
 
-pub(super) fn active_user(transport: &str, deadline: Instant) -> Option<u32> {
+pub(super) fn active_user(transport: &Transport, deadline: Instant) -> Option<u32> {
     shell(transport, "am get-current-user", deadline)
         .ok()?
         .trim()
@@ -122,7 +160,7 @@ pub(super) struct InstalledPackage {
 }
 
 pub(super) fn package(
-    transport: &str,
+    transport: &Transport,
     user: u32,
     package: &str,
     deadline: Instant,
@@ -138,9 +176,9 @@ pub(super) fn package(
     parse_package(&text, package)
 }
 
-pub(super) fn shell(transport: &str, command: &str, deadline: Instant) -> io::Result<String> {
-    let mut stream = socket(deadline)?;
-    request(&mut stream, &format!("host:transport-id:{transport}"))?;
+pub(super) fn shell(transport: &Transport, command: &str, deadline: Instant) -> io::Result<String> {
+    let mut stream = socket(transport.endpoint.as_deref(), deadline)?;
+    request(&mut stream, &format!("host:transport-id:{}", transport.id))?;
     request(&mut stream, &format!("shell:{command}"))?;
     let mut text = String::new();
     // dumpsys output can include multiple tasks, but this is a local query.

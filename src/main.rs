@@ -52,6 +52,8 @@ fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
         [] => app::run(),
+        #[cfg(target_os = "linux")]
+        [arg] if arg == "--waydroid-adb-worker" => runtime::serve_adb().map(|()| String::new()),
         [arg] if arg == "launch" => desktop::launch().map(|()| desktop::launch_message().into()),
         [arg] if arg == "store" => desktop::local_store().map(str::to_owned),
         #[cfg(target_os = "linux")]

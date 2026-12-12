@@ -22,7 +22,9 @@ pub enum Store {
     #[cfg(target_os = "linux")]
     CheckOnOpen,
     #[cfg(target_os = "linux")]
-    EnableWindows,
+    EnableWindows {
+        signed: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,6 +107,22 @@ pub fn inspect() -> Result<Status, String> {
 }
 
 #[cfg(target_os = "linux")]
+pub fn linked_status(availability: runtime::Availability) -> Result<Status, String> {
+    // A changed session needs a new, explicit decision before any setup or restart.
+    match availability {
+        runtime::Availability::Frozen
+        | runtime::Availability::Running {
+            store: runtime::PlayState::Signed,
+            windows: true,
+            ..
+        } => Ok(waydroid_status(availability)),
+        _ => Err(
+            "Состояние Waydroid изменилось. Отключите ADB и повторите проверку Google Play.".into(),
+        ),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn waydroid_status(availability: runtime::Availability) -> Status {
     use runtime::{Availability, GameState, PlayState};
     match availability {
@@ -155,7 +173,9 @@ fn waydroid_status(availability: runtime::Availability) -> Status {
                 launch_label: ready.then_some("Запустить Brawl Stars"),
                 store: match (store, windows) {
                     (PlayState::Missing, _) => Store::Unavailable,
-                    (_, false) => Store::EnableWindows,
+                    (_, false) => Store::EnableWindows {
+                        signed: store == PlayState::Signed,
+                    },
                     (PlayState::LauncherOnly, true) => Store::CheckOnOpen,
                     (PlayState::Signed, true) => Store::Open,
                 },
@@ -210,7 +230,17 @@ pub fn local_store() -> Result<&'static str, String> {
 
 #[cfg(target_os = "linux")]
 fn open_pc_store(enable_windows: bool) -> Result<&'static str, String> {
-    match runtime::open_store(enable_windows)? {
+    match runtime::open_store(enable_windows, false)? {
+        runtime::PlayOpen::LauncherOnly => Ok(
+            "Запрос передан Waydroid. Подпись магазина не проверена. В магазине найдите Brawl Stars только если доверяете его источнику.",
+        ),
+        checked => linked_store_message(checked),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn linked_store_message(opened: runtime::PlayOpen) -> Result<&'static str, String> {
+    match opened {
         runtime::PlayOpen::SignIn => {
             Ok("Google Play открыл экран входа. Доступность Brawl Stars пока неизвестна.")
         }
@@ -220,9 +250,9 @@ fn open_pc_store(enable_windows: bool) -> Result<&'static str, String> {
         runtime::PlayOpen::Store => {
             Ok("Запрос на открытие Google Play передан. В магазине найдите Brawl Stars.")
         }
-        runtime::PlayOpen::LauncherOnly => Ok(
-            "Запрос передан Waydroid. Подпись магазина не проверена. В магазине найдите Brawl Stars только если доверяете его источнику.",
-        ),
+        runtime::PlayOpen::LauncherOnly => {
+            Err("Не удалось подтвердить подпись Google Play.".into())
+        }
         runtime::PlayOpen::NeedsWindows => Err(
             "Настройте окно Waydroid в TapShift или командой tapshift store --enable-windows."
                 .into(),
@@ -248,6 +278,42 @@ pub fn open_web() -> Result<(), String> {
 mod tests {
     use super::*;
     use runtime::{Availability, GameState, PlayState};
+
+    #[test]
+    fn a_temporary_connection_never_offers_an_unverified_or_restarted_session() {
+        let running = |store, windows| Availability::Running {
+            store,
+            game: GameState::Play,
+            windows,
+        };
+        for state in [
+            Availability::Uninitialized,
+            Availability::Stopped,
+            running(PlayState::LauncherOnly, true),
+            running(PlayState::Missing, true),
+            running(PlayState::Signed, false),
+        ] {
+            assert!(linked_status(state).is_err());
+        }
+        let checked = linked_status(running(PlayState::Signed, true)).unwrap();
+        assert!(checked.store == Store::Open && checked.launch_label.is_some());
+        let paused = linked_status(Availability::Frozen).unwrap();
+        assert!(paused.store == Store::CheckOnOpen && paused.launch_label.is_some());
+        assert!(linked_store_message(runtime::PlayOpen::LauncherOnly).is_err());
+        assert!(linked_store_message(runtime::PlayOpen::NeedsWindows).is_err());
+    }
+
+    #[test]
+    fn only_offer_a_new_connection_when_the_store_is_unverified() {
+        for (store, signed) in [(PlayState::Signed, true), (PlayState::LauncherOnly, false)] {
+            let status = waydroid_status(Availability::Running {
+                store,
+                game: GameState::Missing,
+                windows: false,
+            });
+            assert!(status.store == Store::EnableWindows { signed });
+        }
+    }
 
     #[test]
     fn offers_a_checked_game_launch_when_android_is_inactive() {

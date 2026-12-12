@@ -80,17 +80,15 @@ fn window_changes(
     if multiple {
         changes.push((MULTI_WINDOWS, "false"));
     }
-    if enabled(&property(SUBSURFACE)?) {
+    if !matches!(
+        property(SUBSURFACE)?.as_str(),
+        "0" | "n" | "no" | "off" | "false"
+    ) {
         changes.push((SUBSURFACE, "false"));
     }
-    for (key, default) in [
-        ("persist.waydroid.width", "1280"),
-        ("persist.waydroid.height", "800"),
-    ] {
-        if !property(key)?.parse::<i32>().is_ok_and(|value| value > 0) {
-            changes.push((key, default));
-        }
-    }
+    // HWC calibrates a maximized surface. A hard-coded width/height can
+    // contradict xdg_toplevel.configure and abort SurfaceFlinger at boot.
+    // Leave both unset for compositor sizing, or keep the user's overrides.
     Ok(changes)
 }
 
@@ -163,23 +161,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gnome_uses_bounded_geometry_and_preserves_a_user_dimension() {
-        let changes = window_changes("Bazzite:GNOME", |key| {
-            Ok(match key {
-                MULTI_WINDOWS | SUBSURFACE => "true",
-                "persist.waydroid.width" => "1024",
-                _ => "",
-            }
-            .into())
-        })
-        .unwrap();
-        assert_eq!(
-            changes,
-            vec![
-                (MULTI_WINDOWS, "false"),
-                (SUBSURFACE, "false"),
-                ("persist.waydroid.height", "800")
-            ]
+    fn gnome_keeps_wayland_calibration_and_existing_user_dimensions() {
+        for subsurface in ["", "true"] {
+            let changes = window_changes("Bazzite:GNOME", |key| {
+                Ok(match key {
+                    MULTI_WINDOWS => "true",
+                    SUBSURFACE => subsurface,
+                    _ => panic!("no geometry override for {key}"),
+                }
+                .into())
+            })
+            .unwrap();
+            assert_eq!(
+                changes,
+                vec![(MULTI_WINDOWS, "false"), (SUBSURFACE, "false")]
+            );
+        }
+        assert!(
+            window_changes("GNOME", |_| Ok("false".into()))
+                .unwrap()
+                .is_empty()
         );
         assert_eq!(
             window_changes("KDE", |_| Ok("false".into())).unwrap(),

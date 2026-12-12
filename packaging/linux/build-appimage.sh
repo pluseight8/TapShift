@@ -11,7 +11,7 @@ if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
     exit 1
 fi
 
-for command in curl sha256sum file; do
+for command in curl sha256sum file unzip; do
     if ! command -v "$command" >/dev/null; then
         printf 'The AppImage build needs %s.\n' "$command" >&2
         exit 1
@@ -98,6 +98,23 @@ image=TapShift-x86_64.AppImage
 update=(--updateinformation 'gh-releases-zsync|pluseight8|TapShift|latest|TapShift-x86_64.AppImage.zsync')
 
 install -Dm755 "$binary" "$app/usr/bin/tapshift"
+
+# Only the Apache-2.0 adb executable and its full upstream notices are shipped.
+# Keep it outside PATH so it never replaces the system client.
+download https://dl.google.com/android/repository/platform-tools_r37.0.3-linux.zip \
+    214548146cadb2ca3508143d8a1d4be4c59de5bb837253e3ede89ed74cf450d1 "$work/platform-tools.zip"
+(
+    cd -- "$work"
+    unzip -p platform-tools.zip platform-tools/adb > adb
+    unzip -p platform-tools.zip platform-tools/NOTICE.txt > NOTICE.txt
+    sha256sum --strict --check <<'SHA256SUMS'
+7c8042370cb04ad0f6ead179174d8cc52f119ffbcafdefe6db9a4db49b731f95  adb
+fc4dab4b68150b16d0ccc6864d965c282f88bec6689689d034dc18befbb99826  NOTICE.txt
+SHA256SUMS
+    install -Dm755 adb "$app/usr/libexec/tapshift/adb"
+    install -Dm644 NOTICE.txt "$app/usr/share/licenses/tapshift/adb/NOTICE.txt"
+)
+
 if [[ -n "$screen_bundle" ]]; then
     install -Dm755 "$screen_bundle/guesthouse-screen" "$app/usr/lib/tapshift/screen/guesthouse-screen"
     install -Dm644 "$screen_bundle/guesthouse-screen.sha256" "$app/usr/lib/tapshift/screen/guesthouse-screen.sha256"
