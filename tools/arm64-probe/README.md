@@ -46,6 +46,16 @@ am instrument -w -e jni tls io.github.pluseight8.tapshiftarm64/.Arm64Probe
 
 Успешный запуск возвращает `tapshift_tls=pass`, `tls_threads=2 Java + 2 pthread`, `tls_rounds=4096` и `INSTRUMENTATION_CODE: -1`. При ошибке смотрите `tls_error`. В обычном режиме и в графических проверках библиотека ELF TLS не загружается.
 
+## Ошибки загрузчика ARM64
+
+В Android shell запустите пробу из сборки с NDK.
+
+```sh
+am instrument -w -e jni loader io.github.pluseight8.tapshiftarm64/.Arm64Probe
+```
+
+Один поток вызывает `dlopen` для отсутствующей библиотеки, другой ищет отсутствующую функцию через `dlsym`. После синхронизации каждый проверяет имя в своей ошибке и повторно вызывает `dlerror()`, ожидая `NULL`. На оба потока отведено 15 секунд. Успешный результат содержит `loader_dlopen=pass`, `loader_dlsym=pass`, `tapshift_loader=pass` и `INSTRUMENTATION_CODE: -1`. При сбое смотрите `loader_error` и результаты обеих операций.
+
 ## Графика из ARM64
 
 Сборка с NDK включает и графические пробы.

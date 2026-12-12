@@ -11,7 +11,7 @@ use std::{
 };
 
 const MANIFEST: &str = "SHA256SUMS";
-const REVISION: &str = "03b825e715533de5d43d6363a2439fe87a530f9fd51bb9995b4e667fb025a167";
+const REVISION: &str = "c15b6b73b8d1bb2223ac44537cad29e913d9971830f35b3a76170ee9b177f171";
 const MANIFEST_LIMIT: u64 = 8192;
 // The largest file in this revision is libart.so (10,179,024 bytes).
 const FILE_LIMIT: u64 = 12 * 1024 * 1024;

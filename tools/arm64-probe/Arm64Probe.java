@@ -28,6 +28,7 @@ public final class Arm64Probe extends Instrumentation {
     @CriticalNative
     private static native long criticalByName(long seed, int rounds);
     private static native String tlsWorker(int index, int rounds);
+    private static native String loaderWorker(int index);
     private static native boolean glesReadback(Bundle result);
     private static native boolean rgbaReadback(Bundle result);
     private static native boolean vulkanReadback(Bundle result, boolean prefill);
@@ -45,12 +46,12 @@ public final class Arm64Probe extends Instrumentation {
         Bundle result = new Bundle();
         String jni = options.getString("jni", "");
         String gpu = options.getString("gpu", "");
-        if (jni.equals("tls") && gpu.isEmpty()) {
-            runTls(result);
+        if ((jni.equals("tls") || jni.equals("loader")) && gpu.isEmpty()) {
+            runWorkers(jni, result);
             return;
         }
         if (!jni.isEmpty() && (!jni.equals("registered") || !gpu.isEmpty())) {
-            result.putString("error", "Expected jni=registered or jni=tls without gpu");
+            result.putString("error", "Expected jni=registered, jni=tls or jni=loader without gpu");
             finish(Activity.RESULT_CANCELED, result);
             return;
         }
@@ -115,48 +116,58 @@ public final class Arm64Probe extends Instrumentation {
         }
     }
 
-    private void runTls(Bundle result) {
+    private void runWorkers(String mode, Bundle result) {
+        final boolean loader = mode.equals("loader");
         final int rounds = 4096;
         String[] errors = new String[2];
         CountDownLatch done = new CountDownLatch(errors.length);
         boolean passed = false;
         try {
-            if (Build.VERSION.SDK_INT < 29 || !Process.is64Bit()) {
+            if (!Process.is64Bit()) {
+                throw new IllegalStateException("Expected a 64-bit process");
+            }
+            if (!loader && Build.VERSION.SDK_INT < 29) {
                 throw new IllegalStateException("ELF TLS requires a 64-bit probe on API 29+");
             }
             for (int i = 0; i < errors.length; ++i) {
                 final int index = i;
                 Thread worker = new Thread(() -> {
                     try {
-                        System.loadLibrary("tapshift_arm64_tls");
-                        errors[index] = tlsWorker(index, rounds);
+                        System.loadLibrary("tapshift_arm64_" + mode);
+                        errors[index] = loader ? loaderWorker(index) : tlsWorker(index, rounds);
                     } catch (RuntimeException | LinkageError error) {
                         errors[index] = error.toString();
                     } finally {
                         done.countDown();
                     }
-                }, "tls-" + index);
+                }, mode + "-" + index);
                 worker.setDaemon(true);
                 worker.start();
             }
             if (!done.await(15, TimeUnit.SECONDS)) {
-                throw new IllegalStateException("TLS workers timed out");
+                throw new IllegalStateException(mode + " workers timed out");
+            }
+            if (loader) {
+                result.putString("loader_dlopen", errors[0]);
+                result.putString("loader_dlsym", errors[1]);
             }
             for (String status : errors) {
                 if (!"pass".equals(status)) {
-                    throw new IllegalStateException(status == null ? "TLS worker failed" : status);
+                    throw new IllegalStateException(status == null ? mode + " worker failed" : status);
                 }
             }
-            result.putString("tls_rounds", Integer.toString(rounds));
-            result.putString("tls_threads", "2 Java + 2 pthread");
+            if (!loader) {
+                result.putString("tls_rounds", Integer.toString(rounds));
+                result.putString("tls_threads", "2 Java + 2 pthread");
+            }
             passed = true;
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
-            result.putString("tls_error", "Interrupted");
+            result.putString(mode + "_error", "Interrupted");
         } catch (RuntimeException error) {
-            result.putString("tls_error", error.toString());
+            result.putString(mode + "_error", error.toString());
         }
-        result.putString("tapshift_tls", passed ? "pass" : "fail");
+        result.putString("tapshift_" + mode, passed ? "pass" : "fail");
         finish(passed ? Activity.RESULT_OK : Activity.RESULT_CANCELED, result);
     }
 

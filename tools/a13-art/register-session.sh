@@ -29,12 +29,18 @@ if [[ $# == 1 && $1 == --remove ]]; then
         [[ ! -L $units/$unit ]] && cmp -s "$base/$unit" "$units/$unit" || die 'unexpected service definition'
     done
     [[ ! -L $dropin ]] && condition | cmp -s - "$dropin" || die 'unexpected service condition'
+    # Close the listener before checking for an in-flight connection. A
+    # refused removal must leave an existing listener usable for retries.
+    if systemctl is-active --quiet "$socket"; then
+        trap 'systemctl start "$socket"' EXIT
+    fi
     systemctl stop "$socket"
-    [[ -z $(systemctl list-units --plain --no-legend --state=activating,active 'tapshift-waydroid-a13-start@*.service') ]] ||
-        die 'wait for activation to finish before removal'
+    pending=$(systemctl list-units --plain --no-legend --state=activating,active 'tapshift-waydroid-a13-start@*.service')
+    [[ -z $pending ]] || die 'wait for activation to finish before removal'
     [[ $(systemctl show tapshift-waydroid-a13.service -p ActiveState --value) == inactive ]] ||
         die 'stop the private Android session before removal'
     systemctl disable "$socket"
+    trap - EXIT
     for unit in "$socket" "$handler"; do
         unlink "$units/$unit"
         unlink "$base/$unit"
@@ -51,7 +57,6 @@ uid=$1
     die 'the stock Waydroid service must already be inactive'
 [[ $(getenforce) == Enforcing && -f /var/lib/waydroid/waydroid.cfg && -d /var/lib/waydroid/rootfs ]] ||
     die 'requires an initialized Waydroid host with SELinux Enforcing'
-[[ $(rpm -q --qf '%{VERSION}' waydroid) == 1.6.3 ]] || die 'requires Waydroid 1.6.3'
 for path in "$base/bin" "$base/bin/tapshift" "$base/bin/start-session.sh" "$base/layer"; do
     [[ $(realpath -e "$path") == "$path" && $(stat -c %u "$path") == 0 ]] &&
         (( (8#$(stat -c %a "$path") & 0022) == 0 )) || die "expected a root-controlled path: $path"
@@ -63,6 +68,11 @@ done
 [[ ! -L ${dropin%/*} ]] || die 'unexpected service directory'
 [[ -x $base/bin/tapshift && -f $base/bin/start-session.sh && -d $base/layer ]] ||
     die 'incomplete installation'
+# Fail before reserving Waydroid, including on an incompatible OTA. Use
+# the same executable and memory limits as a subsequent cold activation.
+systemd-run --quiet --collect --wait --pipe -p MemoryHigh=256M -p MemorySwapMax=0 \
+    -p NoNewPrivileges=yes -p Wants=dev-binderfs.mount -p After=dev-binderfs.mount \
+    -- /usr/bin/bash "$base/bin/start-session.sh" "$uid" --check </dev/null 2>&1 | cat >&2
 created=()
 fresh=
 enabling=false

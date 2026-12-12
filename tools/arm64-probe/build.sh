@@ -25,6 +25,8 @@ if [[ -n ${ANDROID_NDK_HOME:-} ]]; then
         -Wl,-soname,libtapshift_arm64_probe.so "$src/arm64.c" -o "$lib/libtapshift_arm64_probe.so"
     "$cc" "${flags[@]}" -Wl,-soname,libregistered.so \
         "$src/registered.c" -o "$lib/libregistered.so"
+    "$cc" "${flags[@]}" -Wl,-soname,libtapshift_arm64_loader.so \
+        "$src/loader.c" -ldl -o "$lib/libtapshift_arm64_loader.so"
     # API 29 enables ELF TLS in the NDK. Earlier targets use emulated TLS.
     "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang" \
         "${flags[@]}" -Wl,-soname,libtapshift_arm64_tls.so "$src/tls.c" -o "$lib/libtapshift_arm64_tls.so"

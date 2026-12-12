@@ -7,7 +7,7 @@ umask 077
 cd /
 die() { echo "TapShift: $*" >&2; exit 1; }
 [[ $EUID == 0 && ( $# == 1 || $# == 2 ) && $1 =~ ^[1-9][0-9]{2,8}$ ]] ||
-    die 'usage: start-session.sh desktop-uid [session.XXXXXXXX] (as root)'
+    die 'usage: start-session.sh desktop-uid [session.XXXXXXXX | --check] (as root)'
 desktop_uid=$1
 [[ $(id -u "$desktop_uid") == "$desktop_uid" ]] || die 'unknown desktop user'
 [[ $(getenforce) == Enforcing ]] || die 'requires SELinux Enforcing'
@@ -47,6 +47,36 @@ homes=$(realpath -e /home)
 [[ $homes == /home || $homes == /var/home ]] || die 'unsupported home layout'
 desktop_home=$(realpath -e "$(getent passwd "$desktop_uid" | cut -d: -f6)")
 [[ $desktop_home == "$homes/"* ]] || die 'unsupported user home'
+(( (8#$(stat -c %a "$base") & 0011) == 0011 )) || die 'desktop user needs search access to the profile directory'
+
+# The stock unit normally creates these links at boot. Check the complete
+# set before doing any work or publishing the first link.
+missing=()
+for node in binder hwbinder vndbinder; do
+    src=/dev/binderfs/$node
+    dst=/dev/$node
+    [[ -c $src ]] || die "missing binderfs device: $src"
+    if [[ -e $dst || -L $dst ]]; then
+        [[ $dst -ef $src ]] || die "conflicting Binder device: $dst"
+    else
+        missing+=("$node")
+    fi
+done
+
+# Scratch belongs only to this invocation until systemd takes over. Never
+# remove a persistent profile or a directory containing user data here.
+scratch=
+discard_scratch() {
+    if [[ $scratch =~ ^/run/tapshift-a13-stage\.[a-zA-Z0-9]{8}$ ]]; then
+        rm -rf --one-file-system -- "$scratch"
+    fi
+}
+trap discard_scratch EXIT
+if [[ ${2:-} == --check ]]; then
+    scratch=$(mktemp -d /run/tapshift-a13-stage.XXXXXXXX)
+    "$binary" pc arm64 prepare-waydroid "$images" "$base/layer" "$scratch/work" >/dev/null
+    exit 0
+fi
 
 # Regenerate the system layer even on resume. Only reuse /data when the
 # administrator selected this user's exact previous profile.
@@ -58,7 +88,6 @@ if [[ $# == 2 ]]; then
         die 'expected a private profile for this desktop user'
 fi
 runtime=tapshift-waydroid-a13
-scratch=
 if [[ -L /etc/tapshift-waydroid-a13 ]]; then
     [[ ${data:-} == "$(readlink /etc/tapshift-waydroid-a13)" ]] || die 'another profile is selected'
     # Keep repeat activations bounded. systemd owns the scratch layer until
@@ -72,7 +101,7 @@ else
     chmod 0711 "$profile"
     workspace=BindPaths=$profile/work:/var/lib/waydroid
 fi
-if ! "$binary" pc arm64 prepare-waydroid "$images" "$base/layer" "$profile/work"; then
+if ! "$binary" pc arm64 prepare-waydroid "$images" "$base/layer" "$profile/work" >/dev/null; then
     rmdir "$profile" 2>/dev/null || true
     die 'profile preparation failed'
 fi
@@ -103,17 +132,8 @@ sed -n 's|  system/|  /var/lib/waydroid/rootfs/system/|p' "$notice/SHA256SUMS" >
 [[ $(wc -l <"$notice/mounted.sha256") == 72 ]] || die 'incomplete system manifest'
 echo 'exec /usr/bin/sha256sum --strict --quiet -c /var/lib/waydroid/notice/mounted.sha256' >"$notice/verify.sh"
 unit=tapshift-waydroid-a13.service
-# The stock unit normally creates these links at boot. Both the desktop
-# Waydroid client and the container need the same binderfs devices.
-for node in binder hwbinder vndbinder; do
-    src=/dev/binderfs/$node
-    dst=/dev/$node
-    [[ -c $src ]] || die "missing binderfs device: $src"
-    if [[ -e $dst || -L $dst ]]; then
-        [[ $dst -ef $src ]] || die "conflicting Binder device: $dst"
-    else
-        ln -sT "$src" "$dst"
-    fi
+for node in "${missing[@]}"; do
+    ln -sT "/dev/binderfs/$node" "/dev/$node"
 done
 systemd-run --collect --unit="$unit" --service-type=exec \
     -p WorkingDirectory=/ -p UMask=0022 \
@@ -146,6 +166,7 @@ systemd-run --collect --unit="$unit" --service-type=exec \
         echo "lxc.hook.pre-start = /usr/bin/bash /var/lib/waydroid/notice/verify.sh" >>"$lxc"
         exec /usr/bin/waydroid container start
     ' tapshift-a13 "$work_id" "$image_id" "$scratch"
+trap - EXIT
 
 pid=$(systemctl show "$unit" -p MainPID --value)
 for ((i=0;i<150;i++)); do
@@ -154,7 +175,8 @@ for ((i=0;i<150;i++)); do
             awk -v pid="$pid" '$1=="id.waydro.Container" && $2==pid {found=1} END {exit !found}'; then
         # Publish only after the actual container service owns its bus name.
         if ln -sT "$data" /run/tapshift-waydroid-a13/data; then
-            printf 'XDG_DATA_HOME=%s\n' "$data"
+            # A cancelled desktop operation may already have closed the socket.
+            if [[ -z $scratch ]]; then printf 'XDG_DATA_HOME=%s\n' "$data"; fi
             exit 0
         fi
         break

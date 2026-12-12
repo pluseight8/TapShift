@@ -79,6 +79,16 @@ class StageTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Unexpected Teto'):
             assemble.check_bridge(self.port, self.root)
 
+    def test_guest_linker_is_pinned_before_running_the_assembler(self):
+        linker = self.root / 'bin/arm64/linker64'
+        linker.parent.mkdir(parents=True)
+        linker.write_bytes(b'unknown guest Bionic')
+        with patch.object(assemble.subprocess, 'run') as command:
+            with self.assertRaisesRegex(ValueError, 'Unexpected Teto guest linker'):
+                assemble.align_guest_dlerror(self.root, self.root)
+            command.assert_not_called()
+        self.assertEqual(linker.read_bytes(), b'unknown guest Bionic')
+
     def test_assembly_excludes_adapter_stubs_and_incompatible_vulkan(self):
         prefix = 'teto-a13/system/'
         real = 'lib64/libberberis_arm64_real.so'

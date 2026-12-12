@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import zipfile
@@ -29,6 +30,32 @@ COMMON = (
     'lib64/libberberis_exec_region.so', 'lib64/libcxx.so',
 )
 GUEST_PATH = re.compile(r'teto-a13/system/(lib64/arm64/[a-zA-Z0-9_+.-]+\.so)')
+PORT_LINKER = 'bb1db2f86364b27f918a304e6ab4d82e3979c3465f5cc5e210a9fc9a46c48d45'
+API33_LINKER = '61e021ed97c9c847327d7813d1553e77f37f673f1f9a3424bf0090fe6f44be03'
+
+
+def align_guest_dlerror(system, work):
+    """Adapt only the pinned open-source Bionic guest in our unpublished tree."""
+    linker = system / 'bin/arm64/linker64'
+    require(sha256(linker) == PORT_LINKER, 'Unexpected Teto guest linker')
+    ndk = os.environ.get('ANDROID_NDK_HOME')
+    require(ndk, 'Set ANDROID_NDK_HOME to the Android NDK r29 directory')
+    tools = Path(ndk) / 'toolchains/llvm/prebuilt/linux-x86_64/bin'
+    source = Path(__file__).with_name('linker-dlerror.S')
+    obj, table = work / 'dlerror.o', work / 'dlerror.bin'
+    subprocess.run([tools / 'clang', '--target=aarch64-linux-android33',
+                    '-c', source, '-o', obj], check=True)
+    subprocess.run([tools / 'llvm-objcopy', '-O', 'binary', '--only-section=.text',
+                    obj, table], check=True)
+    layout = struct.Struct('<I4s4s')
+    records = table.read_bytes()
+    require(len(records) == 22 * layout.size, 'Incomplete guest dlerror layout')
+    image = bytearray(linker.read_bytes())
+    for pos, original, api33 in layout.iter_unpack(records):
+        require(image[pos:pos + 4] == original, f'Unexpected guest dlerror layout at {pos:#x}')
+        image[pos:pos + 4] = api33
+    linker.write_bytes(image)
+    require(sha256(linker) == API33_LINKER, 'Unexpected API 33 guest linker')
 
 
 def check_art(libdir):
@@ -106,12 +133,14 @@ def assemble(port, vulkan, art, bridge, destination):
             stage_guest(archive, system)
             for name in ('NOTICE', 'LICENSE.teto'):
                 (result / name).write_bytes(archive.read('teto-a13/' + name))
+        align_guest_dlerror(system, Path(tmp))
         require(sha256(bridge / 'LICENSE.teto') == sha256(result / 'LICENSE.teto'),
                 'Different Teto licenses in source tree and Android port')
         shutil.copyfile(bridge / 'NOTICE.teto', result / 'NOTICE.teto')
         require(sha256(result / 'NOTICE.teto') == NOTICE_SHA256, 'Unexpected Teto notice')
         with (result / 'NOTICE').open('a', encoding='utf-8') as notice:
             notice.write('\nTapShift Android 13 build changes are in teto-android13.patch.\n'
+                         'The ARM64 Bionic linker uses Android 13 dlerror fields (linker-dlerror.S).\n'
                          'The prebuilt bridge and RegisterNatives shim are excluded.\n'
                          'See NOTICE.teto and LICENSE.teto for the rebuilt bridge.\n')
         shutil.copyfile(Path(__file__).resolve().parents[1] / 'a13-art/LICENSE',
