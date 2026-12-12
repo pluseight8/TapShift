@@ -96,6 +96,7 @@ fn cold_start_retries_only_a_stopped_session_without_a_listener_once() {
         let path = temp.path();
         let _wayland = UnixListener::bind(path.join("wayland-test")).unwrap();
         fs::write(path.join("prepared"), "").unwrap();
+        fs::write(path.join("multi_windows"), "").unwrap();
         let mut cli = Command::new("timeout");
         fixture_env(&mut cli, path);
         let output = cli
@@ -255,6 +256,54 @@ fn setup_session_calls(calls: &str) -> Vec<&str> {
                 || c.contains("Manager.Stop")
         })
         .collect()
+}
+
+#[test]
+fn pc_start_prepares_windows_once_only_for_its_own_play_session() {
+    for (session, package, restart) in [
+        ("stopped", PLAY, true),
+        ("running", PLAY, false),
+        ("stopped", "com.android.deskclock", false),
+    ] {
+        let temp = session_fixture();
+        let path = temp.path();
+        let _wayland = UnixListener::bind(path.join("wayland-test")).unwrap();
+        fs::write(path.join("prepared"), "").unwrap();
+        let mut cli = Command::new("timeout");
+        fixture_env(&mut cli, path);
+        let output = cli
+            .args(["15", TAPSHIFT, "pc", "start"])
+            .env("WAYLAND_DISPLAY", "wayland-test")
+            .env("TEST_LAUNCHABLE_PACKAGE", package)
+            .env("TEST_SESSION", session)
+            .output()
+            .unwrap();
+        let calls = fixture_calls(path, &output);
+        let evidence = format!("{session} {package}: {output:?}\n{calls}");
+        assert!(output.status.success(), "{evidence}");
+        assert_eq!(
+            calls.matches(STOP_OWNED).count(),
+            usize::from(restart),
+            "{evidence}"
+        );
+        assert_eq!(
+            calls.matches("waydroid prop set ").count(),
+            usize::from(restart),
+            "{evidence}"
+        );
+        assert_eq!(
+            calls.matches("waydroid app list").count(),
+            1 + usize::from(restart),
+            "{evidence}"
+        );
+        assert_eq!(path.join("multi_windows").exists(), restart, "{evidence}");
+        assert!(
+            !calls.contains("session stop")
+                && !calls.contains("app launch")
+                && !calls.contains("app intent"),
+            "{evidence}"
+        );
+    }
 }
 
 #[test]

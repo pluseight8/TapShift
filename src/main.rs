@@ -27,6 +27,7 @@ tapshift doctor            Проверить состояние Android-сре�
 tapshift pc start          Загрузить Android в подготовленном Waydroid
 tapshift pc setup          Подготовить Android с Google Apps через Waydroid
 tapshift pc check-arm64    Выполнить ARM64-пробу в активной сессии Waydroid
+tapshift pc arm64 prepare-waydroid IMAGES LAYER OUTPUT  Собрать отдельный каталог Waydroid 13 без изменения системы
 tapshift pc arm64 prepare  Подготовить отдельный профиль Android 17
 tapshift pc arm64 prepare-image IMAGE SHA256  Проверить и подготовить локальный образ Guesthouse
 tapshift pc arm64 prepare-verified-image IMAGE SHA256 VARS SHA256  Импортировать образ с Secure Boot и Android Verified Boot
@@ -80,6 +81,12 @@ fn main() -> ExitCode {
         [pc, action] if pc == "pc" && action == "setup" => desktop::prepare_pc().map(str::to_owned),
         #[cfg(target_os = "linux")]
         [pc, action] if pc == "pc" && action == "check-arm64" => runtime::check_arm64(),
+        #[cfg(target_os = "linux")]
+        [pc, arm64, action, images, layer, output]
+            if pc == "pc" && arm64 == "arm64" && action == "prepare-waydroid" =>
+        {
+            runtime::waydroid_profile::prepare(images.as_ref(), layer.as_ref(), output.as_ref())
+        }
         #[cfg(target_os = "linux")]
         [pc, arm64, action, image, sha256]
             if pc == "pc" && arm64 == "arm64" && action == "prepare-image" =>

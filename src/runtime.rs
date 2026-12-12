@@ -6,6 +6,11 @@ mod abi;
 pub mod arm64;
 
 #[cfg(target_os = "linux")]
+mod waydroid_layer;
+#[cfg(target_os = "linux")]
+pub(crate) mod waydroid_profile;
+
+#[cfg(target_os = "linux")]
 mod adb;
 #[cfg(target_os = "linux")]
 pub(crate) use adb::private::serve as serve_adb;
@@ -944,9 +949,14 @@ mod linux {
         let (deadline, _lock) = action()?;
         let apps = ready_apps(deadline)?;
         let user = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline)?;
-        Ok(if !ready_store(&apps, user.as_ref(), deadline)? {
-            "Android загрузился. В этой среде нет запускаемого Google Play."
-        } else if user.is_some() {
+        if !ready_store(&apps, user.as_ref(), deadline)? {
+            return Ok("Android загрузился. В этой среде нет запускаемого Google Play.".into());
+        }
+        // Only this process can prove it started the session. A later
+        // `store --verify` must treat a running session as external.
+        let owner = apps.owned_session(deadline);
+        let user = prepare_owned_windows(owner.as_deref(), user, deadline)?;
+        Ok(if user.is_some() {
             "Android загрузился. Подпись Google Play подтверждена."
         } else {
             "Android загрузился. Найден com.android.vending. Подпись магазина не проверена."
@@ -984,22 +994,27 @@ mod linux {
                 return Err(error);
             }
         };
-        if let Some(owner) = owner {
-            let setup = WindowSetup::inspect(deadline)?;
-            if !setup.is_ready() {
-                let (apps, user) = restart_window_session(
-                    setup,
-                    user.as_ref(),
-                    Some(&owner),
-                    deadline,
-                    || Ok(()),
-                )?;
-                if !ready_store(&apps, user.as_ref(), deadline)? {
-                    return Err("После перезапуска Waydroid не нашёл Google Play.".into());
-                }
-            }
+        prepare_owned_windows(owner.as_deref(), user, deadline).map(|_| ())
+    }
+
+    fn prepare_owned_windows(
+        owner: Option<&str>,
+        user: Option<AndroidUser>,
+        deadline: Instant,
+    ) -> Result<Option<AndroidUser>, String> {
+        let Some(owner) = owner else {
+            return Ok(user);
+        };
+        let setup = WindowSetup::inspect(deadline)?;
+        if setup.is_ready() {
+            return Ok(user);
         }
-        Ok(())
+        let (apps, user) =
+            restart_window_session(setup, user.as_ref(), Some(owner), deadline, || Ok(()))?;
+        if !ready_store(&apps, user.as_ref(), deadline)? {
+            return Err("После перезапуска Waydroid не нашёл Google Play.".into());
+        }
+        Ok(user)
     }
 
     fn restart_for_windows(

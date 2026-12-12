@@ -13,6 +13,14 @@ pub(super) fn clean_command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
+pub(super) fn waydroid_command(executable: &str) -> Result<Command, String> {
+    let mut command = clean_command(executable);
+    if let Some(data) = super::waydroid_profile::active_data_home()? {
+        command.env("XDG_DATA_HOME", data);
+    }
+    Ok(command)
+}
+
 pub(super) fn run(program: &str, args: &[&str], deadline: Instant) -> Result<String, String> {
     let budget = deadline
         .saturating_duration_since(Instant::now())
@@ -22,7 +30,12 @@ pub(super) fn run(program: &str, args: &[&str], deadline: Instant) -> Result<Str
     }
 
     // Send SIGKILL at the deadline, including to child processes in the command group.
-    let result = clean_command("timeout")
+    let mut timeout = if program == "waydroid" {
+        waydroid_command("timeout")?
+    } else {
+        clean_command("timeout")
+    };
+    let result = timeout
         .args([
             "--signal=KILL",
             &format!("{:.3}s", budget.as_secs_f64().max(0.001)),

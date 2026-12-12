@@ -1,0 +1,101 @@
+#!/usr/bin/bash
+# Administrator entry point for a dedicated Waydroid host. The desktop app
+# never elevates privileges, installs a service or stops the stock container.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin
+umask 077
+cd /
+die() { echo "TapShift: $*" >&2; exit 1; }
+[[ $EUID == 0 && ( $# == 1 || $# == 2 ) && $1 =~ ^[1-9][0-9]{2,8}$ ]] ||
+    die 'usage: start-session.sh desktop-uid [session.XXXXXXXX] (as root)'
+desktop_uid=$1
+[[ $(id -u "$desktop_uid") == "$desktop_uid" ]] || die 'unknown desktop user'
+[[ $(getenforce) == Enforcing ]] || die 'requires SELinux Enforcing'
+[[ $(rpm -q --qf '%{VERSION}' waydroid) == 1.6.3 ]] || die 'requires Waydroid 1.6.3'
+[[ $(systemctl show waydroid-container.service -p ActiveState --value) == inactive ]] ||
+    die 'the stock Waydroid service must already be inactive'
+names=$(busctl --system --acquired --list --no-legend)
+if grep -E '^id\.waydro\.Container ' <<<"$names" >/dev/null; then
+    die 'a Waydroid container is already running'
+fi
+
+# Only administrator-provided inputs. Never mount a directory supplied by a
+# desktop process over the system installation, even in a private namespace.
+base=/var/lib/tapshift-a13
+binary=/usr/local/libexec/tapshift/tapshift
+images=/var/lib/waydroid/images
+if [[ ! -e $images ]]; then
+    images=/usr/share/waydroid-extra/images
+fi
+trusted() {
+    local path=$1
+    [[ $(realpath -e "$path") == "$path" ]] || die "unexpected path: $path"
+    while [[ -n $path ]]; do
+        [[ $(stat -c %u "$path") == 0 ]] && (( (8#$(stat -c %a "$path") & 0022) == 0 )) ||
+            die "expected a root-controlled path: $path"
+        path=${path%/*}
+    done
+}
+trusted "$base/layer"
+trusted "$binary"
+trusted "$images/system.img"
+trusted "$images/vendor.img"
+homes=$(realpath -e /home)
+[[ $homes == /home || $homes == /var/home ]] || die 'unsupported home layout'
+desktop_home=$(realpath -e "$(getent passwd "$desktop_uid" | cut -d: -f6)")
+[[ $desktop_home == "$homes/"* ]] || die 'unsupported user home'
+
+# Regenerate the system layer even on resume. Only reuse /data when the
+# administrator selected this user's exact previous profile.
+if [[ $# == 2 ]]; then
+    [[ $2 =~ ^session\.[a-zA-Z0-9]{8}$ ]] || die 'invalid profile name'
+    trusted "$base/$2"
+    data=$base/$2/user
+    [[ -d $data && ! -L $data && $(stat -c %u:%a "$data") == "$desktop_uid:700" ]] ||
+        die 'expected a private profile for this desktop user'
+fi
+profile=$(mktemp -d "$base/session.XXXXXXXX")
+chmod 0711 "$profile"
+"$binary" pc arm64 prepare-waydroid "$images" "$base/layer" "$profile/work"
+if [[ $# == 1 ]]; then
+    data=$profile/user
+    install -d -o "$desktop_uid" -m 0700 "$data"
+fi
+work_id=$(stat -c %d:%i "$profile/work")
+image_id=$(stat -c %d:%i "$images")
+unit=tapshift-waydroid-a13.service
+systemd-run --collect --unit="$unit" --service-type=exec \
+    -p WorkingDirectory=/ -p UMask=0022 \
+    -p RuntimeDirectory=tapshift-waydroid-a13 \
+    -p "TemporaryFileSystem=$homes:ro" \
+    -p "BindReadOnlyPaths=$images:/etc/waydroid-extra/images" \
+    -p "BindPaths=$profile/work:/var/lib/waydroid" \
+    -- /usr/bin/bash -euc '
+        mountpoint -q /var/lib/waydroid
+        test "$(stat -c %d:%i /var/lib/waydroid)" = "$1"
+        test "$(stat -c %d:%i /etc/waydroid-extra/images)" = "$2"
+        test -f /etc/waydroid-extra/images/system.img
+        test -f /etc/waydroid-extra/images/vendor.img
+        test ! -e /var/lib/waydroid/rootfs
+        /usr/sbin/restorecon -RF /var/lib/waydroid
+        /usr/bin/waydroid init
+        grep -Fxq "images_path = /etc/waydroid-extra/images" /var/lib/waydroid/waydroid.cfg
+        grep -Fxq "ro.dalvik.vm.native.bridge=libberberis_arm64.so" /var/lib/waydroid/waydroid_base.prop
+        ln -s "$3" /run/tapshift-waydroid-a13/data
+        exec /usr/bin/waydroid container start
+    ' tapshift-a13 "$work_id" "$image_id" "$data"
+
+pid=$(systemctl show "$unit" -p MainPID --value)
+for ((i=0;i<150;i++)); do
+    systemctl is-active --quiet "$unit" || break
+    if [[ $pid != 0 ]] && busctl --system --acquired --list --no-legend |
+            awk -v pid="$pid" '$1=="id.waydro.Container" && $2==pid {found=1} END {exit !found}'; then
+        printf 'XDG_DATA_HOME=%s\n' "$data"
+        exit 0
+    fi
+    sleep .2
+done
+if [[ $pid != 0 && $(systemctl show "$unit" -p MainPID --value) == "$pid" ]]; then
+    systemctl stop "$unit"
+fi
+die "startup failed, inspect journalctl -u $unit"

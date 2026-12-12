@@ -93,6 +93,11 @@ fn window_changes(
 }
 
 fn keyboard_layout() -> Option<(PathBuf, String)> {
+    // The host rootfs belongs to the stock service. Its keymap must never
+    // be copied into an Android profile mounted in a separate namespace.
+    if super::waydroid_profile::active_data_home().ok()?.is_some() {
+        return None;
+    }
     let home = env::var_os("HOME").map(PathBuf::from)?;
     let data = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)

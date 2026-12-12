@@ -1,0 +1,306 @@
+//! Build the Waydroid work tree off-line. No package data, user configuration,
+//! bind mounts or Google binaries are copied into the generated directory.
+use rustix::fs::{CWD, Mode, OFlags, RenameFlags, open, openat, renameat_with};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+// Raw images, not OTA ZIP digests. Both are part of the tested product.
+// A matching CPU architecture alone isn't enough to replace flattened ART.
+const IMAGES: [(&str, u64, &str); 2] = [
+    (
+        "system.img",
+        2_582_528_000,
+        "be76fbdf8407c5e827a034059daf31f3b847bad296ef8369e9d00278831941f6",
+    ),
+    (
+        "vendor.img",
+        562_388_992,
+        "c49c75c0e703bac7f1495e6db0e9232390a6539b3d732999dd601c63cb01bdd3",
+    ),
+];
+
+// Waydroid writes these to waydroid_base.prop at initialization. The bridge
+// supports ARM64 libraries. Standalone guest executables and ARM32 are off.
+const CONFIG: &str = "[waydroid]
+mount_overlays = True
+auto_adb = False
+
+[properties]
+ro.enable.native.bridge.exec64 = 0
+ro.enable.native.bridge.exec = 0
+ro.product.cpu.abilist = x86_64,arm64-v8a,x86
+ro.product.cpu.abilist32 = x86
+ro.product.cpu.abilist64 = x86_64,arm64-v8a
+ro.dalvik.vm.native.bridge = libberberis_arm64.so
+ro.dalvik.vm.isa.arm64 = x86_64
+ro.berberis.flags = android-mmap-noreserve
+";
+
+fn image_matches(dir: &File, name: &str, size: u64, digest: &str) -> io::Result<bool> {
+    let fd = openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let file = File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != size {
+        return Ok(false);
+    }
+    let mut sha = Sha256::new();
+    let mut input = file.take(size + 1);
+    let mut buf = vec![0; 256 * 1024];
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        sha.update(&buf[..n]);
+    }
+    Ok(input.limit() == 1 && format!("{:x}", sha.finalize()) == digest)
+}
+
+fn check_images(images: &Path) -> Result<(), String> {
+    let dir = File::from(
+        open(
+            images,
+            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("Не удалось открыть каталог образов Waydroid. {e}"))?,
+    );
+    for (name, len, digest) in IMAGES {
+        if !image_matches(&dir, name, len, digest)
+            .map_err(|e| format!("Не удалось проверить {name}. {e}"))?
+        {
+            return Err(format!(
+                "{name} отличается от проверенного образа Waydroid 13. Требуется совместимая сборка ART и Native Bridge."
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn virtio_gpu(uevent: &str) -> bool {
+    uevent.lines().any(|line| line == "DRIVER=virtio-pci")
+        && uevent.lines().any(|line| line == "PCI_ID=1AF4:1050")
+}
+
+fn single_virtio_gpu() -> bool {
+    let Ok(nodes) = fs::read_dir("/dev/dri") else {
+        return false;
+    };
+    let mut devices = nodes.filter(|n| match n {
+        Ok(e) => e.file_name().as_encoded_bytes().starts_with(b"renderD"),
+        Err(_) => true,
+    });
+    let Some(Ok(node)) = devices.next() else {
+        return false;
+    };
+    devices.next().is_none()
+        && fs::read_to_string(
+            Path::new("/sys/class/drm")
+                .join(node.file_name())
+                .join("device/uevent"),
+        )
+        .is_ok_and(|s| virtio_gpu(&s))
+}
+
+fn write_config(work: &Path) -> io::Result<()> {
+    let mut file = File::create_new(work.join("waydroid.cfg"))?;
+    file.write_all(CONFIG.as_bytes())?;
+    // Waydroid 1.6.3 detects xe and i915 itself but doesn't map virtio-pci
+    // to Mesa's virtio Vulkan HAL. Never force Venus on a physical GPU.
+    if single_virtio_gpu() {
+        file.write_all(b"ro.hardware.vulkan = virtio\n")?;
+    }
+    file.sync_all()
+}
+
+fn publish(work: tempfile::TempDir, destination: &Path) -> io::Result<()> {
+    File::open(work.path())?.sync_all()?;
+    let parent = File::open(destination.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    renameat_with(CWD, work.path(), CWD, destination, RenameFlags::NOREPLACE)?;
+    let _ = work.keep();
+    parent.sync_all()
+}
+
+fn compatible_cpu() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("sse4.2") && std::is_x86_feature_detected!("cmpxchg16b")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+fn protected_directory(dest: &Path, root: &Path) -> bool {
+    dest.starts_with(root) || root.canonicalize().is_ok_and(|r| dest.starts_with(r))
+}
+
+fn in_user_profile(dest: &Path) -> bool {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    [home.map(|h| h.join(".local/share")), data]
+        .into_iter()
+        .flatten()
+        .any(|p| protected_directory(dest, &p.join("waydroid")))
+}
+
+// systemd owns and removes this directory with the transient container.
+// Only Waydroid children inherit the selected XDG path. Never redirect the
+// desktop, the launcher settings or an existing Android installation.
+const SESSION: &str = "/run/tapshift-waydroid-a13";
+const BASE: &str = "/var/lib/tapshift-a13";
+const INVALID: &str =
+    "Не удалось подтвердить отдельный профиль Waydroid для текущего пользователя.";
+
+fn data_path(base: &Path, path: &Path, uid: u32) -> bool {
+    let Some(profile) = path.parent() else {
+        return false;
+    };
+    let Some(id) = profile
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix("session."))
+    else {
+        return false;
+    };
+    profile.parent() == Some(base)
+        && id.len() == 8
+        && id.bytes().all(|c| c.is_ascii_alphanumeric())
+        && path == profile.join("user")
+        && path.canonicalize().is_ok_and(|p| p == path)
+        && path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o777 == 0o700)
+}
+
+pub(super) fn active_data_home() -> Result<Option<PathBuf>, String> {
+    let dir = Path::new(SESSION);
+    match dir.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Ok(m) if m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0 => (),
+        _ => return Err(INVALID.into()),
+    }
+    let path = dir.join("data").read_link().map_err(|_| INVALID)?;
+    if !data_path(Path::new(BASE), &path, super::lifecycle::uid()?) {
+        return Err(INVALID.into());
+    }
+    Ok(Some(path))
+}
+
+pub(crate) fn prepare(images: &Path, layer: &Path, output: &Path) -> Result<String, String> {
+    if !compatible_cpu() {
+        return Err("Мост Waydroid 13 требует x86-64 с SSE4.2 и CMPXCHG16B.".into());
+    }
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dir = parent
+        .canonicalize()
+        .map_err(|e| format!("Нужна существующая родительская папка. {e}"))?;
+    let dest = dir.join(output.file_name().ok_or("Укажите имя нового каталога.")?);
+    if in_user_profile(&dest)
+        || dest.symlink_metadata().is_ok()
+        || [Path::new("/var/lib/waydroid"), images, layer]
+            .iter()
+            .any(|p| protected_directory(&dest, p))
+    {
+        return Err(
+            "Нужен новый каталог вне действующей установки, образов и исходной сборки.".into(),
+        );
+    }
+    check_images(images)?;
+    let work = tempfile::Builder::new()
+        .prefix(".tapshift-waydroid-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(&dir)
+        .map_err(|e| format!("Не удалось создать временный каталог. {e}"))?;
+    super::waydroid_layer::stage(layer, work.path())?;
+    write_config(work.path())
+        .map_err(|e| format!("Не удалось сохранить конфигурацию Waydroid. {e}"))?;
+    publish(work, &dest)
+        .map_err(|e| format!("Не удалось сохранить новый каталог Waydroid. {e}"))?;
+    Ok(format!(
+        "Подготовлен каталог Waydroid 13 с мостом ARM64 в {}. Системная служба и данные Android не изменены.",
+        dest.display()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn checks_image_contents_and_type() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = File::open(tmp.path()).unwrap();
+        let path = tmp.path().join("file");
+        let digest = format!("{:x}", Sha256::digest(b"abc"));
+        fs::write(&path, "abc").unwrap();
+        assert!(image_matches(&dir, "file", 3, &digest).unwrap());
+        symlink(&path, tmp.path().join("link")).unwrap();
+        assert!(image_matches(&dir, "link", 3, &digest).is_err());
+        fs::write(&path, "def").unwrap();
+        assert!(!image_matches(&dir, "file", 3, &digest).unwrap());
+        assert!(!image_matches(&dir, "file", 4, &digest).unwrap());
+    }
+
+    #[test]
+    fn publishing_never_replaces_even_an_empty_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir_in(tmp.path()).unwrap();
+        let dest = tmp.path().join("output");
+        fs::create_dir(&dest).unwrap();
+        let staging = work.path().to_owned();
+        assert!(publish(work, &dest).is_err());
+        assert!(!staging.exists());
+        assert!(dest.is_dir());
+    }
+
+    #[test]
+    fn protects_the_real_data_path_behind_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("waydroid");
+        let data = dir.path().join("real");
+        fs::create_dir(&data).unwrap();
+        symlink(&data, &link).unwrap();
+        assert!(protected_directory(&data.join("child"), &link));
+        assert!(!protected_directory(&dir.path().join("sibling"), &link));
+    }
+
+    #[test]
+    fn profile_selection_requires_exact_path_owner_and_private_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let user = base.join("session.K2iX4xTF/user");
+        fs::create_dir_all(&user).unwrap();
+        fs::set_permissions(&user, fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = fs::metadata(&user).unwrap().uid();
+        assert!(data_path(&base, &user, uid));
+        assert!(!data_path(&base, &user, uid.wrapping_add(1)));
+        assert!(!data_path(&base, &user.join("../user"), uid));
+        symlink(user.parent().unwrap(), base.join("session.11111111")).unwrap();
+        assert!(!data_path(&base, &base.join("session.11111111/user"), uid));
+        fs::set_permissions(&user, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!data_path(&base, &user, uid));
+    }
+
+    #[test]
+    fn only_a_virtio_graphics_device_gets_the_venus_override() {
+        assert!(virtio_gpu("DRIVER=virtio-pci\nPCI_ID=1AF4:1050\n"));
+        assert!(!virtio_gpu("DRIVER=xe\nPCI_ID=8086:B080\n"));
+        assert!(!virtio_gpu("DRIVER=virtio-pci\nPCI_ID=1AF4:1041\n"));
+    }
+}

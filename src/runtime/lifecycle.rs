@@ -1,5 +1,5 @@
 //! Process ownership and coordination of Waydroid actions on the Linux host.
-use super::command::{clean_command, run, waydroid_error};
+use super::command::{run, waydroid_command, waydroid_error};
 use std::{
     env,
     fs::{self, File, OpenOptions, TryLockError},
@@ -117,7 +117,7 @@ impl Startup {
         let output = writer
             .try_clone()
             .map_err(|error| format!("Не удалось открыть журнал запуска Waydroid: {error}"))?;
-        let child = clean_command("waydroid")
+        let child = waydroid_command("waydroid")?
             .args(["session", "start"])
             .process_group(0)
             .stdout(Stdio::from(OwnedFd::from(output)))

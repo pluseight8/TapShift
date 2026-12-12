@@ -241,13 +241,23 @@ def run_case(server, binary, root, mode, action, expected):
     )
     (home / "prepared").touch()
     (home / "booting").touch()
-    if not cold and mode != "window-external":
+    if not cold and mode not in ("window-external", "verify-after-start"):
         (home / "multi_windows").touch()
     env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(home),
                XDG_RUNTIME_DIR=str(home), TEST_WAYDROID_IP=ADDRESS,
                WAYLAND_DISPLAY=str(root / "wayland-test"),
                TEST_LAUNCHABLE_PACKAGE=STORE if mode.removeprefix("verify-") in ("unauthorized", "offline") else "com.android.deskclock",
                TEST_SESSION="stopped" if cold else "running")
+    if mode == "verify-after-start":
+        # The next CLI process must find an already prepared running session
+        # without inheriting the right to stop the previous process's manager.
+        started = subprocess.run([binary, "pc", "start"], env=dict(
+            env, TEST_SESSION="stopped", TEST_LAUNCHABLE_PACKAGE=STORE, TEST_WAYDROID_IP="UNKNOWN"
+        ), capture_output=True, text=True, timeout=15)
+        startup = (home / "calls").read_text()
+        assert started.returncode == 0 and startup.count("Manager.Stop") == 1, (started, startup)
+        assert not case.shell and (home / "multi_windows").exists(), startup
+        (home / "calls").unlink()
     if action == "check-arm64":
         env["TEST_ANDROID_SDK"] = {"arm64-api32": "32", "arm64-invalid-sdk": "unknown"}.get(mode, "33")
     if mode in ("late-lease", "replaced-lease", "window-reconnect", "verify-late"):
@@ -299,7 +309,8 @@ def run_case(server, binary, root, mode, action, expected):
         inventory.append(PACKAGES + GAME)
         if mode not in ("other-installer", "disabled-game", "disconnect"):
             inventory.append(GAME_SIGNATURE)
-    assert case.on_transport[17][:len(inventory)] == inventory, evidence
+    initial_transport = 18 if mode == "verify-after-start" else 17
+    assert case.on_transport[initial_transport][:len(inventory)] == inventory, evidence
     if mode in REJECTED_GAMES:
         assert changes == ["session start"] and not case.on_transport[18], evidence
         assert case.shell == inventory, evidence
@@ -422,6 +433,7 @@ def main():
                 ("long-history", "launch", [start_main(GAME)]),
                 ("listing", "store", [LISTING]),
                 ("verify-late", "store", [LISTING]),
+                ("verify-after-start", "store", [LISTING]),
                 ("verify-unsigned", "store", []),
                 ("verify-unauthorized", "store", []),
                 ("verify-offline", "store", []),
