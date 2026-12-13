@@ -1,6 +1,6 @@
 # Проверка ARM64 в Waydroid
 
-Команда `tapshift pc check-arm64` проверяет, что Android выбрал для пробы `arm64-v8a` в активном профиле. Дважды запускает 64-битный процесс с разными входными данными и сверяет результаты ARM64 с независимыми вычислениями Java и Rust. Проверяются поиск JNI-метода по имени и регистрация двух методов через `RegisterNatives`. У них одинаковая сигнатура `(JI)J`, но [`@CriticalNative`](https://developer.android.com/ndk/guides/jni-tips#faster-native-calls) принимает только числовые аргументы, без `JNIEnv*` и `jclass`. Это отдельная проверка соглашения о вызовах. Она не устанавливает, какие функции использует конкретная игра.
+В выделенной тестовой системе проверьте, что Package Manager выбрал `arm64-v8a` и код действительно исполняется. Проба сверяет результат ARM64 с вычислением Java. Проверяются поиск JNI-метода по имени и регистрация двух методов через `RegisterNatives`. У них одинаковая сигнатура `(JI)J`, но [`@CriticalNative`](https://developer.android.com/ndk/guides/jni-tips#faster-native-calls) принимает только числовые аргументы, без `JNIEnv*` и `jclass`. Это отдельная проверка соглашения о вызовах. Она не устанавливает, какие функции использует конкретная игра.
 
 Соберите пакет в корне репозитория. Нужны JDK, Android SDK Platform 35, Build Tools 35.0.0, [Android NDK r29](https://developer.android.com/ndk/downloads) для Linux x86-64 и `zip`. Переменные `ANDROID_HOME` и `JAVA_HOME` должны указывать на установленные SDK и JDK.
 
@@ -18,7 +18,8 @@ ANDROID_NDK_HOME=/path/to/android-ndk-r29 bash tools/arm64-probe/build.sh /tmp/t
 
 ```sh
 adb -s "$SERIAL" install /tmp/tapshift-arm64-probe.apk
-tapshift pc check-arm64
+adb -s "$SERIAL" shell dumpsys package io.github.pluseight8.tapshiftarm64 | grep primaryCpuAbi
+adb -s "$SERIAL" shell am instrument -w -e jni registered -e seed 734126251 -e rounds 200000 io.github.pluseight8.tapshiftarm64/.Arm64Probe
 adb -s "$SERIAL" uninstall io.github.pluseight8.tapshiftarm64
 ```
 
@@ -28,7 +29,7 @@ adb -s "$SERIAL" uninstall io.github.pluseight8.tapshiftarm64
 am instrument -w -e jni registered -e seed 734126251 -e rounds 200000 io.github.pluseight8.tapshiftarm64/.Arm64Probe
 ```
 
-Для этих аргументов ожидаются `tapshift_arm64=pass`, `tapshift_jni=pass`, одинаковые `actual` и `expected`, `registered=22de775b7c40785`, `critical=6cfc05e05a0cfd76` и `INSTRUMENTATION_CODE: -1`. На Android 13 и новее проба дополнительно вызывает `@CriticalNative` по имени без `RegisterNatives`. Java и Rust независимо проверяют результат `critical_by_name=c5e82870fe320e84`.
+Для этих аргументов ожидаются `tapshift_arm64=pass`, `tapshift_jni=pass`, одинаковые `actual` и `expected`, `registered=22de775b7c40785`, `critical=6cfc05e05a0cfd76` и `INSTRUMENTATION_CODE: -1`. На Android 13 и новее проба дополнительно вызывает `@CriticalNative` по имени без `RegisterNatives`. Код Java проверяет результат `critical_by_name=c5e82870fe320e84`.
 
 При сборке без NDK с помощью `clang` и `ld.lld` доступен только вызов по имени без `-e jni registered`. Такой APK не проходит полную проверку.
 

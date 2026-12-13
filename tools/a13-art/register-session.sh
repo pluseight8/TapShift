@@ -9,17 +9,12 @@ die() { echo "TapShift: $*" >&2; exit 1; }
 base=/var/lib/tapshift-a13
 deploy=
 launchers=
-keep_launchers=true
 if [[ ${1:-} == --launchers ]]; then
     [[ $# -ge 4 && $3 =~ ^[0-9a-f]{64}$ && ( $4 == --install || $4 == --update ) ]] ||
         die 'usage: register-session.sh --launchers DIRECTORY MANIFEST_SHA256 --install|--update ...'
     launchers=$(realpath -e -- "$2")
     launcher_digest=$3
     shift 3
-elif [[ ${1:-} == --without-launchers ]]; then
-    [[ ${2:-} == --update ]] || die 'usage: register-session.sh --without-launchers --update ...'
-    keep_launchers=false
-    shift
 fi
 case ${1:-} in
     --install|--update)
@@ -27,6 +22,7 @@ case ${1:-} in
         # never invoke this path. No code from the Android layer is run.
         [[ ($1 == --install && $# == 4) || ($1 == --update && $# == 5) ]] ||
             die 'usage: register-session.sh --install UID BINARY LAYER | --update UID BINARY LAYER session.XXXXXXXX'
+        [[ $1 == --update || -n $launchers ]] || die 'use --launchers DIRECTORY MANIFEST_SHA256 before --install'
         deploy=$1
         binary=$(realpath -e -- "$3")
         layer=$(realpath -e -- "$4")
@@ -169,9 +165,11 @@ if [[ -n $deploy ]]; then
         done
         printf '%s  %s\n' "$launcher_digest" "$staging/bin/launchers/actions" |
             sha256sum --strict --quiet -c -
-    elif $keep_launchers && [[ $deploy == --update && -d $base/bin/launchers ]]; then
+    elif [[ $deploy == --update && -d $base/bin/launchers ]]; then
         # A graphics update alone must not silently disable the Android checks.
         cp -a -- "$base/bin/launchers" "$staging/bin/launchers"
+    else
+        die 'provide the TapShift entry points with --launchers'
     fi
     # Use Rust's checked descriptor-relative copy. Preserve the manifest
     # and notices. No third-party APK, device data or system images enter the release.

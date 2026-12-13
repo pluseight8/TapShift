@@ -159,7 +159,8 @@ PY
 }
 
 stage_direct_touch() {
-    local work=$1 path=vendor/etc/permissions/tapshift-touch.xml
+    local work=$1 relay=$2 path=vendor/etc/permissions/tapshift-touch.xml
+    [[ $relay =~ ^tapshift-input-[0-9a-f]{10}$ ]] || return 1
     install -d -m755 "$work/overlay/vendor/etc" "$work/overlay/vendor/etc/permissions"
     cat >"$work/overlay/$path" <<'XML'
 <permissions>
@@ -171,9 +172,16 @@ XML
     local digest
     digest=$(sha256sum <"$work/overlay/$path")
     printf '%s  /var/lib/waydroid/rootfs/%s\n' "${digest%% *}" "$path" >>"$work/notice/mounted.sha256"
-    # Never carry a display's capabilities to a different compositor.
-    printf 'grep -Fxq "lxc.mount.entry = /run/user/%s/wayland-0 run/xdg/wayland-0 none rbind,create=file 0 0" /var/lib/waydroid/lxc/waydroid/config_session || exit 1\n' \
-        "$desktop_uid" >>"$work/notice/verify.sh"
+    # Reserve one relay for this launch. Recheck the upstream seat and
+    # panel on every LXC start, including a restart of a mounted profile.
+    # No path or command is supplied by the desktop.
+    {
+        printf 'set -eu\nexport PATH=/usr/sbin:/usr/bin\ndesktop_uid=%s\n' "$desktop_uid"
+        declare -f direct_panel touch_seat
+        printf 'direct_panel || exit 1\ntouch_seat || exit 1\n'
+        printf 'grep -Fxq "lxc.mount.entry = /run/user/%s/%s/w run/xdg/wayland-0 none rbind,create=file 0 0" /var/lib/waydroid/lxc/waydroid/config_session || exit 1\n' \
+            "$desktop_uid" "$relay"
+    } >>"$work/notice/verify.sh"
 }
 
 [[ $(getenforce) == Enforcing ]] || die 'requires SELinux Enforcing'
@@ -204,14 +212,14 @@ trusted() {
 trusted "$base/layer"
 trusted "$binary"
 
-# Optional fixed Android entry points. The administrator supplies the trusted
+# Fixed Android entry points. The administrator supplies the trusted
 # pair with the release, never through an activation request or Android /data.
 launchers=$base/bin/launchers
 launch_id=
 stage_launchers() {
     local work=$1 source=$launchers name file path expected actual
     local -a meta
-    [[ -e $source || -L $source ]] || return 0
+    [[ -d $source && ! -L $source ]] || die 'missing TapShift Play and Game entry points'
     trusted "$source/actions"
     [[ -f $source/actions && $(stat -c %s "$source/actions") == 195 ]] ||
         die 'invalid launcher manifest'
@@ -327,10 +335,10 @@ notice=$profile/work/notice
 sed -n 's|  system/|  /var/lib/waydroid/rootfs/system/|p' "$notice/SHA256SUMS" >"$notice/mounted.sha256"
 [[ $(wc -l <"$notice/mounted.sha256") == 72 ]] || die 'incomplete system manifest'
 stage_launchers "$profile/work"
-panel=0
+panel=
 if direct_panel && touch_seat; then
-    panel=1
-    stage_direct_touch "$profile/work"
+    panel=tapshift-input-$(/usr/bin/python3 -I -S -B -c 'from secrets import token_hex; print(token_hex(5))')
+    stage_direct_touch "$profile/work" "$panel"
     echo 'TapShift: confirmed a direct multi-touch panel and Wayland touch seat' >&2
 fi
 echo 'exec /usr/bin/sha256sum --strict --quiet -c /var/lib/waydroid/notice/mounted.sha256' >>"$notice/verify.sh"
@@ -381,12 +389,11 @@ for ((i=0;i<150;i++)); do
     if [[ $pid != 0 ]] && busctl --system --acquired --list --no-legend |
             awk -v pid="$pid" '$1=="id.waydro.Container" && $2==pid {found=1} END {exit !found}'; then
         # Publish only after the actual container service owns its bus name.
-        if [[ -n $launch_id ]]; then
-            (set -C; printf '%s\n' "$launch_id" >/run/tapshift-waydroid-a13/actions)
-            chmod 0444 /run/tapshift-waydroid-a13/actions
-        fi
-        if ((panel)); then
-            install -m 0444 /dev/null /run/tapshift-waydroid-a13/panel
+        (set -C; printf '%s\n' "$launch_id" >/run/tapshift-waydroid-a13/actions)
+        chmod 0444 /run/tapshift-waydroid-a13/actions
+        if [[ -n $panel ]]; then
+            (set -C; printf '%s\n' "$panel" >/run/tapshift-waydroid-a13/panel)
+            chmod 0444 /run/tapshift-waydroid-a13/panel
         fi
         if ln -sT "$data" /run/tapshift-waydroid-a13/data; then
             # A cancelled desktop operation may already have closed the socket.

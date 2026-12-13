@@ -1,0 +1,18 @@
+.symbol {
+  padding: 21px;
+  border-radius: 24px;
+}
+.symbol.store {
+  color: #15714b;
+  background-color: #cef4dc;
+}
+.symbol.game {
+  color: #254ea1;
+  background-color: #d7e7ff;
+}
+.notice {
+  padding: 12px 12px 12px 18px;
+}
+.layout {
+  border-radius: 12px;
+}

@@ -1,9 +1,0 @@
-#!/bin/sh
-set -eu
-
-appdir=${APPDIR:-}
-if [ -z "$appdir" ]; then
-    appdir=$(dirname -- "$0")
-fi
-
-exec "$appdir/usr/bin/tapshift" "$@"

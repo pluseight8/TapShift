@@ -33,7 +33,7 @@ if [[ -n ${ANDROID_NDK_HOME:-} ]]; then
     "$cc" "${flags[@]}" -Wl,-soname,libtapshift_arm64_gles.so \
         "$src/gles.c" -landroid -lEGL -lGLESv2 -o "$lib/libtapshift_arm64_gles.so"
     "$cc" "${flags[@]}" -Wl,-soname,libtapshift_arm64_vulkan.so -DTAPSHIFT_VK_LIBRARY \
-        "$src/vulkan.c" "$src/../android-probe/vk_probe.c" -lvulkan -o "$lib/libtapshift_arm64_vulkan.so"
+        "$src/vulkan.c" "$src/vk_probe.c" -lvulkan -o "$lib/libtapshift_arm64_vulkan.so"
 else
     "${CLANG:-clang}" --target=aarch64-linux-android26 -O2 -Wall -Wextra -Werror \
         -ffreestanding -fPIC -fno-stack-protector -c "$src/arm64.c" -o "$work/arm64.o"
