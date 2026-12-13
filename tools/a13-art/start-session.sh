@@ -203,6 +203,38 @@ trusted() {
 }
 trusted "$base/layer"
 trusted "$binary"
+
+# Optional fixed Android entry points. The administrator supplies the trusted
+# pair with the release, never through an activation request or Android /data.
+launchers=$base/bin/launchers
+launch_id=
+stage_launchers() {
+    local work=$1 source=$launchers name file path expected actual
+    local -a meta
+    [[ -e $source || -L $source ]] || return 0
+    trusted "$source/actions"
+    [[ -f $source/actions && $(stat -c %s "$source/actions") == 195 ]] ||
+        die 'invalid launcher manifest'
+    mapfile -t meta <"$source/actions"
+    [[ ${#meta[@]} == 3 ]] || die 'invalid launcher count'
+    for expected in "${meta[@]}"; do
+        [[ $expected =~ ^[0-9a-f]{64}$ ]] || die 'invalid launcher digest'
+    done
+    local index=1
+    for name in TapShiftPlay TapShiftGame; do
+        file=$source/$name.apk
+        trusted "$file"
+        [[ -f $file && $(stat -c %s "$file") -le 1048576 ]] || die 'invalid Android launcher'
+        path=system/app/$name/$name.apk
+        install -d -m755 "$work/overlay/system/app" "$work/overlay/system/app/$name"
+        install -m644 "$file" "$work/overlay/$path"
+        actual=$(sha256sum <"$work/overlay/$path")
+        [[ ${actual%% *} == "${meta[index]}" ]] || die 'launcher checksum mismatch'
+        printf '%s  /var/lib/waydroid/rootfs/%s\n' "${meta[index++]}" "$path" >>"$work/notice/mounted.sha256"
+    done
+    launch_id=${meta[0]}
+}
+
 homes=$(realpath -e /home)
 [[ $homes == /home || $homes == /var/home ]] || die 'unsupported home layout'
 desktop_home=$(realpath -e "$(getent passwd "$desktop_uid" | cut -d: -f6)")
@@ -235,6 +267,7 @@ trap discard_scratch EXIT
 if [[ ${2:-} == --check ]]; then
     scratch=$(mktemp -d /run/tapshift-a13-stage.XXXXXXXX)
     "$binary" pc arm64 prepare-waydroid "$images" "$base/layer" "$scratch/work" >/dev/null
+    stage_launchers "$scratch/work"
     exit 0
 fi
 
@@ -293,6 +326,7 @@ image_id=$(stat -c %d:%i "$images")
 notice=$profile/work/notice
 sed -n 's|  system/|  /var/lib/waydroid/rootfs/system/|p' "$notice/SHA256SUMS" >"$notice/mounted.sha256"
 [[ $(wc -l <"$notice/mounted.sha256") == 72 ]] || die 'incomplete system manifest'
+stage_launchers "$profile/work"
 if direct_panel && touch_seat; then
     stage_direct_touch "$profile/work"
     echo 'TapShift: confirmed a direct multi-touch panel and Wayland touch seat' >&2
@@ -345,6 +379,10 @@ for ((i=0;i<150;i++)); do
     if [[ $pid != 0 ]] && busctl --system --acquired --list --no-legend |
             awk -v pid="$pid" '$1=="id.waydro.Container" && $2==pid {found=1} END {exit !found}'; then
         # Publish only after the actual container service owns its bus name.
+        if [[ -n $launch_id ]]; then
+            (set -C; printf '%s\n' "$launch_id" >/run/tapshift-waydroid-a13/actions)
+            chmod 0444 /run/tapshift-waydroid-a13/actions
+        fi
         if ln -sT "$data" /run/tapshift-waydroid-a13/data; then
             # A cancelled desktop operation may already have closed the socket.
             if [[ -z $scratch ]]; then printf 'XDG_DATA_HOME=%s\n' "$data"; fi

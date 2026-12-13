@@ -22,6 +22,8 @@ pub enum Store {
     #[cfg(target_os = "linux")]
     CheckOnOpen,
     #[cfg(target_os = "linux")]
+    AndroidChecks(runtime::EntryInventory),
+    #[cfg(target_os = "linux")]
     EnableWindows {
         signed: bool,
     },
@@ -41,10 +43,11 @@ impl Target {
         }
     }
 
-    pub fn launch(self) -> Result<(), String> {
+    pub fn launch(self) -> Result<&'static str, String> {
         match self {
             Self::Desktop => launch(),
-            Self::Phone => phone::launch(),
+            Self::Phone => phone::launch()
+                .map(|()| "Процесс трансляции запущен. Управление остаётся на телефоне."),
         }
     }
 
@@ -103,7 +106,26 @@ fn inspect_phone() -> Result<Status, String> {
 
 #[cfg(target_os = "linux")]
 pub fn inspect() -> Result<Status, String> {
+    if let Some(entries) = runtime::waydroid_profile::entry_points()? {
+        return runtime::entry_inventory(&entries).map(entry_status);
+    }
     runtime::availability().map(waydroid_status)
+}
+
+#[cfg(target_os = "linux")]
+fn entry_status(inventory: runtime::EntryInventory) -> Status {
+    use runtime::EntryInventory::*;
+    let message = match inventory {
+        NeedsWindows => "Настройте окно Waydroid в разделе Google Play.",
+        GameMissing => "В профиле нет Brawl Stars. Откройте карточку игры в Google Play.",
+        GameListed => "Перед запуском Android проверит подписи и источник установки игры.",
+        Sleeping => "TapShift возобновит Android и проверит установку Brawl Stars из Google Play.",
+    };
+    Status {
+        game: message.into(),
+        launch_label: matches!(inventory, Sleeping | GameListed).then_some("Проверить и запустить"),
+        store: Store::AndroidChecks(inventory),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -212,11 +234,18 @@ pub fn inspect() -> Result<Status, String> {
     })
 }
 
-pub fn launch() -> Result<(), String> {
+pub fn launch() -> Result<&'static str, String> {
     #[cfg(target_os = "linux")]
-    return runtime::launch_game();
+    {
+        if let Some(entries) = runtime::waydroid_profile::entry_points()? {
+            eprintln!("{PRIVATE_WARNING}");
+            runtime::request_android(entries, runtime::AndroidRequest::Game)?;
+            return Ok("Запрос на проверку и запуск Brawl Stars передан Android.");
+        }
+        runtime::launch_game().map(|()| launch_message())
+    }
     #[cfg(windows)]
-    return official::launch_game();
+    return official::launch_game().map(|()| launch_message());
 }
 
 pub fn launch_message() -> &'static str {
@@ -252,7 +281,22 @@ pub fn verified_pc_store(enable_windows: bool) -> Result<&'static str, String> {
 }
 
 #[cfg(target_os = "linux")]
+pub fn request_profile_store(enable_windows: bool) -> Result<Option<&'static str>, String> {
+    let Some(entries) = runtime::waydroid_profile::entry_points()? else {
+        return Ok(None);
+    };
+    eprintln!("{PRIVATE_WARNING}");
+    runtime::request_android(entries, runtime::AndroidRequest::Play { enable_windows })?;
+    Ok(Some(
+        "Запрос на проверку Google Play и открытие карточки Brawl Stars передан Android.",
+    ))
+}
+
+#[cfg(target_os = "linux")]
 fn open_pc_store(enable_windows: bool) -> Result<&'static str, String> {
+    if let Some(message) = request_profile_store(enable_windows)? {
+        return Ok(message);
+    }
     if runtime::waydroid_profile::experimental() {
         return verified_pc_store(enable_windows);
     }
@@ -304,6 +348,20 @@ pub fn open_web() -> Result<(), String> {
 mod tests {
     use super::*;
     use runtime::{Availability, GameState, PlayState};
+
+    #[test]
+    fn on_device_checks_do_not_claim_verified_installs_or_offer_adb() {
+        use runtime::EntryInventory::*;
+        for inventory in [Sleeping, GameListed, GameMissing, NeedsWindows] {
+            let status = entry_status(inventory);
+            assert!(status.store == Store::AndroidChecks(inventory));
+            assert_eq!(
+                status.launch_label.is_some(),
+                matches!(inventory, Sleeping | GameListed)
+            );
+            assert!(!status.game.contains("подтверждены"));
+        }
+    }
 
     #[test]
     fn a_temporary_connection_never_offers_an_unverified_or_restarted_session() {

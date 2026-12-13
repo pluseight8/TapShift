@@ -12,6 +12,14 @@
 
 Android 13 (API 33) и окно 1280×800 удовлетворяют опубликованным требованиям к версии Android и разрешению. Образ объявляет OpenGL ES 3.2, EGL `mesa` и Vulkan HAL `intel`. В XML поставщика заданы функции `android.hardware.touchscreen`, Vulkan 1.1 и Vulkan Hardware Level 1. Эффективный список функций Package Manager и графические возможности в ARM64-игре на этой конфигурации пока не проверены. Модели Waydroid в публичном списке сертифицированных устройств Google нет. Статус текущей сессии проверяется в Google Play по пути **Профиль → Настройки → О приложении → Сертификация Play Protect**. [Системные требования Supercell](https://support.supercell.com/brawl-stars/ru/articles/my-game-crashes.html) · [Список устройств Google](https://storage.googleapis.com/play_public/supported_devices.html) · [Справка Play Protect](https://support.google.com/googleplay/answer/7165974)
 
+### Повторная проверка с ARM64
+
+13 декабря пользователь сообщил, что Google Play в отдельном профиле Waydroid на Bazzite по-прежнему считает Brawl Stars несовместимой. Другие игры Supercell доступны для загрузки. В этом профиле используется Native Bridge, а список ABI включает `arm64-v8a`. Установка моста сама по себе не решила проблему. Статус Play Protect из другого профиля к этой проверке не относится.
+
+В опубликованных списках функций [Brawl Stars 70.888](https://www.apkmirror.com/apk/supercell/brawl-stars/brawl-stars-70-888-release/brawl-stars-70-888-2-android-apk-download/) упоминаются `android.hardware.touchscreen.multitouch` и `android.hardware.touchscreen.multitouch.distinct`. У [Clash of Clans 19.32.18](https://www.apkmirror.com/apk/supercell/clash-of-clans/clash-of-clans-19-32-18-release/clash-of-clans-19-32-18-2-android-apk-download/) указан `android.hardware.faketouch`. Это вторичные источники метаданных. Они не показывают обязательность каждого признака в текущей поставке Play. Установку через них TapShift не поддерживает.
+
+В проверенном профиле Waydroid на несенсорном дисплее Package Manager показывает `touchscreen` и `faketouch`, без двух признаков мультитача. [Android различает физический сенсорный экран и управление указателем](https://developer.android.com/guide/topics/manifest/uses-feature-element#touchscreen-hw-features). [Проверка физической панели](../tools/a13-art/README.md#сенсорный-экран-ноутбука) работает независимо от открытия магазина. На HDMI без сенсорной панели TapShift оставляет штатные свойства. Доказательств, что именно этот фильтр исключил игру, нет.
+
 ### ARM64 на x86-64
 
 | Native Bridge | Происхождение, совместимость и условия |

@@ -245,6 +245,85 @@ pub(crate) fn experimental() -> bool {
     Path::new(SELECTED).is_symlink() || Path::new(SESSION).is_dir()
 }
 
+// Only an administrator-provisioned Android layer can select an entry point.
+// Neither the launcher list nor a file under the user's home is a trust root.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct EntryPoints {
+    home: PathBuf,
+    signer: String,
+}
+
+impl EntryPoints {
+    pub(super) fn package(&self, game: bool) -> String {
+        let target = if game { "game" } else { "play" };
+        format!("io.tapshift.{target}.c{}", self.signer)
+    }
+
+    pub(super) fn require_active(&self) -> Result<(), String> {
+        if active_data_home()?.as_ref() != Some(&self.home)
+            || entry_points()?.as_ref() != Some(self)
+        {
+            return Err(INVALID.into());
+        }
+        Ok(())
+    }
+}
+
+fn read_signer(dir: &Path, records: usize, uid: u32) -> Result<Option<String>, String> {
+    let path = dir.join("actions");
+    let file = match open(
+        &path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(_) => return Err(INVALID.into()),
+    };
+    for path in dir.ancestors() {
+        let parent = path.symlink_metadata().map_err(|_| INVALID)?;
+        if !parent.is_dir() || parent.uid() != uid || parent.mode() & 0o022 != 0 {
+            return Err(INVALID.into());
+        }
+        if !path.starts_with(BASE) || path == Path::new(BASE) {
+            break;
+        }
+    }
+    let metadata = file.metadata().map_err(|_| INVALID)?;
+    if !metadata.is_file()
+        || metadata.uid() != uid
+        || metadata.mode() & 0o022 != 0
+        || metadata.len() != (65 * records) as u64
+        || dir.canonicalize().as_deref().ok() != Some(dir)
+    {
+        return Err(INVALID.into());
+    }
+    let mut bytes = vec![0u8; 65 * records];
+    (&file).read_exact(&mut bytes).map_err(|_| INVALID)?;
+    for line in bytes.as_chunks::<65>().0 {
+        if line[64] != b'\n'
+            || !line[..64]
+                .iter()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+        {
+            return Err(INVALID.into());
+        }
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes[..64]).into_owned()))
+}
+
+pub(crate) fn entry_points() -> Result<Option<EntryPoints>, String> {
+    let (home, signer) = match resolve(selected()?, running()?)? {
+        Profile::Stock => return Ok(None),
+        Profile::Dormant(home) => (
+            home,
+            read_signer(&Path::new(BASE).join("bin/launchers"), 3, 0)?,
+        ),
+        Profile::Active(home) => (home, read_signer(Path::new(SESSION), 1, 0)?),
+    };
+    Ok(signer.map(|signer| EntryPoints { home, signer }))
+}
+
 pub(super) fn active_data_home() -> Result<Option<PathBuf>, String> {
     match resolve(selected()?, running()?)? {
         Profile::Stock => Ok(None),
@@ -351,6 +430,46 @@ pub(crate) fn prepare(images: &Path, layer: &Path, output: &Path) -> Result<Stri
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn android_entry_points_are_bound_to_the_system_layer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let marker = dir.join("actions");
+        let uid = dir.metadata().unwrap().uid();
+        let read = || read_signer(&dir, 1, uid);
+        assert_eq!(read().unwrap(), None);
+        let digest = "d1".repeat(32);
+        let line = format!("{digest}\n");
+        fs::write(&marker, line.repeat(3)).unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read().is_err());
+        let signer = read_signer(&dir, 3, uid).unwrap().unwrap();
+        let points = EntryPoints {
+            home: dir.clone(),
+            signer,
+        };
+        assert_eq!(points.package(true), format!("io.tapshift.game.c{digest}"));
+        assert_eq!(points.package(false), format!("io.tapshift.play.c{digest}"));
+        assert!(points.package(true).len() < 92);
+        for bad in [
+            line.to_ascii_uppercase(),
+            line.replace('1', "."),
+            format!("{digest} "),
+        ] {
+            fs::write(&marker, bad).unwrap();
+            assert!(read().is_err());
+        }
+        fs::write(&marker, line).unwrap();
+        assert_eq!(read().unwrap(), Some(digest));
+        assert!(read_signer(&dir, 1, uid ^ 1).is_err());
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(read().is_err());
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::rename(&marker, dir.join("copy")).unwrap();
+        symlink("copy", &marker).unwrap();
+        assert!(read().is_err());
+    }
 
     #[test]
     fn a_bound_profile_cannot_fall_back_to_stock_or_another_profile() {

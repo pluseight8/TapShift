@@ -46,7 +46,9 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends appstream libdrm-dev libwayland-dev libudev-dev libvulkan-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config unzip zstd
+          sudo apt-get install -y --no-install-recommends appstream libdrm-dev libwayland-dev libudev-dev libvulkan-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config unzip zip zstd
+      - name: Build and verify the two permission-free Waydroid entry points
+        run: tools/waydroid-launch/build.sh "$RUNNER_TEMP/waydroid-launch"
       - name: Test Android buffer allocation with standard and extended VirtIO layouts
         run: |
           recipe="$PWD/tools/guesthouse-android"

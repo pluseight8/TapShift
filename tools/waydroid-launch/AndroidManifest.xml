@@ -1,0 +1,20 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.pluseight8.tapshift.play"
+    android:versionCode="1" android:versionName="1">
+    <queries>
+        <package android:name="com.android.vending" />
+        <package android:name="com.supercell.brawlstars" />
+    </queries>
+    <application android:allowBackup="false" android:label="TapShift"
+        android:theme="@android:style/Theme.Material.Dialog.Alert">
+        <activity android:name="io.github.pluseight8.tapshift.Open"
+            android:exported="true" android:excludeFromRecents="true"
+            android:permission="android.permission.START_ANY_ACTIVITY"
+            android:noHistory="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

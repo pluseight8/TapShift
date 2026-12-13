@@ -43,6 +43,7 @@ mod linux {
         },
         presentation::{MULTI_WINDOWS, WindowSetup},
         setup,
+        waydroid_profile::EntryPoints,
     };
     use crate::game::BRAWL_STARS;
     use std::{
@@ -604,6 +605,35 @@ mod linux {
         inspect(Instant::now() + INSPECT_TIMEOUT).map(|(availability, _)| availability)
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum EntryInventory {
+        Sleeping,
+        NeedsWindows,
+        GameListed,
+        GameMissing,
+    }
+
+    // The marker is available even when Android is asleep. Do not wake the
+    // container, connect to ADB or equate launcher visibility with provenance.
+    pub fn entry_inventory(entries: &EntryPoints) -> Result<EntryInventory, String> {
+        let deadline = Instant::now() + INSPECT_TIMEOUT;
+        if !matches!(session(deadline)?, Session::Running { .. }) {
+            return Ok(EntryInventory::Sleeping);
+        }
+        entries.require_active()?;
+        let list = ready_packages(deadline)?;
+        let game = listed(&list, BRAWL_STARS.package);
+        let windows = WindowSetup::inspect(deadline)?.is_ready();
+        entries.require_active()?;
+        Ok(if !windows {
+            EntryInventory::NeedsWindows
+        } else if game {
+            EntryInventory::GameListed
+        } else {
+            EntryInventory::GameMissing
+        })
+    }
+
     pub fn report() -> String {
         use std::fmt::Write as _;
 
@@ -1000,6 +1030,62 @@ mod linux {
         let deadline = Instant::now() + READY_TIMEOUT;
         let lock = lock_launcher(deadline)?;
         Ok((deadline, lock))
+    }
+
+    pub enum AndroidRequest {
+        Play { enable_windows: bool },
+        Game,
+    }
+
+    /// Ask Android to check the current signers and launch a fixed destination.
+    /// Only the dispatcher can be acknowledged here, never the final activity.
+    pub fn request_android(entries: EntryPoints, request: AndroidRequest) -> Result<(), String> {
+        let (deadline, _lock) = action()?;
+        let game = matches!(request, AndroidRequest::Game);
+        let package = entries.package(game);
+        let mut apps = ready_apps(deadline)?;
+        entries.require_active()?;
+        let setup = WindowSetup::inspect(deadline)?;
+        if !setup.is_ready() {
+            let owner = if apps.startup.is_none()
+                && matches!(
+                    request,
+                    AndroidRequest::Play {
+                        enable_windows: true
+                    }
+                ) {
+                session_manager_owner(deadline)
+            } else {
+                apps.owned_session(deadline)
+            };
+            let owner = owner.ok_or("Настройте окно Waydroid в разделе Google Play.")?;
+            entries.require_active()?;
+            apps = restart_for_windows(setup, &owner, deadline)?;
+        }
+        let owner = session_manager_owner(deadline).ok_or("Недоступна сессия Waydroid.")?;
+        let check = || {
+            entries.require_active()?;
+            if session_manager_owner(deadline).as_ref() != Some(&owner) {
+                return Err("Сессия Waydroid изменилась. Повторите запуск.".into());
+            }
+            Ok(())
+        };
+        let available =
+            |list: &str| listed_launcher(list, &package) && listed_launcher(list, STORE);
+        apps.settle_launchers(deadline, check, |list| {
+            available(list) && (!game || listed(list, BRAWL_STARS.package))
+        })?;
+        if !available(&apps.list) {
+            return Err("В профиле недоступен Google Play или компонент проверки TapShift.".into());
+        }
+        if game && !listed(&apps.list, BRAWL_STARS.package) {
+            return Err(GAME_MISSING.into());
+        }
+        ready_session(apps.serial.as_deref(), deadline)?;
+        check()?;
+        run("waydroid", &["app", "launch", &package], deadline)?;
+        check()?;
+        confirm_window(&package, deadline)
     }
 
     fn ready_store(
@@ -1667,6 +1753,24 @@ mod linux {
         use super::*;
 
         #[test]
+        fn android_and_host_check_the_same_store_and_game() {
+            let java = include_str!("../tools/waydroid-launch/Open.java");
+            let manifest = include_str!("../tools/waydroid-launch/AndroidManifest.xml");
+            for (field, value) in [
+                ("STORE", STORE),
+                ("GAME", BRAWL_STARS.package),
+                ("GOOGLE", PLAY_SIGNER),
+                ("SUPERCELL", BRAWL_SIGNER),
+            ] {
+                assert!(java.contains(&format!("String {field} = \"{value}\";")));
+            }
+            for package in [STORE, BRAWL_STARS.package] {
+                assert!(manifest.contains(&format!("<package android:name=\"{package}\"")));
+            }
+            assert!(!manifest.contains("<uses-permission"));
+        }
+
+        #[test]
         fn a_prompt_belongs_to_a_single_pending_request() {
             let request = Verification::with_prompt(|fingerprint| assert_eq!(fingerprint, "A"));
             assert_eq!(request.fingerprint(), None);
@@ -1853,9 +1957,10 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    Availability, GameLaunch, GameState, PlayLink, PlayOpen, PlayState, Verification, availability,
-    check_and_launch, check_arm64, connect_play, launch_game, open_setup, open_store, report,
-    run_probe, start_pc,
+    AndroidRequest, Availability, EntryInventory, GameLaunch, GameState, PlayLink, PlayOpen,
+    PlayState, Verification, availability, check_and_launch, check_arm64, connect_play,
+    entry_inventory, launch_game, open_setup, open_store, report, request_android, run_probe,
+    start_pc,
 };
 
 #[cfg(windows)]

@@ -1,5 +1,6 @@
 """Exercise the installed selector without root, systemd or a live Waydroid."""
 
+from hashlib import sha256
 import os
 from pathlib import Path
 import subprocess
@@ -81,6 +82,80 @@ class TouchPanelTest(unittest.TestCase):
                        text=True, cwd=self.root / 'overlay', check=True)
         hook = (self.root / 'notice/verify.sh').read_text()
         self.assertIn(' /run/user/1000/wayland-0 run/xdg/wayland-0 ', hook)
+
+
+class EntryPointTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.source = self.root / 'launchers'
+        self.overlay = self.root / 'overlay'
+        self.manifest = self.root / 'notice/mounted.sha256'
+        self.manifest.parent.mkdir()
+        self.source.mkdir()
+        self.id = 'd1' * 32
+        self.actions = self.source / 'actions'
+        self.names = ['TapShiftPlay', 'TapShiftGame']
+        fields = [self.id]
+        for name in self.names:
+            data = name.encode()
+            (self.source / (name + '.apk')).write_bytes(data)
+            fields.append(sha256(data).hexdigest())
+        self.actions.write_text(''.join(f'{s}\n' for s in fields))
+
+    def stage(self):
+        stage = SCRIPT.split('stage_launchers() {', 1)[1].split('\n}', 1)[0]
+        # Exercise the actual staging code as the fixture owner. The deployed
+        # helper instead requires a root-owned path up to the filesystem root.
+        script = '''
+die() { echo "$*" >&2; exit 1; }
+trusted() { [[ $(realpath -e "$1") == "$1" && $(stat -c %u "$1") == "$EUID" ]]; }
+launchers=$PWD/launchers
+launch_id=
+stage_launchers() {
+''' + stage + '''
+}
+stage_launchers "$PWD"
+printf '%s' "$launch_id"
+'''
+        return subprocess.run(['bash', '-euo', 'pipefail', '-c', script],
+                              text=True, cwd=self.root, capture_output=True)
+
+    def test_pair_is_checked_in_the_mounted_image(self):
+        result = self.stage()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, self.id)
+        lines = self.manifest.read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        for name, line in zip(self.names, lines):
+            relative = f'system/app/{name}/{name}.apk'
+            target = self.overlay / relative
+            self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+            self.assertEqual(line, sha256(target.read_bytes()).hexdigest() +
+                             '  /var/lib/waydroid/rootfs/' + relative)
+
+    def test_absent_pair_remains_optional(self):
+        self.source.rename(self.root / 'saved')
+        result = self.stage()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '')
+        self.assertFalse(self.manifest.exists())
+
+    def test_incomplete_or_modified_release_is_refused(self):
+        valid = self.actions.read_text()
+        for bad in [valid[:-1], valid + '\n', valid.upper(), valid.replace('1', '\x00')]:
+            self.actions.write_text(bad)
+            self.assertNotEqual(self.stage().returncode, 0)
+        self.actions.write_text(valid)
+        game = self.source / 'TapShiftGame.apk'
+        game.rename(self.root / 'saved')
+        self.assertNotEqual(self.stage().returncode, 0)
+        game.symlink_to(self.root / 'saved')
+        self.assertNotEqual(self.stage().returncode, 0)
+        game.unlink()
+        game.write_bytes(b'changed')
+        self.assertNotEqual(self.stage().returncode, 0)
 
 
 class ImageSelectionTest(unittest.TestCase):

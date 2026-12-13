@@ -8,6 +8,19 @@ die() { echo "TapShift: $*" >&2; exit 1; }
 [[ $EUID == 0 ]] || die 'administrator required'
 base=/var/lib/tapshift-a13
 deploy=
+launchers=
+keep_launchers=true
+if [[ ${1:-} == --launchers ]]; then
+    [[ $# -ge 4 && $3 =~ ^[0-9a-f]{64}$ && ( $4 == --install || $4 == --update ) ]] ||
+        die 'usage: register-session.sh --launchers DIRECTORY MANIFEST_SHA256 --install|--update ...'
+    launchers=$(realpath -e -- "$2")
+    launcher_digest=$3
+    shift 3
+elif [[ ${1:-} == --without-launchers ]]; then
+    [[ ${2:-} == --update ]] || die 'usage: register-session.sh --without-launchers --update ...'
+    keep_launchers=false
+    shift
+fi
 case ${1:-} in
     --install|--update)
         # Explicit administrator operation. The UI and the socket handler
@@ -146,8 +159,22 @@ if [[ -n $deploy ]]; then
     staging=$(mktemp -d "$base/release.XXXXXXXX")
     install -Dm755 "$binary" "$staging/bin/tapshift"
     install -m755 "$helper" "$staging/bin/start-session.sh"
+    if [[ -n $launchers ]]; then
+        install -d -m755 "$staging/bin/launchers"
+        for name in actions TapShiftPlay.apk TapShiftGame.apk; do
+            file=$launchers/$name
+            [[ -f $file && ! -L $file && $(stat -c %s "$file") -le 1048576 ]] ||
+                die 'invalid Android launcher file'
+            install -m644 "$file" "$staging/bin/launchers/$name"
+        done
+        printf '%s  %s\n' "$launcher_digest" "$staging/bin/launchers/actions" |
+            sha256sum --strict --quiet -c -
+    elif $keep_launchers && [[ $deploy == --update && -d $base/bin/launchers ]]; then
+        # A graphics update alone must not silently disable the Android checks.
+        cp -a -- "$base/bin/launchers" "$staging/bin/launchers"
+    fi
     # Use Rust's checked descriptor-relative copy. Preserve the manifest
-    # and notices. No APK, device data or system images enter the release.
+    # and notices. No third-party APK, device data or system images enter the release.
     images=$(/usr/bin/bash "$staging/bin/start-session.sh" --images)
     systemd-run --quiet --scope -p MemoryHigh=256M -p MemorySwapMax=0 -- \
         "$staging/bin/tapshift" pc arm64 prepare-waydroid "$images" "$layer" "$staging/work" >/dev/null
