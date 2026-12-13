@@ -12,6 +12,7 @@ use rustix::{
     event::{PollFd, PollFlags},
     fs::{self, Access, OFlags, inotify},
 };
+use smallvec::SmallVec;
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
@@ -371,6 +372,35 @@ pub(super) struct Hub {
     next_id: u64,
 }
 
+// Resolve readiness to device IDs before a hotplug scan can remove a pad
+// and reuse its descriptor or its old index for a different controller.
+pub(super) struct Ready {
+    monitor: bool,
+    permissions: bool,
+    devices: SmallVec<[u64; LIMIT]>,
+}
+
+impl Ready {
+    fn gather(
+        mut events: impl Iterator<Item = bool>,
+        monitor: bool,
+        permissions: bool,
+        ids: impl Iterator<Item = u64>,
+    ) -> Option<Self> {
+        let monitor = monitor && events.next()?;
+        let permissions = permissions && events.next()?;
+        let devices: SmallVec<_> = ids
+            .zip(events)
+            .filter_map(|(id, ready)| ready.then_some(id))
+            .collect();
+        (monitor || permissions || !devices.is_empty()).then_some(Self {
+            monitor,
+            permissions,
+            devices,
+        })
+    }
+}
+
 fn permissions() -> Option<OwnedFd> {
     use inotify::{CreateFlags as C, WatchFlags as W};
     let changes = inotify::init(C::NONBLOCK | C::CLOEXEC).ok()?;
@@ -429,7 +459,7 @@ impl Hub {
         }
     }
 
-    pub fn listen<'a>(&'a self, fds: &mut Vec<PollFd<'a>>) {
+    pub fn listen<'a>(&'a self, fds: &mut super::Watches<'a>) {
         if let Some(monitor) = &self.monitor {
             fds.push(PollFd::new(monitor, PollFlags::IN));
         }
@@ -441,12 +471,24 @@ impl Hub {
         }
     }
 
-    pub fn drain(&mut self, settings: &Settings, mut send: impl FnMut(Event)) {
-        let mut scan = self
-            .monitor
-            .as_ref()
-            .is_some_and(|m| m.iter().take(128).count() != 0);
-        if let Some(watch) = &self.permissions {
+    pub fn ready(&self, watched: &[PollFd<'_>]) -> Option<Ready> {
+        Ready::gather(
+            watched.iter().map(|fd| !fd.revents().is_empty()),
+            self.monitor.is_some(),
+            self.permissions.is_some(),
+            self.pads.keys().copied(),
+        )
+    }
+
+    pub fn drain(&mut self, ready: Ready, settings: &Settings, mut send: impl FnMut(Event)) {
+        let mut scan = ready.monitor
+            && self
+                .monitor
+                .as_ref()
+                .is_some_and(|m| m.iter().take(128).count() != 0);
+        if ready.permissions
+            && let Some(watch) = &self.permissions
+        {
             let mut bytes = [0u8; 4096];
             for _ in 0..8 {
                 match rustix::io::read(watch, &mut bytes[..]) {
@@ -458,19 +500,50 @@ impl Hub {
         if scan {
             self.refresh(settings, &mut send);
         }
-        self.pads.retain(|id, pad| {
-            if pad.read(*id, settings, &mut send).is_ok() {
-                return true;
+        for id in ready.devices {
+            if let Some(pad) = self.pads.get_mut(&id)
+                && pad.read(id, settings, &mut send).is_err()
+            {
+                self.pads.remove(&id);
+                send(Event::Lost(id));
             }
-            send(Event::Lost(*id));
-            false
-        });
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn readiness_tracks_devices_with_and_without_hotplug_watches() {
+        for monitor in [false, true] {
+            for permissions in [false, true] {
+                let watches = usize::from(monitor) + usize::from(permissions);
+                let ids = [8, 29, 42];
+                let gather = |events: &[bool]| {
+                    Ready::gather(
+                        events.iter().copied(),
+                        monitor,
+                        permissions,
+                        ids.into_iter(),
+                    )
+                };
+                let mut events = vec![false; watches + ids.len()];
+                assert!(gather(&events).is_none());
+                events[watches + 1] = true;
+                let selected = gather(&events).unwrap();
+                assert_eq!(selected.devices.as_slice(), [29]);
+                assert!(!selected.monitor && !selected.permissions);
+                events.fill(true);
+                let all = gather(&events).unwrap();
+                assert_eq!(all.devices.as_slice(), ids);
+                assert_eq!(all.monitor, monitor);
+                assert_eq!(all.permissions, permissions);
+                assert!(!all.devices.spilled());
+            }
+        }
+    }
+
     #[test]
     fn neutral_gate_and_no_start_repeat() {
         let mut gate = Gate::default();

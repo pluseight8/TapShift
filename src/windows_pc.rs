@@ -1,5 +1,6 @@
 //! Windows uses Google's own client and its controls. An accepted URI
 //! only proves the handoff to Windows. Availability is decided in Play.
+mod publisher;
 use crate::{Destination, play_link::Launch};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -84,6 +85,10 @@ fn installed() -> Result<bool> {
     if !found {
         return Ok(false);
     }
+    Ok(handler().is_some_and(|path| path.is_file()))
+}
+
+fn handler() -> Option<PathBuf> {
     let mut buf = vec![0u16; 32768];
     let mut size = buf.len() as u32;
     // SAFETY: the length is a count of UTF-16 code units including the terminator.
@@ -97,11 +102,9 @@ fn installed() -> Result<bool> {
             &mut size,
         )
     };
-    let Some(end) = buf.iter().position(|&n| n == 0) else {
-        return Ok(false);
-    };
+    let end = buf.iter().position(|&n| n == 0)?;
     let handler = PathBuf::from(OsString::from_wide(&buf[..end]));
-    Ok(result.is_ok() && size as usize <= buf.len() && handler.is_absolute() && handler.is_file())
+    (result.is_ok() && size as usize <= buf.len() && publisher::local(&handler)).then_some(handler)
 }
 
 fn folder(id: &GUID) -> Option<PathBuf> {
@@ -181,6 +184,19 @@ fn handoff(target: Destination, client: bool) -> Result<()> {
         (Destination::Game, false) => bail!("Сначала установите Google Play Игры для ПК."),
         (Destination::Game, true) => game()?,
     };
+    // The association can change while the dialog is open. Verify the
+    // current handler and keep that image open through the shell handoff.
+    let _image = if client {
+        let path = handler().context("Проверьте установку Google Play Игр.")?;
+        let file = publisher::google(&path)?;
+        ensure!(
+            handler().as_ref() == Some(&path),
+            "Обработчик Google Play Игр изменился."
+        );
+        Some(file)
+    } else {
+        None
+    };
     let address = HSTRING::from(uri);
     // SAFETY: a fixed address or a rebuilt game URI, no command interpreter,
     // shell arguments, arbitrary scheme or shortcut execution.
@@ -246,7 +262,7 @@ pub fn run(args: &[&str]) -> Result<()> {
             println!(
                 "{}",
                 if client {
-                    "Google Play Игры доступны."
+                    "Клиент Google Play Игр зарегистрирован. Подпись проверяется перед открытием."
                 } else {
                     "Клиент Google Play Игр не найден."
                 }

@@ -83,6 +83,14 @@ jobs:
           persist-credentials: false
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --all-targets
+      - name: Verify the publisher of Chrome on the Windows runner without opening it
+        shell: pwsh
+        run: |
+          $env:TAPSHIFT_AUTHENTICODE_TEST = Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'
+          if (-not (Test-Path -LiteralPath $env:TAPSHIFT_AUTHENTICODE_TEST -PathType Leaf)) {
+            throw 'The Windows runner is missing the signed test image'
+          }
+          cargo test --locked windows_pc::publisher::tests::verify_google_signature_on_the_runner -- --ignored --exact
       - run: cargo build --locked --no-default-features --release
       - name: Query Windows without opening Google Play or a dialog
         shell: pwsh

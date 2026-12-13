@@ -13,6 +13,7 @@ use rustix::{
     net::sockopt::socket_peercred,
     process::{PidfdFlags, getppid, getuid, pidfd_open},
 };
+use smallvec::SmallVec;
 use std::{
     cell::RefCell,
     env, fs,
@@ -34,6 +35,10 @@ use wl_proxy::{
     client::ClientHandler,
     state::{Destructor, State},
 };
+
+// Three service handles, at most 16 HWC clients, two hotplug watches
+// and 16 controllers. Keep the display loop off the allocator.
+type Watches<'a> = SmallVec<[PollFd<'a>; 64]>;
 
 pub(super) fn temporary_directory(runtime: &Path) -> io::Result<tempfile::TempDir> {
     tempfile::Builder::new()
@@ -180,13 +185,15 @@ impl Focus {
         })
     }
 
-    fn dispatch(&mut self, ready: bool) {
+    fn dispatch(&mut self, ready: Option<gamepads::Ready>) {
         let mut seat = self.seat.borrow_mut();
         if self.generation != seat.generation {
             return;
         }
-        if ready && let Some(settings) = seat.settings().cloned() {
-            self.pads.drain(&settings, |event| seat.pad(event));
+        if let Some(ready) = ready
+            && let Some(settings) = seat.settings().cloned()
+        {
+            self.pads.drain(ready, &settings, |event| seat.pad(event));
         }
         seat.after_dispatch(Instant::now());
     }
@@ -229,7 +236,7 @@ pub(super) fn run() -> Result<()> {
     loop {
         links.retain(|link| link.state.is_not_destroyed() && link.state.before_poll().is_ok());
         focus = Focus::for_links(&links, focus);
-        let mut fds = Vec::with_capacity(6 + links.len());
+        let mut fds = Watches::new();
         fds.push(PollFd::new(&watch, PollFlags::IN));
         fds.push(PollFd::new(&listener, PollFlags::IN));
         fds.push(PollFd::new(&queries, PollFlags::IN));
@@ -270,9 +277,9 @@ pub(super) fn run() -> Result<()> {
         if fds[2].revents().contains(PollFlags::IN) {
             foreground::answer(&queries, &links, parent.as_raw_nonzero().get() as u32);
         }
-        let ready = fds[links.len() + 3..]
-            .iter()
-            .any(|fd| !fd.revents().is_empty());
+        let ready = focus
+            .as_ref()
+            .and_then(|active| active.pads.ready(&fds[links.len() + 3..]));
         drop(fds);
         if let Some(active) = &mut focus {
             active.dispatch(ready);

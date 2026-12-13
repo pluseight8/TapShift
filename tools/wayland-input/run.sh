@@ -8,30 +8,50 @@ cd "$(dirname "$0")/../.."
 for tool in cargo bwrap dbus-run-session mutter busctl python3 timeout; do
     command -v "$tool" >/dev/null
 done
-# No override in the product. Give a private build exactly one test surface.
-build=$(mktemp -d)
-trap 'rm -rf -- "$build"' EXIT
-cp -R Cargo.toml Cargo.lock rust-toolchain.toml build.rs src "$build"
-seat=$build/src/linux/relay/seat.rs
-[[ $(grep -c '^const GAME: &str = "waydroid.com.supercell.brawlstars";$' "$seat") == 1 ]]
-sed -i 's/^const GAME: .*/const GAME: \&str = "waydroid.io.github.pluseight8.qatouch";/' "$seat"
 target=$PWD/target/wayland-fixture
-env -u TAPSHIFT_SESSION_SHA256 cargo build --locked --no-default-features \
-    --manifest-path "$build/Cargo.toml" --target-dir "$target"
+unset TAPSHIFT_SESSION_SHA256
+if [[ $# == 1 && $1 == --gpu ]]; then
+    # One Intel render node. No DRM master, physical monitor or input seat.
+    command -v vkcube >/dev/null
+    node=/dev/dri/renderD128
+    icd=/usr/share/vulkan/icd.d/intel_icd.x86_64.json
+    [[ -c $node && -r $icd && $(cat /sys/class/drm/renderD128/device/vendor) == 0x8086 ]]
+    dev=$(cat /sys/class/drm/renderD128/dev)
+    [[ $dev =~ ^226:[0-9]+$ ]]
+    gpu=(--ro-bind /sys /sys --dev-bind "$node" "$node"
+         --ro-bind "/run/udev/data/c$dev" "/run/udev/data/c$dev"
+         --setenv VK_DRIVER_FILES "$icd" --setenv SUITE presentation)
+    cargo build --locked --no-default-features --release --target-dir "$target"
+    worker=$target/release/tapshift
+elif [[ $# == 0 ]]; then
+    # No override in the product. Give a private build exactly one test surface.
+    build=$(mktemp -d)
+    trap 'rm -rf -- "$build"' EXIT
+    cp -R Cargo.toml Cargo.lock rust-toolchain.toml build.rs src "$build"
+    seat=$build/src/linux/relay/seat.rs
+    [[ $(grep -c '^const GAME: &str = "waydroid.com.supercell.brawlstars";$' "$seat") == 1 ]]
+    sed -i 's/^const GAME: .*/const GAME: \&str = "waydroid.io.github.pluseight8.qatouch";/' "$seat"
+    cargo build --locked --no-default-features --manifest-path "$build/Cargo.toml" --target-dir "$target"
+    worker=$target/debug/tapshift
+    gpu=(--setenv LIBGL_ALWAYS_SOFTWARE true --setenv SUITE check)
+else
+    echo 'Usage: run.sh [--gpu]' >&2
+    exit 2
+fi
 
-# No inherited environment, network, home, session sockets, hardware or
-# writable host mounts. Timeout also reaps the private namespace on failure.
+# No inherited environment, network, home, session sockets or writable
+# host files. Timeout also reaps the private namespace on failure.
 bwrap --new-session --unshare-all --die-with-parent --clearenv \
     --hostname tapshift-input-fixture --ro-bind /usr /usr \
     --symlink usr/bin /bin --symlink usr/lib64 /lib64 --symlink usr/lib /lib \
     --ro-bind /etc /etc --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run \
     --perms 0700 --dir "/run/user/$EUID" --dir /var/cache/fontconfig \
     --tmpfs /usr/share/dbus-1/services --dir /var/tmp \
-    --ro-bind "$target/debug/tapshift" /worker --ro-bind "$PWD/tools/wayland-input" /suite \
+    --ro-bind "$worker" /worker --ro-bind "$PWD/tools/wayland-input" /suite \
     --setenv XDG_RUNTIME_DIR "/run/user/$EUID" --setenv HOME /tmp/tester \
     --setenv PATH /usr/bin --setenv GTK_A11Y none --setenv GSETTINGS_BACKEND memory \
     --setenv GDK_BACKEND wayland --setenv GSK_RENDERER cairo --setenv GDK_DISABLE gl,vulkan \
-    --setenv LIBGL_ALWAYS_SOFTWARE true --setenv LP_NUM_THREADS 2 \
+    "${gpu[@]}" --setenv LP_NUM_THREADS 2 \
     --setenv LC_ALL C.UTF-8 --setenv WAYLAND_DISPLAY wayland-0 --chdir /tmp \
     timeout -k 2 65s dbus-run-session -- bash -es <<'PRIVATE'
 set -eu
@@ -55,5 +75,5 @@ for n in {1..100}; do
     sleep .05
 done
 test -S "$XDG_RUNTIME_DIR/wayland-0"
-python3 -I -B /suite/check.py
+python3 -I -B "/suite/$SUITE.py"
 PRIVATE
