@@ -56,6 +56,10 @@ fn main() -> ExitCode {
         [] => app::run(),
         #[cfg(target_os = "linux")]
         [arg] if arg == "--waydroid-adb-worker" => runtime::serve_adb().map(|()| String::new()),
+        #[cfg(target_os = "linux")]
+        [arg] if arg == "--waydroid-session" => runtime::waydroid_input::session(),
+        #[cfg(target_os = "linux")]
+        [arg] if arg == "--waydroid-input-worker" => runtime::waydroid_input::worker(),
         [arg] if arg == "launch" => desktop::launch().map(str::to_owned),
         [arg] if arg == "store" => desktop::local_store().map(str::to_owned),
         #[cfg(target_os = "linux")]

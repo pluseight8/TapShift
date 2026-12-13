@@ -11,6 +11,9 @@ mod waydroid_layer;
 pub(crate) mod waydroid_profile;
 
 #[cfg(target_os = "linux")]
+pub(crate) mod waydroid_input;
+
+#[cfg(target_os = "linux")]
 mod adb;
 #[cfg(target_os = "linux")]
 pub(crate) use adb::private::serve as serve_adb;

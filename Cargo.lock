@@ -2421,6 +2421,7 @@ dependencies = [
  "eframe",
  "gilrs",
  "md-5",
+ "nix",
  "rustix 1.1.6",
  "serde_json",
  "sha2",

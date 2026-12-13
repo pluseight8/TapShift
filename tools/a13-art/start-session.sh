@@ -327,7 +327,9 @@ notice=$profile/work/notice
 sed -n 's|  system/|  /var/lib/waydroid/rootfs/system/|p' "$notice/SHA256SUMS" >"$notice/mounted.sha256"
 [[ $(wc -l <"$notice/mounted.sha256") == 72 ]] || die 'incomplete system manifest'
 stage_launchers "$profile/work"
+panel=0
 if direct_panel && touch_seat; then
+    panel=1
     stage_direct_touch "$profile/work"
     echo 'TapShift: confirmed a direct multi-touch panel and Wayland touch seat' >&2
 fi
@@ -382,6 +384,9 @@ for ((i=0;i<150;i++)); do
         if [[ -n $launch_id ]]; then
             (set -C; printf '%s\n' "$launch_id" >/run/tapshift-waydroid-a13/actions)
             chmod 0444 /run/tapshift-waydroid-a13/actions
+        fi
+        if ((panel)); then
+            install -m 0444 /dev/null /run/tapshift-waydroid-a13/panel
         fi
         if ln -sT "$data" /run/tapshift-waydroid-a13/data; then
             # A cancelled desktop operation may already have closed the socket.

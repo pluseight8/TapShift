@@ -117,8 +117,17 @@ impl Startup {
         let output = writer
             .try_clone()
             .map_err(|error| format!("Не удалось открыть журнал запуска Waydroid: {error}"))?;
-        let child = waydroid_command("waydroid")?
-            .args(["session", "start"])
+        let mut command = if super::waydroid_profile::entry_points()?.is_some() {
+            let mut session =
+                std::process::Command::new(env::current_exe().map_err(|e| e.to_string())?);
+            session.arg("--waydroid-session");
+            session
+        } else {
+            let mut session = waydroid_command("waydroid")?;
+            session.args(["session", "start"]);
+            session
+        };
+        let child = command
             .process_group(0)
             .stdout(Stdio::from(OwnedFd::from(output)))
             .stderr(Stdio::from(OwnedFd::from(writer)))

@@ -5,6 +5,9 @@ use crate::settings;
 use eframe::egui::{Event, Key, Sense, Ui, Vec2, vec2};
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs, GilrsBuilder};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod waydroid;
+
 const WASD: [Key; 4] = [Key::W, Key::A, Key::S, Key::D];
 const ARROWS: [Key; 4] = [
     Key::ArrowUp,
@@ -162,18 +165,7 @@ impl AndroidStick {
         if !self.enabled {
             return None;
         }
-        // The editor records physical keys. The bundled Linux viewer receives Linux evdev codes.
-        const LETTERS: [u8; 26] = [
-            30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47,
-            17, 45, 21, 44,
-        ];
-        let [up, left, down, right] = profile.bindings.map(|key| match key {
-            Key::ArrowUp => 103,
-            Key::ArrowLeft => 105,
-            Key::ArrowDown => 108,
-            Key::ArrowRight => 106,
-            letter => LETTERS[usize::from(letter.name().as_bytes()[0] - b'A')],
-        });
+        let [up, left, down, right] = profile.evdev();
         Some(AndroidInputSettings {
             stick: format!(
                 "{up} {left} {down} {right} {} {} {}",
@@ -182,6 +174,24 @@ impl AndroidStick {
             gamepad: self
                 .gamepad
                 .then(|| format!("{} {}", profile.stick.dead_zone, profile.stick.sensitivity)),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Profile {
+    // Both Linux adapters receive physical evdev codes, independent of the layout.
+    fn evdev(self) -> [u32; 4] {
+        const LETTERS: [u32; 26] = [
+            30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47,
+            17, 45, 21, 44,
+        ];
+        self.bindings.map(|key| match key {
+            Key::ArrowUp => 103,
+            Key::ArrowLeft => 105,
+            Key::ArrowDown => 108,
+            Key::ArrowRight => 106,
+            letter => LETTERS[usize::from(letter.name().as_bytes()[0] - b'A')],
         })
     }
 }
@@ -235,6 +245,8 @@ pub struct Controls {
     android_stick: AndroidStick,
     #[cfg(target_os = "linux")]
     android_stick_error: Option<String>,
+    #[cfg(target_os = "linux")]
+    waydroid: waydroid::Editor,
     pads: Option<Result<Gilrs, String>>,
     pad_id: Option<GamepadId>,
     pad_armed: bool,
@@ -264,6 +276,8 @@ impl Default for Controls {
         Self {
             profile,
             stick_preview: profile.stick,
+            #[cfg(target_os = "linux")]
+            waydroid: waydroid::Editor::default(),
             notice,
             #[cfg(target_os = "linux")]
             android_stick,
@@ -463,6 +477,11 @@ impl Controls {
             ui.label("Для начала проверки отпустите левый стик и нижнюю кнопку.");
             (Vec2::ZERO, false)
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn edit_waydroid(&mut self, ui: &mut Ui) {
+        self.waydroid.ui(ui);
     }
 
     #[cfg(target_os = "linux")]

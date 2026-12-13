@@ -1144,10 +1144,20 @@ impl App {
                     RichText::new("Раскладка применяется в этом поле проверки.")
                         .color(colors.muted),
                 );
+                #[cfg(target_os = "linux")]
+                let waydroid_controls = self.target == Target::Desktop
+                    && self
+                        .status
+                        .as_ref()
+                        .is_some_and(|s| matches!(s.store, Store::AndroidChecks(_)));
                 let controls = self.controls.get_or_insert_with(Controls::default);
+                #[cfg(target_os = "linux")]
+                if waydroid_controls {
+                    controls.edit_waydroid(ui);
+                }
                 controls.ui(ui);
                 #[cfg(target_os = "linux")]
-                {
+                if !waydroid_controls {
                     ui.separator();
                     controls.edit_android_stick(ui);
                     if secondary(
