@@ -24,7 +24,8 @@ case "$program $1" in
             *"GetNameOwner id.waydro.Session")
                 [ -f "$owner" ] || exit 1
                 printf "('%s',)\n" "$(cat "$owner")" ;;
-            *"GetConnectionUnixProcessID :1.42") printf '(uint32 %s,)\n' "$(cat "$manager")" ;;
+            *"GetConnectionUnixProcessID :1.42"|*"GetConnectionUnixProcessID :1.43")
+                printf '(uint32 %s,)\n' "$(cat "$manager")" ;;
             "call --session --dest :1.42 --object-path /SessionManager --method id.waydro.SessionManager.Stop")
                 # The manager can disappear even after the final owner check.
                 if [ "$TEST_SESSION" = replaced ]; then
@@ -110,6 +111,14 @@ case "$program $1" in
             exit 0
         fi
         [ "$*" = "app list" ]
+        if [ -n "${TEST_LATE_STORE:-}" ] && [ ! -f "$XDG_DATA_HOME/partial" ]; then
+            touch "$XDG_DATA_HOME/partial"
+            printf 'packageName: com.android.settings\ncategories:\n\tandroid.intent.category.LAUNCHER\n'
+            exit 0
+        fi
+        if [ "${TEST_LATE_STORE:-}" = replaced ]; then
+            echo ':1.99' > "$owner"
+        fi
         if [ -n "${TEST_LEASE:-}" ] && [ -f "$windows" ]; then
             touch "$XDG_DATA_HOME/listed"
         fi

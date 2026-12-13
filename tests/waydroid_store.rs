@@ -293,7 +293,11 @@ fn pc_start_prepares_windows_once_only_for_its_own_play_session() {
         );
         assert_eq!(
             calls.matches("waydroid app list").count(),
-            1 + usize::from(restart),
+            if package == PLAY {
+                1 + usize::from(restart)
+            } else {
+                4
+            },
             "{evidence}"
         );
         assert_eq!(path.join("multi_windows").exists(), restart, "{evidence}");
@@ -303,6 +307,52 @@ fn pc_start_prepares_windows_once_only_for_its_own_play_session() {
                 && !calls.contains("app intent"),
             "{evidence}"
         );
+    }
+}
+
+#[test]
+fn cold_store_rechecks_partial_inventory_without_replaying_the_launch() {
+    for mode in ["late", "replaced"] {
+        let temp = session_fixture();
+        let path = temp.path();
+        let _wayland = UnixListener::bind(path.join("wayland-test")).unwrap();
+        for marker in ["prepared", "multi_windows"] {
+            fs::write(path.join(marker), "").unwrap();
+        }
+        let mut cli = Command::new("timeout");
+        fixture_env(&mut cli, path);
+        let output = cli
+            .args(["15", TAPSHIFT, "store"])
+            .env("WAYLAND_DISPLAY", "wayland-test")
+            .env("TEST_LAUNCHABLE_PACKAGE", PLAY)
+            .env("TEST_LATE_STORE", mode)
+            .env("TEST_SESSION", "stopped")
+            .output()
+            .unwrap();
+        let calls = fixture_calls(path, &output);
+        let evidence = format!("{mode}: {output:?}\n{calls}");
+        assert_eq!(output.status.success(), mode == "late", "{evidence}");
+        assert_eq!(calls.matches("waydroid app list").count(), 2, "{evidence}");
+        assert_eq!(
+            calls.matches("waydroid session start").count(),
+            1,
+            "{evidence}"
+        );
+        assert_eq!(
+            calls.matches("waydroid app launch").count(),
+            usize::from(mode == "late"),
+            "{evidence}"
+        );
+        assert!(
+            !calls.contains("Manager.Stop") && !calls.contains("app intent"),
+            "{evidence}"
+        );
+        if mode == "replaced" {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("Сессия Waydroid изменилась"),
+                "{evidence}"
+            );
+        }
     }
 }
 
@@ -398,17 +448,16 @@ fn setup_stops_its_own_session_if_google_play_is_missing() {
         !output.status.success() && String::from_utf8_lossy(&output.stderr).contains("Google Play"),
         "{output:?}\n{calls}"
     );
-    assert_eq!(
-        setup_session_calls(&calls),
-        [
-            "waydroid session start",
-            "waydroid app list",
-            "GetNameOwner id.waydro.Session",
-            "GetConnectionUnixProcessID :1.42",
-            STOP_OWNED,
-        ],
-        "{calls}"
-    );
+    let owner = "GetNameOwner id.waydro.Session";
+    let pid = "GetConnectionUnixProcessID :1.42";
+    let mut expected = vec!["waydroid session start", "waydroid app list", owner, pid];
+    // Retry only on the owned session and check its owner around every read.
+    expected.extend([owner, pid]);
+    for _ in 0..3 {
+        expected.extend([owner, "waydroid app list", owner]);
+    }
+    expected.push(STOP_OWNED);
+    assert_eq!(setup_session_calls(&calls), expected, "{calls}");
 }
 
 #[test]

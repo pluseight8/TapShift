@@ -6,10 +6,176 @@ export PATH=/usr/sbin:/usr/bin
 umask 077
 cd /
 die() { echo "TapShift: $*" >&2; exit 1; }
-[[ $EUID == 0 && ( $# == 1 || $# == 2 ) && $1 =~ ^[1-9][0-9]{2,8}$ ]] ||
+[[ $EUID == 0 ]] || die 'administrator required'
+
+# Both registration and cold starts use this selector. The working directory
+# is fixed to / above. Neither the socket nor callers supply paths.
+waydroid_inputs() {
+    /usr/bin/python3 -I -S -B - <<'PY'
+import configparser
+import os
+from pathlib import Path
+import re
+import stat
+
+locations = ('/var/lib/waydroid/images', '/etc/waydroid-extra/images',
+             '/usr/share/waydroid-extra/images')
+files = ('system.img', 'vendor.img')
+
+def trusted_file(name):
+    path = Path('.')
+    for part in Path(name.removeprefix('/')).parts:
+        path /= part
+        meta = path.lstat()
+        if (meta.st_uid != os.geteuid() or meta.st_mode & 0o022
+                or stat.S_ISLNK(meta.st_mode)):
+            raise SystemExit(f'TapShift: expected a root-controlled path: /{path}')
+    if not stat.S_ISREG(meta.st_mode):
+        raise SystemExit(f'TapShift: expected a regular file: /{path}')
+    return path
+
+try:
+    config = configparser.ConfigParser(interpolation=None)
+    with trusted_file('/var/lib/waydroid/waydroid.cfg').open(encoding='utf-8') as source:
+        config.read_file(source)
+    if {'images_path', 'drm_device'} & config.defaults().keys():
+        raise SystemExit('TapShift: ambiguous Waydroid defaults')
+    # Match the initialized Waydroid 1.6.3 configuration. The search for
+    # preinstalled images in other directories only happens during init.
+    section = config['waydroid']
+    chosen = section.get('images_path', locations[0])
+    if chosen not in locations:
+        raise SystemExit('TapShift: unsupported Waydroid images_path')
+    for filename in files:
+        trusted_file(f'{chosen}/{filename}')
+    # Carry over the administrator's GPU selection on hybrid systems.
+    # Never copy arbitrary paths or Android properties into the profile.
+    node = section.get('drm_device', '')
+    if node:
+        if not re.fullmatch(r'/dev/dri/renderD[1-9][0-9]{2,3}', node):
+            raise SystemExit('TapShift: expected a direct DRM render node')
+        device = Path(node)
+        meta = device.lstat()
+        drm = Path('/sys/class/drm') / device.name
+        devno = f'{os.major(meta.st_rdev)}:{os.minor(meta.st_rdev)}'
+        if (not stat.S_ISCHR(meta.st_mode) or drm.joinpath('dev').read_text().strip() != devno
+                or 'DRIVER=nvidia' in drm.joinpath('device/uevent').read_text().splitlines()):
+            raise SystemExit('TapShift: unsupported Waydroid render node')
+    print(chosen + (' ' + node if node else ''))
+except (configparser.Error, KeyError, OSError, UnicodeError):
+    raise SystemExit('TapShift: check Waydroid configuration, images and render node')
+PY
+}
+inputs=$(waydroid_inputs)
+read -r images drm_device <<<"$inputs"
+if [[ $# == 1 && $1 == --images ]]; then
+    echo "$images"
+    exit 0
+fi
+
+[[ ( $# == 1 || $# == 2 ) && $1 =~ ^[1-9][0-9]{2,8}$ ]] ||
     die 'usage: start-session.sh desktop-uid [session.XXXXXXXX | --check] (as root)'
 desktop_uid=$1
 [[ $(id -u "$desktop_uid") == "$desktop_uid" ]] || die 'unknown desktop user'
+
+# The pinned HWC and InputReader pass independent wl_touch contacts, but
+# the vendor image declares a single-touch screen on every host. Require
+# one active built-in panel, an actual direct I2C multi-touch controller
+# and a touch seat on the correct Wayland socket. No event stream is read.
+direct_panel() {
+    /usr/bin/python3 -I -S -B - <<'PY'
+import fcntl
+import os
+from pathlib import Path
+import stat
+import struct
+import sys
+
+def internal_panel():
+    active = [p for p in Path('/sys/class/drm').glob('card*-*/enabled')
+              if p.read_text().strip() == 'enabled']
+    return len(active) == 1 and '-eDP-' in active[0].parent.name
+
+def direct(device):
+    def bits(key):
+        return int((device / key).read_text().strip(), 16)
+    if bits('id/bustype') != 0x18 or not bits('properties') & 2:
+        return False
+    if (device / 'device/driver').resolve().name != 'hid-multitouch':
+        return False
+    axes = bits('capabilities/abs')
+    # ABS_MT_SLOT, POSITION_X, POSITION_Y and TRACKING_ID, protocol B.
+    return all(axes & (1 << n) for n in (0x2f, 0x35, 0x36, 0x39))
+
+def slots(event):
+    fd = os.open('/dev/input/' + event.name,
+                 os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY)
+    try:
+        meta = os.fstat(fd)
+        if not stat.S_ISCHR(meta.st_mode) or meta.st_rdev != os.makedev(
+                *map(int, (event / 'dev').read_text().split(':'))):
+            return 0
+        # EVIOCGABS(ABS_MT_SLOT) on x86-64. Ignore the current slot.
+        info = fcntl.ioctl(fd, 0x8018456f, bytes(24))
+        low, high = struct.unpack_from('=ii', info, 4)
+        return high + 1 if low == 0 else 0
+    finally:
+        os.close(fd)
+
+try:
+    if not internal_panel():
+        sys.exit(1)
+    screens = [ev for dev in Path('/sys/class/input').glob('input*')
+               if direct(dev) for ev in dev.glob('event*')]
+    sys.exit(0 if len(screens) == 1 and slots(screens[0]) >= 2 else 1)
+except (OSError, ValueError):
+    sys.exit(1)
+PY
+}
+
+touch_seat() {
+    # GTK connects to the desktop only as its owner, without a window.
+    # The optional check returns a status only. No desktop data enters
+    # the root-owned config. Unknown layouts keep the vendor default.
+    local runtime=/run/user/$desktop_uid
+    [[ -S $runtime/wayland-0 && ! -L $runtime/wayland-0 ]] || return 1
+    [[ $(stat -c %u "$runtime/wayland-0") == "$desktop_uid" ]] || return 1
+    timeout -k 1 4 setpriv --reuid="$desktop_uid" --regid="$(id -g "$desktop_uid")" \
+        --clear-groups --no-new-privs -- env -i PATH=/usr/bin HOME=/nonexistent \
+        GDK_BACKEND=wayland WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR="$runtime" \
+        GTK_A11Y=none GSETTINGS_BACKEND=memory /usr/bin/python3 -I -B - >/dev/null 2>&1 <<'PY'
+import sys
+import gi
+gi.require_version('Gtk', '4.0')
+from gi.repository import Gtk, Gdk
+if not Gtk.init_check():
+    sys.exit(1)
+d = Gdk.Display.get_default()
+monitors = d.get_monitors()
+sys.exit(0 if d.get_name() == 'wayland-0' and monitors.get_n_items() == 1
+         and monitors.get_item(0).get_connector().startswith('eDP-')
+         and d.get_default_seat().get_capabilities() & Gdk.SeatCapabilities.TOUCH else 1)
+PY
+}
+
+stage_direct_touch() {
+    local work=$1 path=vendor/etc/permissions/tapshift-touch.xml
+    install -d -m755 "$work/overlay/vendor/etc" "$work/overlay/vendor/etc/permissions"
+    cat >"$work/overlay/$path" <<'XML'
+<permissions>
+    <feature name="android.hardware.touchscreen.multitouch" />
+    <feature name="android.hardware.touchscreen.multitouch.distinct" />
+</permissions>
+XML
+    chmod 0644 "$work/overlay/$path"
+    local digest
+    digest=$(sha256sum <"$work/overlay/$path")
+    printf '%s  /var/lib/waydroid/rootfs/%s\n' "${digest%% *}" "$path" >>"$work/notice/mounted.sha256"
+    # Never carry a display's capabilities to a different compositor.
+    printf 'grep -Fxq "lxc.mount.entry = /run/user/%s/wayland-0 run/xdg/wayland-0 none rbind,create=file 0 0" /var/lib/waydroid/lxc/waydroid/config_session || exit 1\n' \
+        "$desktop_uid" >>"$work/notice/verify.sh"
+}
+
 [[ $(getenforce) == Enforcing ]] || die 'requires SELinux Enforcing'
 [[ $(rpm -q --qf '%{VERSION}' waydroid) == 1.6.3 ]] || die 'requires Waydroid 1.6.3'
 [[ $(systemctl show waydroid-container.service -p ActiveState --value) == inactive ]] ||
@@ -26,10 +192,6 @@ binary=/usr/local/libexec/tapshift/tapshift
 if [[ -e $base/bin/tapshift ]]; then
     binary=$base/bin/tapshift
 fi
-images=/var/lib/waydroid/images
-if [[ ! -e $images ]]; then
-    images=/usr/share/waydroid-extra/images
-fi
 trusted() {
     local path=$1
     [[ $(realpath -e "$path") == "$path" ]] || die "unexpected path: $path"
@@ -41,8 +203,6 @@ trusted() {
 }
 trusted "$base/layer"
 trusted "$binary"
-trusted "$images/system.img"
-trusted "$images/vendor.img"
 homes=$(realpath -e /home)
 [[ $homes == /home || $homes == /var/home ]] || die 'unsupported home layout'
 desktop_home=$(realpath -e "$(getent passwd "$desktop_uid" | cut -d: -f6)")
@@ -105,6 +265,9 @@ if ! "$binary" pc arm64 prepare-waydroid "$images" "$base/layer" "$profile/work"
     rmdir "$profile" 2>/dev/null || true
     die 'profile preparation failed'
 fi
+if [[ -n $drm_device ]]; then
+    sed -i "/^\[waydroid\]$/a drm_device = $drm_device" "$profile/work/waydroid.cfg"
+fi
 # On GNOME the first launch otherwise boots all of Android twice to change
 # HWC mode. Provide the default on every freshly staged system, including
 # resumes. Android loads saved settings and TapShift checks the live value.
@@ -130,7 +293,11 @@ image_id=$(stat -c %d:%i "$images")
 notice=$profile/work/notice
 sed -n 's|  system/|  /var/lib/waydroid/rootfs/system/|p' "$notice/SHA256SUMS" >"$notice/mounted.sha256"
 [[ $(wc -l <"$notice/mounted.sha256") == 72 ]] || die 'incomplete system manifest'
-echo 'exec /usr/bin/sha256sum --strict --quiet -c /var/lib/waydroid/notice/mounted.sha256' >"$notice/verify.sh"
+if direct_panel && touch_seat; then
+    stage_direct_touch "$profile/work"
+    echo 'TapShift: confirmed a direct multi-touch panel and Wayland touch seat' >&2
+fi
+echo 'exec /usr/bin/sha256sum --strict --quiet -c /var/lib/waydroid/notice/mounted.sha256' >>"$notice/verify.sh"
 unit=tapshift-waydroid-a13.service
 for node in "${missing[@]}"; do
     ln -sT "/dev/binderfs/$node" "/dev/$node"
@@ -161,11 +328,15 @@ systemd-run --collect --unit="$unit" --service-type=exec \
         /usr/bin/waydroid init
         grep -Fxq "images_path = /etc/waydroid-extra/images" /var/lib/waydroid/waydroid.cfg
         grep -Fxq "ro.dalvik.vm.native.bridge=libberberis_arm64.so" /var/lib/waydroid/waydroid_base.prop
+        if [[ -n $4 ]]; then
+            grep -Fxq "gralloc.gbm.device=$4" /var/lib/waydroid/waydroid_base.prop
+            grep -Fxq "ro.hardware.egl=mesa" /var/lib/waydroid/waydroid_base.prop
+        fi
         lxc=/var/lib/waydroid/lxc/waydroid/config
         test -f "$lxc"
         echo "lxc.hook.pre-start = /usr/bin/bash /var/lib/waydroid/notice/verify.sh" >>"$lxc"
         exec /usr/bin/waydroid container start
-    ' tapshift-a13 "$work_id" "$image_id" "$scratch"
+    ' tapshift-a13 "$work_id" "$image_id" "$scratch" "$drm_device"
 trap - EXIT
 
 pid=$(systemctl show "$unit" -p MainPID --value)

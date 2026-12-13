@@ -171,21 +171,11 @@ public final class Arm64Probe extends Instrumentation {
         finish(passed ? Activity.RESULT_OK : Activity.RESULT_CANCELED, result);
     }
 
-    private void runGraphics(String gpu, Bundle result) {
-        if (!gpu.equals("gles") && !gpu.equals("rgba") && !gpu.equals("vulkan")) {
-            result.putString("error", "Expected gpu=gles, gpu=rgba or gpu=vulkan");
-            finish(Activity.RESULT_CANCELED, result);
-            return;
-        }
+    private static boolean readback(String gpu, Bundle result, boolean prefill) {
         boolean passed = false;
-        result.putString("abis", String.join(",", Build.SUPPORTED_ABIS));
         try {
-            if (!Process.is64Bit()) {
-                throw new IllegalStateException("Expected a 64-bit process");
-            }
             if (gpu.equals("vulkan")) {
                 System.loadLibrary("tapshift_arm64_vulkan");
-                boolean prefill = Boolean.parseBoolean(options.getString("cpu_prefill", "false"));
                 passed = vulkanReadback(result, prefill);
             } else {
                 System.loadLibrary("tapshift_arm64_gles");
@@ -195,6 +185,51 @@ public final class Arm64Probe extends Instrumentation {
             result.putString(gpu + "_error", error.toString());
         }
         result.putString("tapshift_" + gpu, passed ? "pass" : "fail");
+        return passed;
+    }
+
+    private static boolean combinedReadback(Bundle result) {
+        // Never reuse a previous round's success fields after reinitialization fails.
+        final int rounds = 2;
+        Bundle current = new Bundle();
+        int completed = 0;
+        while (completed < rounds) {
+            current.clear();
+            boolean gles = readback("gles", current, false);
+            boolean vulkan = readback("vulkan", current, completed == 1);
+            if (!gles || !vulkan) {
+                result.putString("combined_error", "Round " + (completed + 1) + " failed"
+                        + (gles ? "" : " GLES: " + current.getString("gles_error", "unknown"))
+                        + (vulkan ? "" : " Vulkan: " + current.getString("vulkan_error", "unknown")));
+                break;
+            }
+            ++completed;
+        }
+        result.putAll(current);
+        result.putString("combined_rounds", Integer.toString(completed));
+        return completed == rounds;
+    }
+
+    private void runGraphics(String gpu, Bundle result) {
+        if (!gpu.equals("gles") && !gpu.equals("rgba") && !gpu.equals("vulkan")
+                && !gpu.equals("combined")) {
+            result.putString("error", "Expected gpu=gles, gpu=rgba, gpu=vulkan or gpu=combined");
+            finish(Activity.RESULT_CANCELED, result);
+            return;
+        }
+        result.putString("abis", String.join(",", Build.SUPPORTED_ABIS));
+        boolean passed;
+        if (!Process.is64Bit()) {
+            result.putString(gpu + "_error", "Expected a 64-bit process");
+            result.putString("tapshift_" + gpu, "fail");
+            if (gpu.equals("combined")) result.putString("combined_rounds", "0");
+            passed = false;
+        } else if (gpu.equals("combined")) {
+            passed = combinedReadback(result);
+            result.putString("tapshift_combined", passed ? "pass" : "fail");
+        } else {
+            passed = readback(gpu, result, Boolean.parseBoolean(options.getString("cpu_prefill", "false")));
+        }
         finish(passed ? Activity.RESULT_OK : Activity.RESULT_CANCELED, result);
     }
 }

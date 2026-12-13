@@ -148,8 +148,7 @@ if [[ -n $deploy ]]; then
     install -m755 "$helper" "$staging/bin/start-session.sh"
     # Use Rust's checked descriptor-relative copy. Preserve the manifest
     # and notices. No APK, device data or system images enter the release.
-    images=/var/lib/waydroid/images
-    if [[ ! -e $images ]]; then images=/usr/share/waydroid-extra/images; fi
+    images=$(/usr/bin/bash "$staging/bin/start-session.sh" --images)
     systemd-run --quiet --scope -p MemoryHigh=256M -p MemorySwapMax=0 -- \
         "$staging/bin/tapshift" pc arm64 prepare-waydroid "$images" "$layer" "$staging/work" >/dev/null
     mv -T "$staging/work/notice" "$staging/layer"

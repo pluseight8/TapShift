@@ -88,17 +88,14 @@ Java_io_github_pluseight8_tapshiftarm64_Arm64Probe_vulkanReadback(
             break;
         }
     }
-    if (!gpu) {
-        if (has_software) {
-            result_string(env, bundle, put, "vulkan_device", rejected.deviceName);
-            failure = "Vulkan found a software renderer and no supported hardware device";
-        } else {
-            failure = "Vulkan did not report an integrated or discrete GPU with a transfer queue";
-        }
+    if (!gpu && !has_software) {
+        failure = "Vulkan did not report an integrated or discrete GPU with a transfer queue";
         goto cleanup;
     }
+    if (!gpu) properties = rejected;
+    result_string(env, bundle, put, "vulkan_software", gpu ? "false" : "true");
     result_string(env, bundle, put, "vulkan_device", properties.deviceName);
-    result_string(env, bundle, put, "vulkan_device_type",
+    result_string(env, bundle, put, "vulkan_device_type", !gpu ? "software" :
                   properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? "integrated" : "discrete");
     snprintf(detail, sizeof detail, "%u", properties.vendorID);
     result_string(env, bundle, put, "vulkan_vendor_id", detail);
@@ -107,6 +104,10 @@ Java_io_github_pluseight8_tapshiftarm64_Arm64Probe_vulkanReadback(
     snprintf(detail, sizeof detail, "%u.%u.%u", VK_API_VERSION_MAJOR(properties.apiVersion),
              VK_API_VERSION_MINOR(properties.apiVersion), VK_API_VERSION_PATCH(properties.apiVersion));
     result_string(env, bundle, put, "vulkan_version", detail);
+    if (!gpu) {
+        failure = "Vulkan found a software renderer and no supported hardware device";
+        goto cleanup;
+    }
 
     const uint32_t patterns[] = {0x29b07a4d, 0x1674ab3e};
     size_t i = 0;

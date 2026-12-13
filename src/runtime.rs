@@ -132,6 +132,59 @@ mod linux {
                 .and_then(|startup| startup.owned_session(deadline))
         }
 
+        // On a cold boot IPlatform can publish a partial launcher list even
+        // after sys.boot_completed=1. Retry only the read, never a launch or
+        // a failed signature check. Do not follow a replacement session.
+        fn settle_launchers(
+            &mut self,
+            deadline: Instant,
+            check: impl Fn() -> Result<(), String>,
+            ready: impl Fn(&str) -> bool,
+        ) -> Result<(), String> {
+            if self.startup.is_none() || ready(&self.list) {
+                return Ok(());
+            }
+            let changed = "Сессия Waydroid изменилась во время загрузки списка приложений.";
+            let owner = self.owned_session(deadline).ok_or(changed)?;
+            for _ in 0..3 {
+                check()?;
+                pause(deadline);
+                check()?;
+                if session_manager_owner(deadline).as_ref() != Some(&owner) {
+                    return Err(changed.into());
+                }
+                let Session::Running { serial } = session(deadline)? else {
+                    return Err(changed.into());
+                };
+                if self.serial.is_some() && self.serial != serial {
+                    return Err(changed.into());
+                }
+                let list = ready_packages(deadline)?;
+                if session_manager_owner(deadline).as_ref() != Some(&owner) {
+                    return Err(changed.into());
+                }
+                check()?;
+                self.serial = serial;
+                self.list = list;
+                if ready(&self.list) {
+                    break;
+                }
+            }
+            Ok(())
+        }
+
+        fn has_store(
+            &mut self,
+            user: Option<&AndroidUser>,
+            deadline: Instant,
+            check: impl Fn() -> Result<(), String>,
+        ) -> Result<bool, String> {
+            if user.is_none() {
+                self.settle_launchers(deadline, check, |list| listed_launcher(list, STORE))?;
+            }
+            store_available(&self.list, user, deadline)
+        }
+
         fn refresh_address(
             &mut self,
             deadline: Instant,
@@ -950,11 +1003,11 @@ mod linux {
     }
 
     fn ready_store(
-        apps: &ReadyApps,
+        apps: &mut ReadyApps,
         user: Option<&AndroidUser>,
         deadline: Instant,
     ) -> Result<bool, String> {
-        if !store_available(&apps.list, user, deadline)? {
+        if !apps.has_store(user, deadline, || Ok(()))? {
             return Ok(false);
         }
         if let Some(user) = user {
@@ -965,9 +1018,9 @@ mod linux {
 
     pub fn start_pc() -> Result<String, String> {
         let (deadline, _lock) = action()?;
-        let apps = ready_apps(deadline)?;
+        let mut apps = ready_apps(deadline)?;
         let user = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline)?;
-        if !ready_store(&apps, user.as_ref(), deadline)? {
+        if !ready_store(&mut apps, user.as_ref(), deadline)? {
             return Ok("Android загрузился. В этой среде нет запускаемого Google Play.".into());
         }
         // Only this process can prove it started the session. A later
@@ -993,11 +1046,11 @@ mod linux {
         }
         setup::initialize_or_attach()?;
         let deadline = Instant::now() + READY_TIMEOUT;
-        let apps = ready_apps(deadline)?;
+        let mut apps = ready_apps(deadline)?;
         let owner = apps.owned_session(deadline);
         let check = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline)
             .and_then(|user| {
-                if ready_store(&apps, user.as_ref(), deadline)? {
+                if ready_store(&mut apps, user.as_ref(), deadline)? {
                     Ok(user)
                 } else {
                     Err("Android загрузился, но в этой среде нет запускаемого Google Play.".into())
@@ -1027,9 +1080,9 @@ mod linux {
         if setup.is_ready() {
             return Ok(user);
         }
-        let (apps, user) =
+        let (mut apps, user) =
             restart_window_session(setup, user.as_ref(), owner, deadline, || Ok(()))?;
-        if !ready_store(&apps, user.as_ref(), deadline)? {
+        if !ready_store(&mut apps, user.as_ref(), deadline)? {
             return Err("После перезапуска Waydroid не нашёл Google Play.".into());
         }
         Ok(user)
@@ -1131,7 +1184,7 @@ mod linux {
             apps.serial.as_ref().ok_or(ADDRESS_REQUIRED)?;
         }
         let mut user = AndroidUser::from_existing_transport(apps.serial.as_deref(), deadline)?;
-        if !store_available(&apps.list, user.as_ref(), deadline)? {
+        if !apps.has_store(user.as_ref(), deadline, &check)? {
             return Err("В этой среде Waydroid нет запускаемого Google Play.".into());
         }
         let setup = WindowSetup::inspect(deadline)?;
@@ -1141,7 +1194,7 @@ mod linux {
             };
             check()?;
             (apps, user) = restart_window_session(setup, user.as_ref(), &owner, deadline, &check)?;
-            if !store_available(&apps.list, user.as_ref(), deadline)? {
+            if !apps.has_store(user.as_ref(), deadline, &check)? {
                 return Err("После перезапуска Waydroid не нашёл Google Play.".into());
             }
         }
@@ -1249,6 +1302,9 @@ mod linux {
         {
             // A launcher entry is only a reason to ask for Android's approval.
             // It cannot establish the active user, installer or signing key.
+            let listed_game =
+                |list: &str| listed_launcher(list, STORE) && listed(list, BRAWL_STARS.package);
+            apps.settle_launchers(deadline, check, listed_game)?;
             if !game_candidate(&apps.list)? {
                 return Ok(GameLaunch::NotListed);
             }
@@ -1260,6 +1316,7 @@ mod linux {
                     .ok_or("Настройте окно Waydroid в разделе Google Play.")?;
                 check()?;
                 apps = restart_for_windows(setup, &owner, deadline)?;
+                apps.settle_launchers(deadline, check, listed_game)?;
                 if !game_candidate(&apps.list)? {
                     return Ok(GameLaunch::NotListed);
                 }

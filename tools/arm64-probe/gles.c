@@ -189,7 +189,9 @@ static jboolean run_gles(JNIEnv *env, jobject bundle, bool rgba) {
     result_string(env, bundle, put, "gles_vendor", vendor);
     result_string(env, bundle, put, "gles_renderer", renderer);
     result_string(env, bundle, put, "gles_version", version);
-    if (software_renderer(renderer) || software_renderer(vendor)) {
+    bool software = software_renderer(renderer) || software_renderer(vendor);
+    result_string(env, bundle, put, "gles_software", software ? "true" : "false");
+    if (software) {
         failure = "OpenGL ES selected a software renderer";
         goto cleanup;
     }
@@ -227,10 +229,14 @@ cleanup:
     if (failure) {
         result_string(env, bundle, put, error_key, failure);
     }
-    eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    if (context != EGL_NO_CONTEXT) eglDestroyContext(display, context);
-    if (surface != EGL_NO_SURFACE) eglDestroySurface(display, surface);
-    eglTerminate(display);
+    bool released = eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    if (context != EGL_NO_CONTEXT && !eglDestroyContext(display, context)) released = false;
+    if (surface != EGL_NO_SURFACE && !eglDestroySurface(display, surface)) released = false;
+    if (!eglTerminate(display)) released = false;
+    if (passed && !released) {
+        result_string(env, bundle, put, error_key, "Could not release EGL resources");
+        return JNI_FALSE;
+    }
     return passed ? JNI_TRUE : JNI_FALSE;
 }
 
