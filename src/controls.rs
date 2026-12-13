@@ -8,6 +8,31 @@ use gilrs::{Axis, Button, EventType, GamepadId, Gilrs, GilrsBuilder};
 #[cfg(target_os = "linux")]
 pub(crate) mod waydroid;
 
+pub(crate) fn gamepads() -> Result<Gilrs, String> {
+    GilrsBuilder::new()
+        .with_force_feedback(false)
+        .with_default_filters(false)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+// Several Linux hotplug changes can produce just one wakeup. Reconcile the
+// inventory once per batch of changes, never during ordinary input or focus
+// changes. Preserve live state if the inventory is already complete.
+#[cfg(target_os = "linux")]
+pub(crate) fn reconcile_gamepads(pads: &mut Gilrs) -> bool {
+    let Ok(fresh) = gamepads() else { return false };
+    if pads
+        .gamepads()
+        .map(|(_, p)| p.uuid())
+        .eq(fresh.gamepads().map(|(_, p)| p.uuid()))
+    {
+        return false;
+    }
+    *pads = fresh;
+    true
+}
+
 const WASD: [Key; 4] = [Key::W, Key::A, Key::S, Key::D];
 const ARROWS: [Key; 4] = [
     Key::ArrowUp,
@@ -425,13 +450,7 @@ impl Controls {
     }
 
     fn gamepad(&mut self, ui: &mut Ui, focused: bool) -> (Vec2, bool) {
-        let pads = self.pads.get_or_insert_with(|| {
-            GilrsBuilder::new()
-                .with_force_feedback(false)
-                .with_default_filters(false)
-                .build()
-                .map_err(|e| e.to_string())
-        });
+        let pads = self.pads.get_or_insert_with(gamepads);
         let pads = match pads {
             Ok(pads) => pads,
             Err(error) => {
@@ -440,13 +459,35 @@ impl Controls {
             }
         };
         // gilrs updates its cached device state as the driver queue is drained.
-        while let Some(event) = pads.next_event() {
+        #[cfg(target_os = "linux")]
+        let mut changed = false;
+        for _ in 0..128 {
+            let Some(event) = pads.next_event() else {
+                break;
+            };
+            #[cfg(target_os = "linux")]
+            if matches!(event.event, EventType::Connected | EventType::Disconnected) {
+                changed = true;
+            }
             if Some(event.id) == self.pad_id && matches!(event.event, EventType::Disconnected) {
+                self.pad_armed = false;
+            }
+            if focused && matches!(event.event, EventType::ButtonPressed(Button::Start, _)) {
+                self.pad_id = Some(event.id);
                 self.pad_armed = false;
             }
         }
         pads.inc();
-        let Some((id, pad)) = pads.gamepads().next() else {
+        #[cfg(target_os = "linux")]
+        if changed && reconcile_gamepads(pads) {
+            self.pad_id = None;
+            self.pad_armed = false;
+        }
+        let active = self
+            .pad_id
+            .and_then(|id| pads.connected_gamepad(id).map(|p| (id, p)))
+            .or_else(|| pads.gamepads().next());
+        let Some((id, pad)) = active else {
             self.pad_id = None;
             self.pad_armed = false;
             ui.label("Геймпад не подключён");
@@ -456,6 +497,9 @@ impl Controls {
             return (Vec2::ZERO, false);
         };
         ui.label(format!("Геймпад · {}", pad.name()));
+        if pads.gamepads().nth(1).is_some() {
+            ui.label("Для выбора другого геймпада нажмите на нём Start.");
+        }
         if self.pad_id != Some(id) || !focused {
             self.pad_armed = false;
             self.pad_id = Some(id);

@@ -2,7 +2,7 @@
 //! independent, ordered SCM_RIGHTS stream (including dmabufs and sync fences).
 use super::protocol::Policy;
 use rustix::{
-    event::{PollFd, PollFlags, Timespec, poll},
+    event::{PollFd, PollFlags, poll},
     io::Errno,
     net::{
         RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
@@ -179,21 +179,23 @@ pub(super) fn relay(android: UnixStream, desktop: UnixStream) -> io::Result<()> 
     let (mut to_android, mut to_desktop) = (Queue::default(), Queue::default());
     let mut policy = Policy::default();
     loop {
+        let signal = policy.pad_signal();
         let mut fds = [
             PollFd::new(&android, to_android.flags()),
             PollFd::new(&desktop, to_desktop.flags()),
+            signal.map_or_else(
+                || PollFd::new(&android, PollFlags::empty()),
+                |fd| PollFd::new(fd, PollFlags::IN),
+            ),
         ];
-        let timeout = policy.pad_timeout_ms().map(|ms| Timespec {
-            tv_sec: 0,
-            tv_nsec: ms * 1_000_000,
-        });
-        match poll(&mut fds, timeout.as_ref()) {
+        let count = if signal.is_some() { 3 } else { 2 };
+        match poll(&mut fds[..count], None) {
             Err(Errno::INTR) => continue,
             result => {
                 result?;
             }
         }
-        let [a, b] = fds.map(|fd| fd.revents());
+        let [a, b, pad] = fds.map(|fd| fd.revents());
         if a.intersects(PollFlags::HUP | PollFlags::ERR)
             || b.intersects(PollFlags::HUP | PollFlags::ERR)
         {
@@ -211,7 +213,7 @@ pub(super) fn relay(android: UnixStream, desktop: UnixStream) -> io::Result<()> 
             }
             host.forward(false, &mut policy, &mut to_desktop, &mut to_android)?;
         }
-        policy.update_pads(&mut to_android.current);
+        policy.update_pads(pad.contains(PollFlags::IN), &mut to_android.current);
         to_android.seal(Vec::new())?;
         to_android.flush(&android)?;
         to_desktop.flush(&desktop)?;

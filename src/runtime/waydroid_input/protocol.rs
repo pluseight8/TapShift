@@ -1,6 +1,6 @@
 //! Small Wayland policy for a private Waydroid connection. Unknown interfaces
 //! and all rendering requests travel unchanged. No pixel or keymap access.
-use super::pad::Gamepads;
+use super::pad::{Gamepads, Sample};
 use crate::controls::waydroid::{Contact, F8, Mapper, Pad};
 use eframe::egui::{Vec2, vec2};
 use rustix::time::{ClockId, clock_gettime};
@@ -54,9 +54,8 @@ pub(super) struct Policy {
     swallowed_keys: HashSet<u32>,
     swallowed_buttons: HashSet<u32>,
     pads: Option<Gamepads>,
-    pad_start: bool,
     pad_neutral: bool,
-    pad_samples: Vec<Pad>,
+    pad_samples: Vec<Sample>,
     changes: Vec<Contact>,
 }
 
@@ -176,7 +175,7 @@ impl Policy {
         if let Some(pads) = &mut self.pads {
             pads.reset();
         }
-        self.pad_start = false;
+        self.pad_neutral = false;
         self.swallowed_keys.clear();
         self.swallowed_buttons.clear();
     }
@@ -198,41 +197,52 @@ impl Policy {
         }
     }
 
-    pub fn pad_timeout_ms(&self) -> Option<i64> {
+    pub fn pad_signal(&self) -> Option<&std::os::fd::OwnedFd> {
         self.target()?;
-        Some(match &self.pads {
-            None => 0,
-            Some(devices) if !devices.connected() => 250,
-            Some(_) if self.mapped.is_some() => 4,
-            Some(_) => 12,
-        })
+        self.pads.as_ref()?.wake()
     }
 
-    pub fn update_pads(&mut self, out: &mut Vec<u8>) {
+    pub fn update_pads(&mut self, ready: bool, out: &mut Vec<u8>) {
         if self.target().is_none() {
+            if let Some(pads) = &mut self.pads {
+                pads.reset();
+            }
             return;
         }
         let dead_zone = self.mapped.as_ref().map_or(0.15, Mapper::dead_zone);
         self.pads
             .get_or_insert_with(Gamepads::new)
-            .read(dead_zone, &mut self.pad_samples);
+            .read(dead_zone, ready, &mut self.pad_samples);
         for i in 0..self.pad_samples.len() {
-            let pad = self.pad_samples[i];
-            if pad.start && !self.pad_start {
-                self.toggle(out);
+            self.pad_event(self.pad_samples[i], out);
+        }
+        self.pad_samples.clear();
+    }
+
+    fn pad_event(&mut self, sample: Sample, out: &mut Vec<u8>) {
+        match sample {
+            Sample::Start { switch } => {
+                if switch && let Some(map) = self.mapped.as_mut() {
+                    // Transfer control without dropping keyboard or mouse holds.
+                    map.pad(Pad::default());
+                    self.emit(out);
+                } else {
+                    self.toggle(out);
+                }
                 self.pad_neutral = false;
             }
-            self.pad_start = pad.start;
-            if let Some(map) = self.mapped.as_mut() {
+            Sample::State(pad) => {
+                let Some(map) = self.mapped.as_mut() else {
+                    return;
+                };
                 if !self.pad_neutral {
                     self.pad_neutral = pad.neutral(map.dead_zone());
-                    continue;
+                    return;
                 }
                 map.pad(pad);
                 self.emit(out);
             }
         }
-        self.pad_samples.clear();
     }
 
     fn resize(&mut self, id: u32, width: u32, height: u32, out: &mut Vec<u8>) {
@@ -675,9 +685,9 @@ mod tests {
             ] {
                 assert!(p.event(&frame, &mut out));
             }
-            p.update_pads(&mut out);
+            p.update_pads(false, &mut out);
             assert!(p.pads.is_none() && p.mapped.is_none());
-            assert_eq!(p.pad_timeout_ms(), None);
+            assert!(p.pad_signal().is_none());
             assert!(out.is_empty());
         }
     }
@@ -709,6 +719,33 @@ mod tests {
         assert!(p.event(&frame(6, 2, &[1, 20]), &mut out));
         assert_eq!(word(&out, 4), CONTACT_BASE);
         assert!(p.mapped.is_none() && p.target().is_none());
+    }
+
+    #[test]
+    fn switching_pads_drops_the_old_stick_and_waits_for_neutral_without_lifting_keys() {
+        let mut p = active();
+        let mut out = Vec::new();
+        let stick = Pad {
+            movement: Vec2::X,
+            ..Pad::default()
+        };
+        p.pad_neutral = true;
+        p.pad_event(Sample::State(stick), &mut out);
+        assert_eq!(word(&out, 5), CONTACT_BASE);
+        assert!(!p.key(2, 1, &mut out));
+        out.clear();
+        p.pad_event(Sample::Start { switch: true }, &mut out);
+        assert_eq!(word(&out, 4), CONTACT_BASE);
+        assert_eq!(out.len(), 20 + 8);
+        out.clear();
+        p.pad_event(Sample::State(stick), &mut out);
+        p.pad_event(Sample::State(Pad::default()), &mut out);
+        assert!(out.is_empty());
+        p.pad_event(Sample::State(stick), &mut out);
+        assert_eq!(word(&out, 5), CONTACT_BASE);
+        out.clear();
+        assert!(!p.key(2, 0, &mut out));
+        assert_eq!(word(&out, 4), CONTACT_BASE + 3);
     }
 
     #[test]
