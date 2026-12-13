@@ -205,21 +205,33 @@ impl AndroidStick {
     }
 }
 
+// Both Linux adapters receive physical evdev codes, independent of the layout.
+#[cfg(target_os = "linux")]
+fn evdev_key(key: Key) -> Option<u32> {
+    const LETTERS: [u32; 26] = [
+        30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17,
+        45, 21, 44,
+    ];
+    Some(match key {
+        Key::ArrowUp => 103,
+        Key::ArrowLeft => 105,
+        Key::ArrowDown => 108,
+        Key::ArrowRight => 106,
+        Key::Space => 57,
+        Key::Num0 => 11,
+        _ => match *key.name().as_bytes() {
+            [digit @ b'1'..=b'9'] => u32::from(digit - b'1') + 2,
+            [letter @ b'A'..=b'Z'] => LETTERS[usize::from(letter - b'A')],
+            _ => return None,
+        },
+    })
+}
+
 #[cfg(target_os = "linux")]
 impl Profile {
-    // Both Linux adapters receive physical evdev codes, independent of the layout.
     fn evdev(self) -> [u32; 4] {
-        const LETTERS: [u32; 26] = [
-            30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47,
-            17, 45, 21, 44,
-        ];
-        self.bindings.map(|key| match key {
-            Key::ArrowUp => 103,
-            Key::ArrowLeft => 105,
-            Key::ArrowDown => 108,
-            Key::ArrowRight => 106,
-            letter => LETTERS[usize::from(letter.name().as_bytes()[0] - b'A')],
-        })
+        self.bindings
+            .map(|key| evdev_key(key).expect("validated movement key"))
     }
 }
 
@@ -306,7 +318,7 @@ impl Default for Controls {
             profile,
             stick_preview: profile.stick,
             #[cfg(target_os = "linux")]
-            waydroid: waydroid::Editor::default(),
+            waydroid: waydroid::Editor::load(profile),
             notice,
             #[cfg(target_os = "linux")]
             android_stick,
@@ -335,6 +347,14 @@ impl Controls {
     fn set_keys(&mut self, keys: [Key; 4]) {
         self.capture = None;
         self.held = [false; 4];
+        #[cfg(target_os = "linux")]
+        if let Some(key) = self.waydroid.conflict(keys) {
+            self.notice = format!(
+                "{} уже назначена на действие Waydroid. Сначала измените назначение кнопки.",
+                key.name()
+            );
+            return;
+        }
         let profile = Profile {
             bindings: keys,
             ..self.profile
@@ -535,7 +555,7 @@ impl Controls {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn edit_waydroid(&mut self, ui: &mut Ui) {
-        self.waydroid.ui(ui);
+        self.waydroid.ui(ui, self.profile);
     }
 
     #[cfg(target_os = "linux")]

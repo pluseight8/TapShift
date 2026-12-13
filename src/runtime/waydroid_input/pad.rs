@@ -286,10 +286,13 @@ fn snapshot(pad: gilrs::Gamepad<'_>) -> Pad {
         direction: vec2(pad.value(Axis::RightStickX), -pad.value(Axis::RightStickY)),
         // In the generic Linux mapping ABS_Z and ABS_RZ are signed axes.
         // Database-mapped pads expose the same controls as button values.
-        primary: pressed(Button::RightTrigger2) || pad.value(Axis::RightZ) > 0.0,
-        secondary: pressed(Button::LeftTrigger2) || pad.value(Axis::LeftZ) > 0.0,
-        first: pressed(Button::South),
-        second: pressed(Button::East),
+        rt: pressed(Button::RightTrigger2) || pad.value(Axis::RightZ) > 0.0,
+        lt: pressed(Button::LeftTrigger2) || pad.value(Axis::LeftZ) > 0.0,
+        south: pressed(Button::South),
+        east: pressed(Button::East),
+        west: pressed(Button::West),
+        north: pressed(Button::North),
+        rb: pressed(Button::RightTrigger),
         start: pressed(Button::Start),
         menu: pressed(Button::LeftTrigger),
     }
@@ -333,7 +336,7 @@ mod tests {
             ..Pad::default()
         };
         let first = Pad {
-            first: true,
+            south: true,
             ..Pad::default()
         };
         selection.input(1, start, true, 0.15, &mut samples);

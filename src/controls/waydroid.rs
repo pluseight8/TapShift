@@ -1,8 +1,10 @@
 //! Manual, focused controls for Waydroid. No actions are timed or repeated.
 //! The mapper knows only surface geometry and the state of physical controls.
+mod bindings;
 use super::{DEFAULT_PROFILE, Profile, keyboard_vector, parse_profile, stick_vector};
 use crate::settings;
-use eframe::egui::{self, Ui, Vec2, vec2};
+use bindings::Bindings;
+use eframe::egui::{self, Key, Ui, Vec2, vec2};
 use std::{
     io,
     time::{Duration, Instant},
@@ -10,9 +12,8 @@ use std::{
 
 const LAYOUT: &str = "waydroid-controls";
 pub(crate) const F8: u32 = 66;
-const SPACE: u32 = 57;
+#[cfg(test)]
 const KEY_1: u32 = 2;
-const KEY_2: u32 = 3;
 const CURSOR_STEP: Duration = Duration::from_nanos(1_000_000_000 / 120);
 pub(crate) const LEFT: u32 = 0x110;
 pub(crate) const RIGHT: u32 = 0x111;
@@ -75,32 +76,40 @@ impl Layout {
 pub(super) struct Editor {
     layout: Layout,
     error: bool,
-}
-
-impl Default for Editor {
-    fn default() -> Self {
-        let saved = Layout::load();
-        Self {
-            layout: saved.unwrap_or_default(),
-            error: saved.is_none(),
-        }
-    }
+    bindings: Bindings,
+    bindings_error: bool,
 }
 
 impl Editor {
-    pub(super) fn ui(&mut self, ui: &mut Ui) {
+    pub(super) fn load(profile: Profile) -> Self {
+        let saved = Layout::load();
+        let bindings = Bindings::load(profile);
+        Self {
+            layout: saved.unwrap_or_default(),
+            error: saved.is_none(),
+            bindings: bindings.unwrap_or_default(),
+            bindings_error: bindings.is_none(),
+        }
+    }
+
+    pub(super) fn conflict(&self, keys: [Key; 4]) -> Option<Key> {
+        self.bindings.conflict(keys)
+    }
+
+    pub(super) fn ui(&mut self, ui: &mut Ui, profile: Profile) {
         ui.strong("Waydroid · ручное управление");
         ui.label("В окне игры нажмите F8 или Start. При смене окна управление отключится. Перед вводом текста выключите его той же кнопкой.");
-        ui.label("Движение — клавиши ниже или левый стик. ЛКМ — прямое касание и перетаскивание. Удерживайте ПКМ или пробел и указывайте направление мышью от центра экрана.");
-        ui.label("На геймпаде удерживайте RT или LT и задавайте направление правым стиком. Кнопки 1 и 2 соответствуют A и B. Для смены геймпада отпустите стики и нажмите Start на нужном контроллере.");
+        self.bindings.edit(ui, profile, &mut self.bindings_error);
+        ui.label(format!("Для движения используйте клавиши ниже или левый стик. Для касания и перетаскивания используйте {}. Удерживайте кнопку стика и задавайте направление мышью от центра окна или правым стиком.", self.bindings.desktop_label(4)));
+        ui.label(format!("Первый стик — {}, второй — {}. Дополнительные кнопки — {} и {}. Для смены геймпада отпустите стики и нажмите Start на нужном контроллере.", self.bindings.label(0), self.bindings.label(1), self.bindings.label(2), self.bindings.label(3)));
         ui.label("Для меню удерживайте LB (L1). Перемещайте белый указатель левым стиком. Нажмите A (×) для касания или удерживайте для перетаскивания. Отпустите кнопки и верните стик в центр, чтобы продолжить движение персонажа.");
         ui.collapsing("Положение кнопок в игре", |ui| {
             let previous = self.layout;
             let mut save = false;
-            for (i, name) in ["Движение","ПКМ / RT","Пробел / LT","1 / A","2 / B"].iter().enumerate() {
+            for i in 0..self.layout.centers.len() {
                 let margin = if i < 3 { self.layout.radius } else { 1 };
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(*name);
+                    ui.label(if i == 0 { "Движение".into() } else { self.bindings.label(i - 1) });
                     for (axis, v) in ["X", "Y"].into_iter().zip(&mut self.layout.centers[i]) {
                         let response = ui.add(egui::DragValue::new(v).prefix(axis).suffix("%")
                             .range(margin..=100-margin).speed(0.25));
@@ -133,20 +142,26 @@ impl Editor {
 pub(crate) struct Pad {
     pub movement: Vec2,
     pub direction: Vec2,
-    pub primary: bool,
-    pub secondary: bool,
-    pub first: bool,
-    pub second: bool,
+    pub rt: bool,
+    pub lt: bool,
+    pub south: bool,
+    pub east: bool,
+    pub west: bool,
+    pub north: bool,
+    pub rb: bool,
     pub start: bool,
     pub menu: bool,
 }
 
 impl Pad {
     pub fn neutral(self, dead_zone: f32) -> bool {
-        !self.primary
-            && !self.secondary
-            && !self.first
-            && !self.second
+        !self.rt
+            && !self.lt
+            && !self.south
+            && !self.east
+            && !self.west
+            && !self.north
+            && !self.rb
             && !self.start
             && !self.menu
             && self.movement.length() <= dead_zone
@@ -164,11 +179,7 @@ pub(crate) enum Contact {
 #[derive(Default)]
 pub(crate) struct Manual {
     keys: [bool; 4],
-    primary: bool,
-    secondary: bool,
-    first: bool,
-    second: bool,
-    direct: bool,
+    held: [bool; 5],
     cursor: Option<Vec2>,
     pad: Pad,
 }
@@ -176,6 +187,7 @@ pub(crate) struct Manual {
 pub(crate) struct Mapper {
     layout: Layout,
     profile: Profile,
+    bindings: Bindings,
     size: Vec2,
     input: Manual,
     // At most seven contacts. The remaining HWC slots are never allocated here.
@@ -191,13 +203,20 @@ impl Mapper {
             Err(e) if e.kind() == io::ErrorKind::NotFound => DEFAULT_PROFILE,
             _ => return None,
         };
-        Some(Self::new(profile, Layout::load()?, width, height))
+        Some(Self::new(
+            profile,
+            Layout::load()?,
+            Bindings::load(profile)?,
+            width,
+            height,
+        ))
     }
 
-    fn new(profile: Profile, layout: Layout, width: u32, height: u32) -> Self {
+    fn new(profile: Profile, layout: Layout, bindings: Bindings, width: u32, height: u32) -> Self {
         Self {
             layout,
             profile,
+            bindings,
             size: vec2(width as f32, height as f32),
             input: Manual::default(),
             positions: [None; 7],
@@ -215,13 +234,13 @@ impl Mapper {
             self.input.keys[i] = pressed;
             return true;
         }
-        match code {
-            SPACE => self.input.secondary = pressed,
-            KEY_1 => self.input.first = pressed,
-            KEY_2 => self.input.second = pressed,
-            _ => return false,
+        let handled = self
+            .bindings
+            .press(code, false, pressed, &mut self.input.held);
+        if self.input.cursor.is_none() {
+            self.bindings.leave(&mut self.input.held);
         }
-        true
+        handled
     }
 
     pub fn pad(&mut self, pad: Pad) {
@@ -269,17 +288,12 @@ impl Mapper {
     pub fn pointer(&mut self, cursor: Option<Vec2>) {
         self.input.cursor = cursor;
         if cursor.is_none() {
-            self.input.direct = false;
-            self.input.primary = false;
+            self.bindings.leave(&mut self.input.held);
         }
     }
     pub fn button(&mut self, button: u32, pressed: bool) -> bool {
-        match button {
-            LEFT => self.input.direct = pressed,
-            RIGHT => self.input.primary = pressed,
-            _ => return false,
-        }
-        true
+        self.bindings
+            .press(button, true, pressed, &mut self.input.held)
     }
 
     pub fn clear(&mut self) {
@@ -309,16 +323,18 @@ impl Mapper {
             .layout
             .centers
             .map(|[x, y]| self.size * vec2(f32::from(x), f32::from(y)) * 0.01);
-        let primary = i.primary || pad.primary;
-        let secondary = i.secondary || pad.secondary;
+        let [primary, secondary, first, second, direct] = i.held;
+        let [pad_primary, pad_secondary, pad_first, pad_second] = self.bindings.actions(pad);
         let contacts = [
             (movement != Vec2::ZERO).then_some((anchors[0], movement)),
-            primary.then_some((anchors[1], if i.primary { mouse } else { direction })),
-            secondary.then_some((anchors[2], if i.secondary { mouse } else { direction })),
-            (i.first || pad.first).then_some((anchors[3], Vec2::ZERO)),
-            (i.second || pad.second).then_some((anchors[4], Vec2::ZERO)),
-            cursor.filter(|_| i.direct).map(|p| (p, Vec2::ZERO)),
-            (i.pad.menu && i.pad.first).then_some((self.pad_pointer, Vec2::ZERO)),
+            (primary || pad_primary)
+                .then_some((anchors[1], if primary { mouse } else { direction })),
+            (secondary || pad_secondary)
+                .then_some((anchors[2], if secondary { mouse } else { direction })),
+            (first || pad_first).then_some((anchors[3], Vec2::ZERO)),
+            (second || pad_second).then_some((anchors[4], Vec2::ZERO)),
+            cursor.filter(|_| direct).map(|p| (p, Vec2::ZERO)),
+            (i.pad.menu && i.pad.south).then_some((self.pad_pointer, Vec2::ZERO)),
         ];
         let pixel = |p: Vec2| {
             let p = p.round().clamp(Vec2::ZERO, self.size - Vec2::splat(1.0));
@@ -349,7 +365,13 @@ impl Mapper {
 #[cfg(test)]
 impl Mapper {
     pub(crate) fn for_test(width: u32, height: u32) -> Self {
-        Self::new(DEFAULT_PROFILE, Layout::default(), width, height)
+        Self::new(
+            DEFAULT_PROFILE,
+            Layout::default(),
+            Bindings::default(),
+            width,
+            height,
+        )
     }
 }
 
@@ -416,7 +438,7 @@ mod tests {
         // Even a long stall consumes at most three steps of held movement.
         assert_eq!(m.menu_position().unwrap().round(), vec2(516.0, 250.0));
         assert!(changes(&mut m).is_empty());
-        pad.first = true;
+        pad.south = true;
         m.pad(pad);
         assert_eq!(changes(&mut m), [Down(6, 516, 250)]);
         m.pointer(Some(vec2(90.0, 80.0)));
@@ -444,12 +466,11 @@ mod tests {
         m.pad(Pad {
             movement: Vec2::X,
             direction: -Vec2::Y,
-            primary: true,
-            secondary: true,
-            first: true,
-            second: true,
-            start: false,
-            menu: false,
+            rt: true,
+            lt: true,
+            south: true,
+            east: true,
+            ..Pad::default()
         });
         assert_eq!(
             changes(&mut m),
@@ -476,7 +497,7 @@ mod tests {
     #[test]
     fn custom_movement_uses_physical_keys_and_stick_calibration() {
         let p = parse_profile("I J K L 25 100").unwrap();
-        let mut m = Mapper::new(p, Layout::default(), 1000, 500);
+        let mut m = Mapper::new(p, Layout::default(), Bindings::default(), 1000, 500);
         assert!(!m.key(17, true));
         let pad = Pad {
             movement: vec2(0.2, 0.0),

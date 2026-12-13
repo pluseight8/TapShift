@@ -2,7 +2,7 @@
 //! and all rendering requests travel unchanged. No pixel or keymap access.
 mod cursor;
 use super::pad::{Gamepads, Sample};
-use crate::controls::waydroid::{Contact, F8, Mapper, Pad};
+use crate::controls::waydroid::{Contact, F8, LEFT, Mapper, Pad};
 use cursor::Cursor;
 use eframe::egui::{Vec2, vec2};
 use rustix::time::{ClockId, clock_gettime};
@@ -14,6 +14,8 @@ const TOUCH_CAPABILITY: u32 = 4;
 const MAX_OBJECTS: usize = 4096;
 const MAX_EDGE: u32 = 32768;
 const CONTACT_BASE: u32 = 0x5400;
+const LEFT_SUPER: u32 = 125;
+const RIGHT_SUPER: u32 = 126;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Object {
@@ -279,9 +281,9 @@ impl Policy {
                     // A held before the compositor acknowledges the first
                     // frame must never click later without a fresh press.
                     self.block_menu_press = pad.menu
-                        && pad.first
+                        && pad.south
                         && (!menu || !self.desktop_cursor.ready || self.block_menu_press);
-                    pad.first &= !self.block_menu_press;
+                    pad.south &= !self.block_menu_press;
                     map.pad(pad);
                 }
                 self.emit(out);
@@ -500,7 +502,8 @@ impl Policy {
             }
         } else if let Some(map) = &mut self.mapped {
             if !map.key(key, pressed) {
-                return true;
+                // A release belonging to the previous mapping stays local.
+                return pressed;
             }
             self.emit(out);
         } else {
@@ -588,6 +591,12 @@ impl Policy {
                 self.lose_focus(out);
                 self.keyboard_focus = None;
             }
+            // Mutter may consume the release for its own shortcut. The
+            // private Waydroid profile cannot use the stock keyboard layout
+            // override. Never send either half of Super to Android.
+            (Object::Keyboard, 3) if matches!(word(args, 2), LEFT_SUPER | RIGHT_SUPER) => {
+                return false;
+            }
             (Object::Keyboard, 3) if self.target().is_some() => {
                 return self.key(word(args, 2), word(args, 3), out);
             }
@@ -606,21 +615,25 @@ impl Policy {
             (Object::Pointer, 3) if self.pointer_offset().is_some() && self.target().is_some() => {
                 let button = word(args, 2);
                 let pressed = word(args, 3) == 1;
-                if !pressed && !self.swallowed_buttons.remove(&button) {
+                if pressed {
+                    if self.mapped.is_none() || !(LEFT..=0x117).contains(&button) {
+                        return true;
+                    }
+                    // Even an unused native mouse button cancels Android's
+                    // active touches. Keep BTN_LEFT..BTN_TASK local while
+                    // mapping and pair each release with its original press.
+                    if !self.swallowed_buttons.insert(button) {
+                        return false;
+                    }
+                } else if !self.swallowed_buttons.remove(&button) {
                     return true;
                 }
                 if let Some(map) = &mut self.mapped
                     && map.button(button, pressed)
                 {
-                    if pressed {
-                        self.swallowed_buttons.insert(button);
-                    }
                     self.emit(out);
-                    return false;
                 }
-                if !pressed {
-                    return false;
-                }
+                return false;
             }
             (Object::RelativePointer, 0) | (Object::Pointer, 4..=10) if self.mapped_pointer() => {
                 return false;
@@ -646,7 +659,7 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::controls::waydroid::{LEFT, RIGHT};
+    use crate::controls::waydroid::RIGHT;
 
     fn frame(id: u32, op: u32, args: &[u32]) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -760,16 +773,16 @@ mod tests {
         p.pad_event(Sample::State(pad), &mut out);
         p.update_cursor(&mut out, &mut upstream);
         assert!(!upstream.is_empty() && out.is_empty());
-        pad.first = true;
+        pad.south = true;
         p.pad_event(Sample::State(pad), &mut out);
         assert!(!p.event(&frame(55, 0, &[999]), &mut out));
         assert!(!p.event(&frame(1, 1, &[55]), &mut out));
         assert!(p.desktop_cursor.ready);
         p.pad_event(Sample::State(pad), &mut out);
-        pad.first = false;
+        pad.south = false;
         p.pad_event(Sample::State(pad), &mut out);
         assert!(out.is_empty());
-        pad.first = true;
+        pad.south = true;
         p.pad_event(Sample::State(pad), &mut out);
         assert_eq!(word(&out, 5), CONTACT_BASE + 6);
         assert_eq!((word(&out, 6), word(&out, 7)), (500 * 256, 250 * 256));
@@ -895,6 +908,22 @@ mod tests {
     }
 
     #[test]
+    fn both_super_keys_stay_on_the_host_even_when_mapping_is_off() {
+        for mut p in [active(), setup("waydroid.com.android.vending")] {
+            let mut out = Vec::new();
+            for key in [LEFT_SUPER, RIGHT_SUPER] {
+                for state in [1, 2, 0] {
+                    assert!(!p.event(&frame(6, 3, &[5, 6, key, state]), &mut out));
+                    assert!(p.event(&frame(91, 3, &[5, 6, key, state]), &mut out));
+                }
+            }
+            assert!(p.event(&frame(6, 3, &[5, 6, 20, 1]), &mut out));
+            assert!(p.event(&frame(6, 3, &[5, 6, 20, 0]), &mut out));
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
     fn play_unknown_windows_and_lookalikes_keep_normal_input() {
         for id in [
             "waydroid.com.android.vending",
@@ -950,6 +979,27 @@ mod tests {
         assert!(p.event(&frame(6, 2, &[1, 20]), &mut out));
         assert_eq!(word(&out, 4), CONTACT_BASE);
         assert!(p.mapped.is_none() && p.target().is_none());
+    }
+
+    #[test]
+    fn unused_mouse_buttons_cannot_cancel_held_touches_or_leak_releases() {
+        let mut p = active();
+        let mut out = Vec::new();
+        assert!(!p.key(17, 1, &mut out));
+        out.clear();
+        for button in 0x112..=0x117 {
+            assert!(!p.event(&frame(7, 3, &[1, 2, button, 1]), &mut out));
+        }
+        assert!(out.is_empty());
+        p.disarm(&mut out);
+        assert_eq!(word(&out, 4), CONTACT_BASE);
+        out.clear();
+        for button in 0x112..=0x117 {
+            assert!(!p.event(&frame(7, 3, &[1, 2, button, 0]), &mut out));
+            assert!(p.event(&frame(7, 3, &[1, 2, button, 1]), &mut out));
+            assert!(p.event(&frame(7, 3, &[1, 2, button, 0]), &mut out));
+        }
+        assert!(out.is_empty());
     }
 
     #[test]
