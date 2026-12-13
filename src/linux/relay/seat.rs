@@ -289,11 +289,15 @@ impl Seat {
             self.stop();
             return;
         };
-        if let Some(a) = &self.active
+        if let Some(a) = &mut self.active
             && a.root == root
-            && a.area == area
             && Rc::ptr_eq(&a.channel, &channel)
         {
+            if a.area != area {
+                a.area = area;
+                a.map.resize(area);
+                self.locate_pointer();
+            }
             return;
         }
         self.stop();

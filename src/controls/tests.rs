@@ -66,6 +66,71 @@ fn anchors_and_independent_contacts() {
 }
 
 #[test]
+fn directed_keys_never_turn_into_clicks_when_the_mouse_leaves() {
+    let mut m = mapper();
+    m.press(57, true);
+    assert!(read(&mut m).is_empty());
+    m.set_mouse(Some(Point(500., 50.)));
+    assert!(read(&mut m).is_empty());
+    m.press(57, false);
+    m.press(57, true);
+    m.press(2, true);
+    assert!(matches!(
+        read(&mut m).as_slice(),
+        [Touch::Down(2, _), Touch::Drag(2, _), Touch::Down(3, _)]
+    ));
+    m.set_mouse(None);
+    assert_eq!(read(&mut m), [Touch::Up(2)]);
+    m.set_mouse(Some(Point(900., 200.)));
+    assert!(read(&mut m).is_empty());
+    m.press(2, false);
+    assert_eq!(read(&mut m), [Touch::Up(3)]);
+}
+
+#[test]
+fn same_window_resize_preserves_mode_but_never_replays_a_press() {
+    let mut m = mapper();
+    m.press(17, true);
+    assert_eq!(read(&mut m).len(), 2);
+    m.resize(Area::new(0, 0, 1000, 500).unwrap());
+    assert!(read(&mut m).is_empty());
+    m.resize(Area::new(0, 0, 1920, 1080).unwrap());
+    assert_eq!(read(&mut m), [Touch::Up(0)]);
+    assert!(m.enabled());
+    m.press(17, false);
+    assert!(read(&mut m).is_empty());
+    m.press(17, true);
+    assert_eq!(
+        read(&mut m),
+        [
+            Touch::Down(0, Point(307.2, 820.8)),
+            Touch::Drag(0, Point(307.2, 712.8))
+        ]
+    );
+    m.toggle();
+    m.resize(Area::new(0, 0, 800, 400).unwrap());
+    assert!(!m.enabled());
+    assert_eq!(read(&mut m), [Touch::Up(0)]);
+}
+
+#[test]
+fn controller_resize_requires_neutral_only_if_a_control_was_active() {
+    let mut m = mapper();
+    let mut sample = Pad::default();
+    sample.buttons[Button::A as usize] = true;
+    m.resize(Area::new(0, 0, 1920, 1080).unwrap());
+    m.pad(sample);
+    assert!(matches!(read(&mut m).as_slice(), [Touch::Down(3, _)]));
+    m.resize(Area::new(10, 30, 960, 600).unwrap());
+    assert_eq!(read(&mut m), [Touch::Up(3)]);
+    m.pad(sample);
+    assert!(read(&mut m).is_empty());
+    m.pad(Pad::default());
+    m.pad(sample);
+    assert_eq!(read(&mut m), [Touch::Down(3, Point(826., 576.))]);
+}
+
+#[test]
 fn no_repeats_and_no_actions_when_disabled() {
     let mut m = mapper();
     let mut pad = Pad {

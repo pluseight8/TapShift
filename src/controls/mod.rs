@@ -175,6 +175,23 @@ impl Mapper {
         self.wait_for_neutral = false;
     }
 
+    pub fn resize(&mut self, area: Area) {
+        if area == self.area {
+            return;
+        }
+        // Keep the user's choice of input mode on the same surface.
+        // Old touches have coordinates in the previous layout. End them
+        // once and require fresh actions before touching the new layout.
+        let enabled = self.enabled;
+        let wait = self.wait_for_neutral || !self.pad.resting(&self.settings);
+        self.clear();
+        self.enabled = enabled;
+        self.wait_for_neutral = enabled && wait;
+        self.area = area;
+        self.cursor = area.center();
+        self.mouse = None;
+    }
+
     pub fn toggle(&mut self) {
         if self.enabled {
             self.clear()
@@ -195,7 +212,7 @@ impl Mapper {
         self.mouse = point.map(|p| self.area.clip(p));
         if self.mouse.is_none() {
             for (i, key) in self.settings.actions.iter().enumerate() {
-                if *key >= MOUSE || i == 4 {
+                if *key >= MOUSE || matches!(i, 0 | 1 | 4) {
                     self.held[4 + i] = false;
                 }
             }
@@ -221,7 +238,9 @@ impl Mapper {
             .chain(&self.settings.actions)
             .position(|k| *k == code)
         {
-            self.held[idx] = down;
+            // A directed key should not turn into a centre tap when
+            // the pointer leaves the game or has not yet entered it.
+            self.held[idx] = down && (self.mouse.is_some() || !matches!(idx, 4 | 5 | 8));
             return true;
         }
         // Unmapped mouse buttons would make HWC cancel an active multitouch.

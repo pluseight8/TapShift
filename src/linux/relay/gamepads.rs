@@ -58,10 +58,10 @@ impl Range {
 
 #[derive(Default)]
 struct Sample {
-    axes: [Range; 11],
+    axes: [Range; 22], // ABS_X through ABS_HAT2Y
     digital: Pad,
-    rt: bool,
-    lt: bool,
+    dpad: [bool; 4],
+    triggers: [bool; 4],
 }
 
 impl Sample {
@@ -83,6 +83,17 @@ impl Sample {
     }
 
     fn key(&mut self, code: Key, pressed: bool) {
+        let direction = match code {
+            Key::BTN_DPAD_UP => Some(0),
+            Key::BTN_DPAD_LEFT => Some(1),
+            Key::BTN_DPAD_DOWN => Some(2),
+            Key::BTN_DPAD_RIGHT => Some(3),
+            _ => None,
+        };
+        if let Some(i) = direction {
+            self.dpad[i] = pressed;
+            return;
+        }
         let button = match code {
             Key::BTN_START => {
                 self.digital.start = pressed;
@@ -109,20 +120,59 @@ impl Sample {
     fn snapshot(&mut self) -> Pad {
         let get = |axis: Axis| self.axes[usize::from(axis.0)];
         let mut pad = self.digital;
-        pad.left = Point(get(Axis::ABS_X).stick(), get(Axis::ABS_Y).stick());
-        pad.right = Point(get(Axis::ABS_RX).stick(), get(Axis::ABS_RY).stick());
-        let trigger = |primary, other, held| {
-            let axis = get(primary);
-            if axis.max > axis.min {
-                axis.trigger(held)
+        let available = |axis| get(axis).max > get(axis).min;
+        let point = |x, y| Point(get(x).stick(), get(y).stick());
+        // Direct D-pad presses take precedence over a drifting stick.
+        // Some controllers also emit HAT0 for those same presses.
+        let [up, left, down, right] = self.dpad;
+        let hat = point(Axis::ABS_HAT0X, Axis::ABS_HAT0Y);
+        pad.left = if up || left || down || right {
+            let axis =
+                |positive, negative| f64::from(u8::from(positive)) - f64::from(u8::from(negative));
+            Point(axis(right, left), axis(down, up))
+        } else if hat != Point::default() {
+            hat
+        } else {
+            point(Axis::ABS_X, Axis::ABS_Y)
+        };
+        // Bluetooth pads can report their second stick on Z/RZ with
+        // independent BRAKE/GAS triggers. Never use an axis for both.
+        let split = !available(Axis::ABS_RX)
+            && !available(Axis::ABS_RY)
+            && available(Axis::ABS_Z)
+            && available(Axis::ABS_RZ)
+            && available(Axis::ABS_BRAKE)
+            && available(Axis::ABS_GAS);
+        pad.right = if split {
+            point(Axis::ABS_Z, Axis::ABS_RZ)
+        } else {
+            point(Axis::ABS_RX, Axis::ABS_RY)
+        };
+        let trigger = |primary, secondary, hat| {
+            if !split && available(primary) {
+                primary
+            } else if available(secondary) {
+                secondary
             } else {
-                get(other).trigger(held)
+                hat
             }
         };
-        self.lt = trigger(Axis::ABS_Z, Axis::ABS_BRAKE, self.lt);
-        self.rt = trigger(Axis::ABS_RZ, Axis::ABS_GAS, self.rt);
-        pad.buttons[Button::Rt as usize] |= self.rt;
-        pad.buttons[Button::Lt as usize] |= self.lt;
+        let triggers = [
+            trigger(Axis::ABS_Z, Axis::ABS_BRAKE, Axis::ABS_HAT2Y),
+            trigger(Axis::ABS_RZ, Axis::ABS_GAS, Axis::ABS_HAT2X),
+            Axis::ABS_HAT1Y,
+            Axis::ABS_HAT1X,
+        ];
+        for (down, axis) in self.triggers.iter_mut().zip(triggers) {
+            let range = get(axis);
+            // Signed hats centered at zero are directional pads.
+            *down = (axis.0 < Axis::ABS_HAT1X.0 || range.min >= 0) && range.trigger(*down);
+        }
+        let [lt, rt, lb, rb] = self.triggers;
+        pad.buttons[Button::Rt as usize] |= rt;
+        pad.buttons[Button::Lt as usize] |= lt;
+        pad.buttons[Button::Rb as usize] |= rb;
+        pad.menu |= lb;
         pad
     }
 }
@@ -219,8 +269,21 @@ impl Device {
         {
             return None;
         }
-        let axes = device.supported_absolute_axes()?;
-        if !axes.contains(Axis::ABS_X) || !axes.contains(Axis::ABS_Y) {
+        let directions = [
+            Key::BTN_DPAD_UP,
+            Key::BTN_DPAD_DOWN,
+            Key::BTN_DPAD_LEFT,
+            Key::BTN_DPAD_RIGHT,
+        ];
+        let has_axes = device.supported_absolute_axes().is_some_and(|axes| {
+            [
+                (Axis::ABS_X, Axis::ABS_Y),
+                (Axis::ABS_HAT0X, Axis::ABS_HAT0Y),
+            ]
+            .iter()
+            .any(|&(x, y)| axes.contains(x) && axes.contains(y))
+        });
+        if !has_axes && !directions.iter().all(|&key| keys.contains(key)) {
             return None;
         }
         let mut sample = Sample::read(&device).ok()?;
@@ -442,6 +505,57 @@ mod tests {
             ]
         );
     }
+    fn set_axis(sample: &mut Sample, axis: Axis, min: i32, max: i32, value: i32) {
+        sample.axes[usize::from(axis.0)] = Range { min, max, value };
+    }
+
+    #[test]
+    fn digital_and_hat_dpad_take_precedence_without_adding_duplicate_input() {
+        let mut sample = Sample::default();
+        set_axis(&mut sample, Axis::ABS_X, -100, 100, 60);
+        set_axis(&mut sample, Axis::ABS_HAT0X, -1, 1, -1);
+        assert_eq!(sample.snapshot().left, Point(-1., 0.));
+        sample.key(Key::BTN_DPAD_LEFT, true);
+        sample.key(Key::BTN_DPAD_UP, true);
+        assert_eq!(sample.snapshot().left, Point(-1., -1.));
+        sample.key(Key::BTN_DPAD_RIGHT, true);
+        assert_eq!(sample.snapshot().left, Point(0., -1.));
+        for key in [Key::BTN_DPAD_LEFT, Key::BTN_DPAD_RIGHT, Key::BTN_DPAD_UP] {
+            sample.key(key, false);
+        }
+        set_axis(&mut sample, Axis::ABS_HAT0X, -1, 1, 0);
+        assert!((sample.snapshot().left.0 - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn independent_bluetooth_stick_never_fires_a_trigger() {
+        let mut sample = Sample::default();
+        set_axis(&mut sample, Axis::ABS_Z, -1023, 1023, 1023);
+        set_axis(&mut sample, Axis::ABS_RZ, -1023, 1023, -1023);
+        set_axis(&mut sample, Axis::ABS_GAS, 0, 1023, 0);
+        set_axis(&mut sample, Axis::ABS_BRAKE, 0, 1023, 0);
+        let pad = sample.snapshot();
+        assert_eq!(pad.right, Point(1., -1.));
+        assert!(!pad.down(Button::Lt) && !pad.down(Button::Rt));
+        set_axis(&mut sample, Axis::ABS_GAS, 0, 1023, 1023);
+        assert!(sample.snapshot().down(Button::Rt));
+        set_axis(&mut sample, Axis::ABS_BRAKE, 0, 1023, 820);
+        assert!(sample.snapshot().down(Button::Lt));
+        assert_eq!(sample.snapshot().right, Point(1., -1.));
+    }
+
+    #[test]
+    fn unipolar_hat_triggers_are_independent_from_directional_hats() {
+        let mut sample = Sample::default();
+        set_axis(&mut sample, Axis::ABS_HAT2X, 0, 255, 255);
+        set_axis(&mut sample, Axis::ABS_HAT2Y, -1, 1, 1);
+        set_axis(&mut sample, Axis::ABS_HAT1Y, 0, 255, 200);
+        let pad = sample.snapshot();
+        assert!(pad.menu && pad.down(Button::Rt));
+        assert!(!pad.down(Button::Lt));
+        assert_eq!(pad.left, Point::default());
+    }
+
     #[test]
     fn asymmetric_axes_and_trigger_hysteresis() {
         for value in [127, 128] {
