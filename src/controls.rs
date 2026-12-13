@@ -6,6 +6,8 @@ use eframe::egui::{Event, Key, Sense, Ui, Vec2, vec2};
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs, GilrsBuilder};
 
 #[cfg(target_os = "linux")]
+pub(crate) mod gamepad_access;
+#[cfg(target_os = "linux")]
 pub(crate) mod waydroid;
 
 pub(crate) fn gamepads() -> Result<Gilrs, String> {
@@ -273,6 +275,8 @@ pub struct Controls {
     #[cfg(target_os = "linux")]
     waydroid: waydroid::Editor,
     pads: Option<Result<Gilrs, String>>,
+    #[cfg(target_os = "linux")]
+    pad_access: Option<gamepad_access::GamepadAccess>,
     pad_id: Option<GamepadId>,
     pad_armed: bool,
 }
@@ -311,6 +315,8 @@ impl Default for Controls {
             held: [false; 4],
             capture: None,
             pads: None,
+            #[cfg(target_os = "linux")]
+            pad_access: None,
             pad_id: None,
             pad_armed: false,
         }
@@ -450,6 +456,10 @@ impl Controls {
     }
 
     fn gamepad(&mut self, ui: &mut Ui, focused: bool) -> (Vec2, bool) {
+        #[cfg(target_os = "linux")]
+        let access = self
+            .pad_access
+            .get_or_insert_with(gamepad_access::GamepadAccess::new);
         let pads = self.pads.get_or_insert_with(gamepads);
         let pads = match pads {
             Ok(pads) => pads,
@@ -479,7 +489,7 @@ impl Controls {
         }
         pads.inc();
         #[cfg(target_os = "linux")]
-        if changed && reconcile_gamepads(pads) {
+        if (access.changed() || changed) && reconcile_gamepads(pads) {
             self.pad_id = None;
             self.pad_armed = false;
         }

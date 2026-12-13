@@ -1,4 +1,4 @@
-use crate::controls::{gamepads, reconcile_gamepads, waydroid::Pad};
+use crate::controls::{gamepad_access::GamepadAccess, gamepads, reconcile_gamepads, waydroid::Pad};
 use eframe::egui::vec2;
 use gilrs::{Axis, Button, EventType, Gilrs};
 use rustix::{
@@ -178,6 +178,7 @@ impl Channel {
     }
 
     fn run(&self) {
+        let mut access = GamepadAccess::new();
         let Ok(mut pads) = gamepads() else { return };
         let mut selection = Selection::default();
         let mut samples = Vec::new();
@@ -200,7 +201,7 @@ impl Channel {
             }
             previous = Some(epoch);
             samples.clear();
-            selection.read(&mut pads, zone, wait, &mut samples);
+            selection.read(&mut pads, &mut access, zone, wait, &mut samples);
             if samples.is_empty() {
                 continue;
             }
@@ -223,7 +224,14 @@ impl Channel {
 }
 
 impl Selection {
-    fn read(&mut self, pads: &mut Gilrs, dead_zone: f32, wait: bool, samples: &mut Vec<Sample>) {
+    fn read(
+        &mut self,
+        pads: &mut Gilrs,
+        access: &mut GamepadAccess,
+        dead_zone: f32,
+        wait: bool,
+        samples: &mut Vec<Sample>,
+    ) {
         // Preserve fast button press/release pairs. A noisy stick must not
         // monopolize the Wayland connection.
         let mut drained = false;
@@ -254,7 +262,7 @@ impl Selection {
             }
         }
         pads.inc();
-        if changed && reconcile_gamepads(pads) {
+        if (access.changed() || changed) && reconcile_gamepads(pads) {
             // The replacement can assign different IDs, including for two
             // identical controllers. Do not carry holds between devices.
             *self = Selection::default();
@@ -283,6 +291,7 @@ fn snapshot(pad: gilrs::Gamepad<'_>) -> Pad {
         first: pressed(Button::South),
         second: pressed(Button::East),
         start: pressed(Button::Start),
+        menu: pressed(Button::LeftTrigger),
     }
 }
 

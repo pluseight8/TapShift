@@ -1,11 +1,14 @@
 //! Small Wayland policy for a private Waydroid connection. Unknown interfaces
 //! and all rendering requests travel unchanged. No pixel or keymap access.
+mod cursor;
 use super::pad::{Gamepads, Sample};
 use crate::controls::waydroid::{Contact, F8, Mapper, Pad};
+use cursor::Cursor;
 use eframe::egui::{Vec2, vec2};
 use rustix::time::{ClockId, clock_gettime};
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::time::{Duration, Instant};
 
 const TOUCH_CAPABILITY: u32 = 4;
 const MAX_OBJECTS: usize = 4096;
@@ -14,6 +17,8 @@ const CONTACT_BASE: u32 = 0x5400;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Object {
+    Callback,
+    Presentation,
     Registry,
     Desktop,
     Subcompositor,
@@ -50,11 +55,13 @@ pub(super) struct Policy {
     keyboard_focus: Option<u32>,
     pointer_focus: Option<u32>,
     cursor: Option<Vec2>,
+    desktop_cursor: Cursor,
     mapped: Option<Mapper>,
     swallowed_keys: HashSet<u32>,
     swallowed_buttons: HashSet<u32>,
     pads: Option<Gamepads>,
     pad_neutral: bool,
+    block_menu_press: bool,
     pad_samples: Vec<Sample>,
     changes: Vec<Contact>,
 }
@@ -119,6 +126,26 @@ impl Policy {
 
     fn mapped_pointer(&self) -> bool {
         self.mapped.is_some() && self.pointer_offset().is_some()
+    }
+
+    pub fn cursor_timeout(&self) -> Option<Duration> {
+        self.mapped.as_ref()?.cursor_timeout(Instant::now())
+    }
+
+    pub fn update_cursor(&mut self, out: &mut Vec<u8>, upstream: &mut Vec<u8>) {
+        // HWC retains snapshots of old tasks. A subsequent launch can use
+        // another surface long before the first wl_surface is destroyed.
+        if let Some((surface, _, _)) = self.target() {
+            self.desktop_cursor.prepare(surface, upstream);
+        }
+        self.desktop_cursor.mouse(upstream, self.mapped_pointer());
+        if let Some(map) = self.mapped.as_mut()
+            && map.advance_cursor(Instant::now())
+        {
+            self.emit(out);
+        }
+        let position = self.mapped.as_ref().and_then(Mapper::menu_position);
+        self.desktop_cursor.draw(position, upstream);
     }
 
     fn emit(&mut self, out: &mut Vec<u8>) {
@@ -231,7 +258,10 @@ impl Policy {
                 }
                 self.pad_neutral = false;
             }
-            Sample::State(pad) => {
+            Sample::State(mut pad) => {
+                let can_steer = self
+                    .keyboard_focus
+                    .is_some_and(|s| self.desktop_cursor.can_steer(s));
                 let Some(map) = self.mapped.as_mut() else {
                     return;
                 };
@@ -239,7 +269,21 @@ impl Policy {
                     self.pad_neutral = pad.neutral(map.dead_zone());
                     return;
                 }
-                map.pad(pad);
+                let menu = map.menu_position().is_some();
+                if pad.menu && !can_steer || menu && !pad.menu {
+                    // Never retarget an A hold from a button to the cursor
+                    // or turn a menu drag into a movement on release.
+                    map.pad(Pad::default());
+                    self.pad_neutral = pad.neutral(map.dead_zone());
+                } else {
+                    // A held before the compositor acknowledges the first
+                    // frame must never click later without a fresh press.
+                    self.block_menu_press = pad.menu
+                        && pad.first
+                        && (!menu || !self.desktop_cursor.ready || self.block_menu_press);
+                    pad.first &= !self.block_menu_press;
+                    map.pad(pad);
+                }
                 self.emit(out);
             }
         }
@@ -261,6 +305,9 @@ impl Policy {
 
     fn retire(&mut self, id: u32, out: &mut Vec<u8>) {
         let obj = self.objects.remove(&id);
+        if obj == Some(Object::Registry) {
+            self.desktop_cursor.remove(id, None);
+        }
         if let Some(Object::Subsurface(child)) = obj {
             if self.pointer_focus == Some(child) {
                 self.leave_pointer(out);
@@ -268,6 +315,7 @@ impl Policy {
             self.layers.remove(&child);
         }
         if obj == Some(Object::Pointer) {
+            self.desktop_cursor.pointer_removed();
             self.leave_pointer(out);
         }
         if let Some(Object::XdgSurface(surface) | Object::Toplevel(surface)) = obj {
@@ -297,6 +345,18 @@ impl Policy {
         let id = word(frame, 0);
         let op = word(frame, 1) & 0xffff;
         let args = &frame[8..];
+        if op == 0 {
+            self.desktop_cursor.destroy(id, upstream);
+        } else if op == 6
+            && self.keyboard_focus == Some(id)
+            && self.windows.get(&id).is_some_and(|w| w.game)
+        {
+            self.desktop_cursor.prepare(id, upstream);
+        }
+        if id == 1 && op == 0 && self.desktop_cursor.needs_ids() {
+            self.insert(word(args, 0), Object::Callback)?;
+            return Ok(true);
+        }
         if id == 1 && op == 1 {
             self.insert(word(args, 0), Object::Registry)?;
             return Ok(true);
@@ -305,10 +365,26 @@ impl Policy {
             return Ok(true);
         };
         match (object, op) {
+            (Object::Presentation, 1) if self.desktop_cursor.needs_ids() => {
+                self.insert(word(args, 1), Object::Callback)?;
+            }
+            (Object::Pointer, 0)
+                if self.pointer_offset().is_some()
+                    && self.target().is_some()
+                    && args.len() == 16 =>
+            {
+                return Ok(self
+                    .desktop_cursor
+                    .set_cursor(id, args, self.mapped.is_some()));
+            }
             (Object::Registry, 0) if args.len() >= 16 => {
                 let new_id = word(args, args.len() / 4 - 1);
+                if let Some(interface) = string(args, 1) {
+                    self.desktop_cursor.bound(interface, new_id);
+                }
                 match string(args, 1) {
                     Some(b"xdg_wm_base") => self.insert(new_id, Object::Desktop)?,
+                    Some(b"wp_presentation") => self.insert(new_id, Object::Presentation)?,
                     Some(b"wl_subcompositor") => self.insert(new_id, Object::Subcompositor)?,
                     Some(b"zwp_relative_pointer_manager_v1") => {
                         self.insert(new_id, Object::RelativeManager)?
@@ -348,6 +424,9 @@ impl Policy {
             }
             (Object::Toplevel(surface), 3) => {
                 let game = string(args, 0) == Some(super::GAME_WINDOW.as_bytes());
+                if !game {
+                    self.desktop_cursor.destroy(surface, upstream);
+                }
                 if !game && self.keyboard_focus == Some(surface) {
                     self.lose_focus(out);
                 }
@@ -445,6 +524,7 @@ impl Policy {
 
     fn leave_pointer(&mut self, out: &mut Vec<u8>) {
         self.cursor(None, out);
+        self.desktop_cursor.leave();
         self.pointer_focus = None;
         self.swallowed_buttons.clear();
     }
@@ -459,16 +539,23 @@ impl Policy {
             if self.pending_sync.remove(&retired) {
                 return !self.objects.contains_key(&retired);
             }
+            let sync = self.objects.get(&retired) == Some(&Object::Callback);
             self.retire(retired, out);
-            return true;
+            return !self.desktop_cursor.deleted(retired, sync);
         }
-        if self.pending_sync.contains(&id) {
+        if self.pending_sync.contains(&id) || self.desktop_cursor.owns_event(id, op) {
             return false;
         }
         let Some(obj) = self.objects.get(&id).copied() else {
             return true;
         };
         match (obj, op) {
+            (Object::Registry, 0) if args.len() >= 16 => {
+                if let Some(interface) = string(args, 1) {
+                    self.desktop_cursor.global(id, word(args, 0), interface);
+                }
+            }
+            (Object::Registry, 1) => self.desktop_cursor.remove(id, Some(word(args, 0))),
             (Object::Seat, 0) => {
                 let caps = word(args, 0);
                 self.native_touch = caps & TOUCH_CAPABILITY != 0;
@@ -477,6 +564,7 @@ impl Policy {
                     self.keyboard_focus = None;
                 }
                 if caps & 1 == 0 {
+                    self.desktop_cursor.pointer_removed();
                     self.leave_pointer(out);
                 }
                 // Support real touch where available and provide a software
@@ -504,6 +592,7 @@ impl Policy {
                 return self.key(word(args, 2), word(args, 3), out);
             }
             (Object::Pointer, 0) if args.len() >= 16 => {
+                self.desktop_cursor.enter(id, word(args, 0));
                 self.pointer_focus = Some(word(args, 1));
                 self.cursor(Some(pointer(&args[8..])), out);
             }
@@ -624,6 +713,148 @@ mod tests {
         assert_eq!(p.target(), Some((20, 1000, 500)));
         p.mapped = Some(Mapper::for_test(1000, 500));
         p
+    }
+
+    fn cursor_session() -> Policy {
+        let mut p = active();
+        let mut out = Vec::new();
+        for (name, interface) in [
+            (30, "wp_cursor_shape_manager_v1"),
+            (31, "wp_single_pixel_buffer_manager_v1"),
+        ] {
+            let mut args = vec![name];
+            args.extend(text(interface));
+            args.push(1);
+            assert!(p.event(&frame(2, 0, &args), &mut out));
+        }
+        bind(&mut p, 12, "wl_compositor");
+        bind(&mut p, 13, "wp_viewporter");
+        bind(&mut p, 14, "wp_presentation");
+        for id in 40..=56 {
+            if id < 43 {
+                request(&mut p, 1, 0, &[id]);
+            } else {
+                request(&mut p, 14, 1, &[20, id]);
+            }
+            assert!(p.event(&frame(id, 0, &[123]), &mut out));
+            assert_eq!(p.event(&frame(1, 1, &[id]), &mut out), id == 56);
+        }
+        let mut upstream = Vec::new();
+        p.update_cursor(&mut out, &mut upstream);
+        assert!(out.is_empty() && !upstream.is_empty());
+        assert!(p.desktop_cursor.can_steer(20));
+        p.pad_neutral = true;
+        p
+    }
+
+    #[test]
+    fn menu_is_independent_of_mouse_and_never_retargets_held_buttons() {
+        let mut p = cursor_session();
+        let mut out = Vec::new();
+        let mut upstream = Vec::new();
+        p.leave_pointer(&mut out);
+        let mut pad = Pad {
+            menu: true,
+            ..Pad::default()
+        };
+        p.pad_event(Sample::State(pad), &mut out);
+        p.update_cursor(&mut out, &mut upstream);
+        assert!(!upstream.is_empty() && out.is_empty());
+        pad.first = true;
+        p.pad_event(Sample::State(pad), &mut out);
+        assert!(!p.event(&frame(55, 0, &[999]), &mut out));
+        assert!(!p.event(&frame(1, 1, &[55]), &mut out));
+        assert!(p.desktop_cursor.ready);
+        p.pad_event(Sample::State(pad), &mut out);
+        pad.first = false;
+        p.pad_event(Sample::State(pad), &mut out);
+        assert!(out.is_empty());
+        pad.first = true;
+        p.pad_event(Sample::State(pad), &mut out);
+        assert_eq!(word(&out, 5), CONTACT_BASE + 6);
+        assert_eq!((word(&out, 6), word(&out, 7)), (500 * 256, 250 * 256));
+        out.clear();
+        pad.menu = false;
+        pad.movement = Vec2::X;
+        p.pad_event(Sample::State(pad), &mut out);
+        assert_eq!(word(&out, 4), CONTACT_BASE + 6);
+        out.clear();
+        p.pad_event(Sample::State(pad), &mut out);
+        assert!(out.is_empty());
+        p.pad_event(Sample::State(Pad::default()), &mut out);
+        p.pad_event(Sample::State(pad), &mut out);
+        assert_eq!(word(&out, 5), CONTACT_BASE);
+    }
+
+    #[test]
+    fn stale_frame_cannot_arm_a_reopened_menu_or_another_window() {
+        let mut p = cursor_session();
+        let mut out = Vec::new();
+        let c = &mut p.desktop_cursor;
+        let pos = Some(vec2(300.0, 170.0));
+        c.draw(pos, &mut out);
+        c.draw(None, &mut out);
+        c.draw(pos, &mut out);
+        assert!(c.owns_event(55, 0));
+        assert!(!c.ready && c.deleted(55, false));
+        out.clear();
+        c.draw(pos, &mut out);
+        assert!(!out.is_empty() && c.owns_event(55, 0) && c.ready);
+        assert!(c.deleted(55, false));
+        out.clear();
+        c.prepare(80, &mut out);
+        assert_eq!(out.len(), 8 * 8);
+        assert!(!c.ready && !c.can_steer(20) && !c.can_steer(80));
+        for id in 47..=54 {
+            assert!(c.deleted(id, false));
+        }
+        c.prepare(80, &mut out);
+        assert!(c.can_steer(80) && !c.ready);
+    }
+
+    #[test]
+    fn no_shape_protocol_retains_only_the_current_android_mouse_surface() {
+        let mut p = active();
+        let mut upstream = Vec::new();
+        let mut out = Vec::new();
+        let hide = frame(7, 0, &[102, 0, 0, 0]);
+        assert!(p.request(&hide, &mut out, &mut upstream).unwrap());
+        request(&mut p, 7, 0, &[102, 53, 2, 1]);
+        assert!(!p.request(&hide, &mut out, &mut upstream).unwrap());
+        assert!(p.event(&frame(1, 1, &[53]), &mut out));
+        assert!(p.request(&hide, &mut out, &mut upstream).unwrap());
+        assert!(upstream.is_empty() && out.is_empty());
+    }
+
+    #[test]
+    fn native_cursor_and_marker_are_confined_to_the_mapped_window() {
+        let mut p = cursor_session();
+        let mut upstream = Vec::new();
+        let mut out = Vec::new();
+        let hide = frame(7, 0, &[102, 0, 0, 0]);
+        assert!(!p.request(&hide, &mut out, &mut upstream).unwrap());
+        assert!(
+            p.request(&frame(7, 0, &[101, 0, 0, 0]), &mut out, &mut upstream)
+                .unwrap()
+        );
+        p.pad_event(
+            Sample::State(Pad {
+                menu: true,
+                movement: Vec2::Y,
+                ..Pad::default()
+            }),
+            &mut out,
+        );
+        p.update_cursor(&mut out, &mut upstream);
+        assert!(p.cursor_timeout().is_some() && out.is_empty());
+        assert!(p.event(&frame(6, 2, &[1, 20]), &mut out));
+        upstream.clear();
+        p.update_cursor(&mut out, &mut upstream);
+        assert!(!upstream.is_empty() && p.cursor_timeout().is_none());
+        assert!(p.request(&hide, &mut out, &mut upstream).unwrap());
+        upstream.clear();
+        p.update_cursor(&mut out, &mut upstream);
+        assert!(upstream.is_empty() && out.is_empty());
     }
 
     #[test]

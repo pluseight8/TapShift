@@ -189,7 +189,8 @@ pub(super) fn relay(android: UnixStream, desktop: UnixStream) -> io::Result<()> 
             ),
         ];
         let count = if signal.is_some() { 3 } else { 2 };
-        match poll(&mut fds[..count], None) {
+        let timeout = policy.cursor_timeout().and_then(|d| d.try_into().ok());
+        match poll(&mut fds[..count], timeout.as_ref()) {
             Err(Errno::INTR) => continue,
             result => {
                 result?;
@@ -214,6 +215,8 @@ pub(super) fn relay(android: UnixStream, desktop: UnixStream) -> io::Result<()> 
             host.forward(false, &mut policy, &mut to_desktop, &mut to_android)?;
         }
         policy.update_pads(pad.contains(PollFlags::IN), &mut to_android.current);
+        policy.update_cursor(&mut to_android.current, &mut to_desktop.current);
+        to_desktop.seal(Vec::new())?;
         to_android.seal(Vec::new())?;
         to_android.flush(&android)?;
         to_desktop.flush(&desktop)?;
