@@ -72,23 +72,41 @@ pub fn status(source: &Source) -> Result<Status> {
     Ok(Status { message, running })
 }
 
-fn exclusive(runtime: &std::path::Path) -> Result<fs::File> {
-    // Never queue a second click behind a long cold boot. The lock is released
-    // by the kernel on exit and it is not inherited across exec.
-    let lock = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-        .open(runtime.join("tapshift-open.lock"))?;
-    ensure!(
-        lock.metadata()?.is_file() && lock.metadata()?.uid() == rustix::process::getuid().as_raw(),
-        "Проверьте каталог сеанса."
-    );
-    lock.try_lock()
-        .context("TapShift уже меняет состояние Android.")?;
-    Ok(lock)
+struct Lock(fs::File);
+
+impl Lock {
+    fn acquire(path: PathBuf, busy: &'static str) -> Result<Self> {
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+            .open(path)?;
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.uid() == rustix::process::getuid().as_raw(),
+            "Проверьте владельца файла блокировки TapShift."
+        );
+        file.try_lock().context(busy)?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Linux flock follows the open file description. An unrelated
+        // concurrent fork holds a copy until exec, even with O_CLOEXEC.
+        // Release ownership before closing our descriptor.
+        let _ = self.0.unlock();
+    }
+}
+
+fn exclusive(runtime: &std::path::Path) -> Result<Lock> {
+    Lock::acquire(
+        runtime.join("tapshift-open.lock"),
+        "TapShift уже меняет состояние Android.",
+    )
 }
 
 pub fn open(

@@ -1,7 +1,7 @@
 //! Per-user, side-by-side installation. Publish one desktop file only after
 //! the GUI, worker and any site-specific activator are durably in place.
 //! No root operations, runtime restart or modification of Android data.
-use super::{Source, activation::session_binary};
+use super::{Lock, Source, activation::session_binary};
 use anyhow::{Context, Result, bail, ensure};
 use rustix::{fs::OFlags, process::getuid};
 use sha2::{Digest, Sha256};
@@ -93,7 +93,7 @@ struct Menu {
     root: PathBuf,
     entry: PathBuf,
     current: Option<Vec<u8>>,
-    _lock: File,
+    _lock: Lock,
 }
 
 impl Menu {
@@ -104,15 +104,7 @@ impl Menu {
         for dir in [base, &home, &root, &apps, &root.join("history")] {
             owned_dir(dir)?;
         }
-        let lock = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-            .open(root.join("install.lock"))?;
-        ensure!(lock.metadata()?.is_file(), CHANGED);
-        lock.try_lock().context("Установка TapShift уже идёт.")?;
+        let lock = Lock::acquire(root.join("install.lock"), "Установка TapShift уже идёт.")?;
         let entry = apps.join(format!("{ID}.desktop"));
         let current = read(&entry, MAX_RECORD)?;
         Ok(Self {
@@ -395,6 +387,19 @@ mod tests {
         menu().rollback().unwrap();
         assert!(menu().current.is_none());
         assert!(menu().rollback().is_err());
+    }
+
+    #[test]
+    fn forked_descriptor_does_not_extend_a_finished_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = Menu::new(tmp.path()).unwrap();
+        let inherited = first._lock.0.try_clone().unwrap();
+        assert!(Menu::new(tmp.path()).is_err());
+        drop(first);
+        let second = Menu::new(tmp.path()).unwrap();
+        drop(inherited);
+        assert!(Menu::new(tmp.path()).is_err());
+        drop(second);
     }
 
     #[test]
