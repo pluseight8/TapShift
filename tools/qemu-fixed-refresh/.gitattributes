@@ -1,2 +1,0 @@
-# Preserve blank context lines in the upstream patches.
-*.patch whitespace=-blank-at-eol

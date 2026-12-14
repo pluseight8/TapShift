@@ -2,10 +2,19 @@ package io.github.pluseight8.tapshiftarm64;
 
 import android.app.Activity;
 import android.app.Instrumentation;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.graphics.PixelFormat;
+import android.media.Image;
+import android.media.ImageReader;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Process;
+import android.view.Surface;
 import dalvik.annotation.optimization.CriticalNative;
+import java.nio.ByteBuffer;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -22,6 +31,7 @@ public final class Arm64Probe extends Instrumentation {
     }
 
     private static native long fold(long seed, int rounds);
+    private static native int splitRevision();
     private static native long registered(long seed, int rounds);
     @CriticalNative
     private static native long critical(long seed, int rounds);
@@ -32,6 +42,16 @@ public final class Arm64Probe extends Instrumentation {
     private static native boolean glesReadback(Bundle result);
     private static native boolean rgbaReadback(Bundle result);
     private static native boolean vulkanReadback(Bundle result, boolean prefill);
+    @FunctionalInterface
+    private interface FrameCheck {
+        void verify(int frame) throws InterruptedException;
+    }
+    private static native boolean presentGles(Bundle result, Surface surface, FrameCheck check,
+                                               int frames, boolean each);
+    private static native boolean presentVulkan(Bundle result, Surface surface, FrameCheck check,
+                                                 int frames, boolean each);
+    private static native boolean frameClock(Bundle result, boolean vsync);
+    private static native boolean audioOutput(Bundle result, boolean callback);
 
     private static long reference(long seed, int rounds) {
         long state = seed;
@@ -46,6 +66,23 @@ public final class Arm64Probe extends Instrumentation {
         Bundle result = new Bundle();
         String jni = options.getString("jni", "");
         String gpu = options.getString("gpu", "");
+        String audio = options.getString("audio", "");
+        if (!audio.isEmpty()) {
+            boolean ok = false;
+            try {
+                if (!Process.is64Bit() || !jni.isEmpty() || !gpu.isEmpty()
+                        || !(audio.equals("callback") || audio.equals("write"))) {
+                    throw new IllegalArgumentException("Expected audio=write or audio=callback alone");
+                }
+                System.loadLibrary("tapshift_arm64_audio");
+                ok = audioOutput(result, audio.equals("callback"));
+            } catch (RuntimeException | LinkageError error) {
+                result.putString("audio_error", error.toString());
+            }
+            result.putString("tapshift_audio", ok ? "pass" : "fail");
+            finish(ok ? Activity.RESULT_OK : Activity.RESULT_CANCELED, result);
+            return;
+        }
         if ((jni.equals("tls") || jni.equals("loader")) && gpu.isEmpty()) {
             runWorkers(jni, result);
             return;
@@ -69,6 +106,9 @@ public final class Arm64Probe extends Instrumentation {
                 throw new IllegalStateException("Expected a 64-bit process");
             }
             System.loadLibrary("tapshift_arm64_probe");
+            if (options.containsKey("split")) {
+                verifySplit(result, Integer.parseInt(options.getString("split")));
+            }
             long start = System.nanoTime();
             long actual = fold(seed, rounds);
             long elapsed = System.nanoTime() - start;
@@ -113,6 +153,23 @@ public final class Arm64Probe extends Instrumentation {
             result.putString("error", error instanceof IllegalStateException
                     ? error.getMessage() : error.toString());
             finish(Activity.RESULT_CANCELED, result);
+        }
+    }
+
+    private void verifySplit(Bundle result, int expected) {
+        if (Build.VERSION.SDK_INT < 28) throw new IllegalStateException("Split check requires API 28");
+        Context context = getTargetContext();
+        try {
+            PackageInfo info = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            int revision = splitRevision();
+            if (info.splitNames == null || !java.util.Arrays.asList(info.splitNames).contains("config.arm64_v8a")
+                    || info.getLongVersionCode() != expected || revision != expected) {
+                throw new IllegalStateException("Expected installed base and ARM64 split revision " + expected);
+            }
+            result.putString("arm64_split", "config.arm64_v8a");
+            result.putString("native_revision", Integer.toString(revision));
+        } catch (PackageManager.NameNotFoundException missing) {
+            throw new IllegalStateException("Missing probe package", missing);
         }
     }
 
@@ -210,10 +267,95 @@ public final class Arm64Probe extends Instrumentation {
         return completed == rounds;
     }
 
+    // Called after each candidate swap. Read only the probe's own BufferQueue.
+    // Require a frame-specific colour on both sides, including the last row
+    // of an unaligned width, to catch stale frames, channel and stride errors.
+    private static void verifyFrame(ImageReader reader, int frame) throws InterruptedException {
+        long start = System.nanoTime();
+        while (System.nanoTime() - start < 2000000000L) {
+            try (Image image = reader.acquireNextImage()) {
+                if (image == null) {
+                    Thread.sleep(1);
+                    continue;
+                }
+                int w = image.getWidth();
+                int h = image.getHeight();
+                if (w != reader.getWidth() || h != reader.getHeight()
+                        || image.getFormat() != PixelFormat.RGBA_8888 || image.getPlanes().length != 1) {
+                    throw new IllegalStateException("Unexpected window buffer geometry or format");
+                }
+                Image.Plane plane = image.getPlanes()[0];
+                ByteBuffer pixels = plane.getBuffer();
+                for (int y : new int[]{0, h / 2, h - 1}) {
+                    for (int x : new int[]{0, w / 2 - 1, w / 2, w - 1}) {
+                        int p = pixels.position() + y * plane.getRowStride() + x * plane.getPixelStride();
+                        boolean left = x < w / 2;
+                        if ((pixels.get(p) & 255) != frame + 1
+                                || (pixels.get(p + 1) & 255) != (left ? 255 : 0)
+                                || (pixels.get(p + 2) & 255) != (left ? 0 : 255)
+                                || (pixels.get(p + 3) & 255) != 255) {
+                            throw new IllegalStateException("Frame " + frame + " pixel " + x + "," + y
+                                    + " returned " + (pixels.get(p) & 255) + "," + (pixels.get(p + 1) & 255)
+                                    + "," + (pixels.get(p + 2) & 255) + "," + (pixels.get(p + 3) & 255));
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        throw new IllegalStateException("Timed out waiting for frame " + frame);
+    }
+
+    private boolean present(String gpu, Bundle result) {
+        boolean gl = gpu.equals("egl_window");
+        try {
+            int frames = Integer.parseInt(options.getString("frames", "8"));
+            if (frames < 1 || frames > 240) throw new IllegalArgumentException("Expected 1..240 frames");
+            System.loadLibrary(gl ? "tapshift_arm64_gles" : "tapshift_arm64_vulkan");
+            if ("true".equals(options.getString("display"))) {
+                Intent intent = new Intent(getTargetContext(), ProbeSurface.class);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ProbeSurface panel = (ProbeSurface) startActivitySync(intent);
+                try {
+                    Surface surface = panel.awaitSurface(result);
+                    long start = System.nanoTime();
+                    // Disconnecting EGL or destroying the swapchain discards
+                    // the latest queued buffer. Check it before that happens.
+                    FrameCheck last = frame -> {
+                        result.putString("submit_elapsed_ns", Long.toString(System.nanoTime() - start));
+                        panel.checkLastFrame(frame + 1);
+                        result.putString("surface_view_last_frame", Integer.toString(frame + 1));
+                    };
+                    boolean ok = gl ? presentGles(result, surface, last, frames, false)
+                            : presentVulkan(result, surface, last, frames, false);
+                    return ok && Integer.toString(frames).equals(result.getString("surface_view_last_frame"));
+                } finally {
+                    runOnMainSync(panel::finish);
+                }
+            }
+            for (int round = 0; round < 2; ++round) {
+                try (ImageReader reader = ImageReader.newInstance(round == 0 ? 321 : 640,
+                        round == 0 ? 175 : 360, PixelFormat.RGBA_8888, 3)) {
+                    FrameCheck check = frame -> verifyFrame(reader, frame);
+                    boolean ok = gl ? presentGles(result, reader.getSurface(), check, frames, true)
+                            : presentVulkan(result, reader.getSurface(), check, frames, true);
+                    if (!ok) return false;
+                }
+                result.putString(gpu + "_frames", Integer.toString(frames * (round + 1)));
+            }
+            return true;
+        } catch (Exception | LinkageError error) {
+            result.putString(gpu + "_error", error.toString());
+            return false;
+        }
+    }
+
     private void runGraphics(String gpu, Bundle result) {
+        boolean clock = gpu.equals("vsync") || gpu.equals("frame64");
+        boolean window = gpu.equals("egl_window") || gpu.equals("vulkan_window");
         if (!gpu.equals("gles") && !gpu.equals("rgba") && !gpu.equals("vulkan")
-                && !gpu.equals("combined")) {
-            result.putString("error", "Expected gpu=gles, gpu=rgba, gpu=vulkan or gpu=combined");
+                && !gpu.equals("combined") && !window && !clock) {
+            result.putString("error", "Expected gpu=gles, rgba, vulkan, combined, egl_window, vulkan_window, frame64 or vsync");
             finish(Activity.RESULT_CANCELED, result);
             return;
         }
@@ -224,6 +366,19 @@ public final class Arm64Probe extends Instrumentation {
             result.putString("tapshift_" + gpu, "fail");
             if (gpu.equals("combined")) result.putString("combined_rounds", "0");
             passed = false;
+        } else if (clock) {
+            try {
+                if (Build.VERSION.SDK_INT < 33) throw new IllegalStateException("Frame clock test requires API 33");
+                System.loadLibrary("tapshift_arm64_clock");
+                passed = frameClock(result, gpu.equals("vsync"));
+            } catch (RuntimeException | LinkageError error) {
+                result.putString("clock_error", error.toString());
+                passed = false;
+            }
+            result.putString("tapshift_" + gpu, passed ? "pass" : "fail");
+        } else if (window) {
+            passed = present(gpu, result);
+            result.putString("tapshift_" + gpu, passed ? "pass" : "fail");
         } else if (gpu.equals("combined")) {
             passed = combinedReadback(result);
             result.putString("tapshift_combined", passed ? "pass" : "fail");

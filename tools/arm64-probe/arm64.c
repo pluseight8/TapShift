@@ -2,6 +2,16 @@
 #error "This diagnostic must be built for AArch64."
 #endif
 
+#ifdef TAPSHIFT_SPLIT_REVISION
+__attribute__((visibility("default"))) int
+Java_io_github_pluseight8_tapshiftarm64_Arm64Probe_splitRevision(void *environment, void *type)
+{
+    (void)environment;
+    (void)type;
+    return TAPSHIFT_SPLIT_REVISION;
+}
+#endif
+
 // JNI has two opaque pointer arguments followed by a Java long and int.
 // The library is freestanding, so it needs no NDK runtime or JNI headers.
 __attribute__((visibility("default"))) long long

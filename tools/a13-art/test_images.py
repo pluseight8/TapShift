@@ -65,9 +65,13 @@ class TouchPanelTest(unittest.TestCase):
         (self.root / 'overlay/vendor').mkdir(parents=True)
         (self.root / 'notice').mkdir()
         stage = SCRIPT.split('stage_direct_touch() {', 1)[1].split('\n}', 1)[0]
-        subprocess.run(['/usr/bin/bash', '-eu', '-c',
-                        'stage() {\n' + stage + '\n}\ndesktop_uid=1000; stage "$1"',
-                        'test', str(self.root)], check=True)
+        detectors = SCRIPT[SCRIPT.index('direct_panel() {'):SCRIPT.index('stage_direct_touch() {')]
+        run = ['/usr/bin/bash', '-eu', '-c', detectors +
+               'stage() {\n' + stage + '\n}\ndesktop_uid=1000; stage "$1" "$2"',
+               'test', str(self.root)]
+        self.assertNotEqual(subprocess.run(run + ['../wayland-0']).returncode, 0)
+        self.assertFalse((self.root / 'notice/verify.sh').exists())
+        subprocess.run(run + ['tapshift-input-0bc1234def'], check=True)
         relative = 'vendor/etc/permissions/tapshift-touch.xml'
         target = self.root / 'overlay' / relative
         self.assertEqual([e.attrib for e in ElementTree.parse(target).getroot()], [
@@ -81,7 +85,21 @@ class TouchPanelTest(unittest.TestCase):
                        input=manifest.replace('/var/lib/waydroid/rootfs/', ''),
                        text=True, cwd=self.root / 'overlay', check=True)
         hook = (self.root / 'notice/verify.sh').read_text()
-        self.assertIn(' /run/user/1000/wayland-0 run/xdg/wayland-0 ', hook)
+        subprocess.run(['/usr/bin/bash', '-n'], input=hook, text=True, check=True)
+        self.assertIn('direct_panel || exit 1\ntouch_seat || exit 1', hook)
+        self.assertIn(' /run/user/1000/tapshift-input-0bc1234def/w run/xdg/wayland-0 ', hook)
+        # Match the complete Waydroid mount line. A second relay, a direct
+        # compositor socket or another UID must all fail before Android init.
+        config = self.root / 'config_session'
+        verify = hook[hook.index('grep -Fxq "lxc.mount.entry'):].replace(
+            '/var/lib/waydroid/lxc/waydroid/config_session', str(config))
+        for source, expected in [('1000/tapshift-input-0bc1234def/w', 0),
+                                 ('1001/tapshift-input-0bc1234def/w', 1),
+                                 ('1000/tapshift-input-0bc1234dee/w', 1),
+                                 ('1000/wayland-0', 1)]:
+            config.write_text('lxc.mount.entry = /run/user/' + source +
+                              ' run/xdg/wayland-0 none rbind,create=file 0 0\n')
+            self.assertEqual(subprocess.run(['bash', '-c', verify]).returncode, expected)
 
 
 class EntryPointTest(unittest.TestCase):
@@ -135,10 +153,10 @@ printf '%s' "$launch_id"
             self.assertEqual(line, sha256(target.read_bytes()).hexdigest() +
                              '  /var/lib/waydroid/rootfs/' + relative)
 
-    def test_absent_pair_remains_optional(self):
+    def test_installation_without_the_required_pair_is_refused(self):
         self.source.rename(self.root / 'saved')
         result = self.stage()
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, '')
         self.assertFalse(self.manifest.exists())
 

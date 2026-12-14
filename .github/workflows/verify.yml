@@ -3,8 +3,7 @@ name: Verify and package
 on:
   pull_request:
   push:
-    branches: [main]
-    tags: ['v*']
+    branches: [main, codex/tapshift-rewrite]
   workflow_dispatch:
 
 permissions:
@@ -36,129 +35,85 @@ jobs:
           PATH="$RUNNER_TEMP:$PATH" bash tools/render-notices.sh > "$RUNNER_TEMP/THIRD-PARTY.txt"
           diff -u packaging/THIRD-PARTY.txt "$RUNNER_TEMP/THIRD-PARTY.txt"
 
+
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    env:
+      CARGO_BUILD_JOBS: "2"
+      PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install build dependencies
+      - name: Install native build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends appstream libdrm-dev libwayland-dev libudev-dev libvulkan-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config unzip zip zstd
-      - name: Build and verify the two permission-free Waydroid entry points
-        run: tools/waydroid-launch/build.sh "$RUNNER_TEMP/waydroid-launch"
-      - name: Test Android buffer allocation with standard and extended VirtIO layouts
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev libudev-dev pkg-config desktop-file-utils zip
+      - name: Check both Rust feature sets
         run: |
-          recipe="$PWD/tools/guesthouse-android"
-          src=$(mktemp -d)
-          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
-            https://codeload.github.com/LineageOS/android_external_minigbm-upstream/tar.gz/0111c9e1033106dc85899eea1076e4579200d75b \
-            -o "$src/minigbm.tar.gz"
-          echo "a0abb581aad85447b83d440505ccfaf6f408a86d9df8ce09a8aadb9bc70eca27  $src/minigbm.tar.gz" | sha256sum --check
-          tar -xzf "$src/minigbm.tar.gz" --strip-components=1 -C "$src"
-          git -C "$src" apply "$recipe/minigbm-virtio-layout.patch" "$recipe/minigbm-map-errors.patch" "$recipe/minigbm-r8-transfer-level.patch"
-          "$recipe/test-minigbm-layout.sh" "$src"
-      - run: cargo fmt --all --check
-      - run: cargo clippy --release --locked --all-targets -- -D warnings
-      - run: cargo test --release --locked
-      - run: cargo build --release --locked
-      - name: Prepare the official USB bundle in a fresh profile
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --no-default-features --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets
+          cargo test --no-default-features --locked --all-targets
+      - name: Check the Android components without starting a device
         run: |
-          export XDG_DATA_HOME="$RUNNER_TEMP/tapshift-usb-smoke"
-          target/release/tapshift phone prepare
-          "$XDG_DATA_HOME/TapShift/phone/scrcpy-linux-x86_64-v5.0.1/scrcpy" --version
-      - name: Test Android measurement tools
-        env:
-          PYTHONDONTWRITEBYTECODE: '1'
-        run: cc -fsyntax-only -Wall -Wextra -Werror tools/android-probe/vk_probe.c &&
-          python3 -m unittest discover -s tools -p 'test_measure_android.py' -v &&
-          python3 tools/a13-vulkan/test_stage.py -v &&
+          find tools packaging/linux -name '*.sh' -print0 | xargs -0 -n1 bash -n
           python3 tools/a13-art/test_images.py -v
-      - name: Build both AppImages and check the packaged executable
+          python3 tools/a13-vulkan/test_stage.py -v
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+          bash tools/arm64-probe/build.sh "$RUNNER_TEMP/arm64-probe.apk" --no-extract
+      - name: Build and verify the desktop package and its rollback
         run: |
-          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
-          export TAPSHIFT_GUESTHOUSE_SCREEN_BUNDLE="$RUNNER_TEMP/tapshift-guesthouse-screen"
-          export TAPSHIFT_QEMU_RENDERER_BUNDLE="$RUNNER_TEMP/tapshift-qemu-120"
-          bash tools/guesthouse-screen/build.sh "$TAPSHIFT_GUESTHOUSE_SCREEN_BUNDLE"
-          bash tools/qemu-fixed-refresh/build-release.sh "$TAPSHIFT_QEMU_RENDERER_BUNDLE"
-          packaging/linux/build-appimage.sh target/release/tapshift dist
-          packaging/linux/build-appimage.sh target/release/tapshift dist "$TAPSHIFT_QEMU_RENDERER_BUNDLE"
-          dist/TapShift-x86_64.AppImage --appimage-extract-and-run --version
-          dist/TapShift-x86_64-120Hz.AppImage --appimage-extract-and-run --version
-          python3 packaging/linux/check-adb-worker.py dist/TapShift-x86_64{,-120Hz}.AppImage
+          packaging/linux/build.sh dist --with-waydroid
+          packaging/linux/check.sh dist/TapShift-Linux-x86_64.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TapShift-Linux-x86_64
-          path: |
-            dist/TapShift-x86_64.AppImage
-            dist/TapShift-x86_64.AppImage.zsync
-            dist/TapShift-Guesthouse-screen-source.tar.zst
-            dist/TapShift-x86_64-120Hz.AppImage
-            dist/TapShift-x86_64-120Hz.AppImage.zsync
-            dist/TapShift-QEMU-120Hz-source.tar.zst
+          path: dist/TapShift-Linux-x86_64.tar.gz
           compression-level: 0
           if-no-files-found: error
 
   windows:
     runs-on: windows-2025
-    timeout-minutes: 18
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: cargo clippy --release --locked --all-targets --all-features -- -D warnings
-      - run: cargo test --release --locked
-      - run: cargo build --release --locked
-      - name: Prepare the official USB bundle in a fresh profile
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-targets
+      - name: Verify the publisher of Chrome on the Windows runner without opening it
         shell: pwsh
         run: |
-          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'tapshift-usb-smoke'
-          & target/release/tapshift.exe phone prepare
+          $env:TAPSHIFT_AUTHENTICODE_TEST = Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'
+          if (-not (Test-Path -LiteralPath $env:TAPSHIFT_AUTHENTICODE_TEST -PathType Leaf)) {
+            throw 'The Windows runner is missing the signed test image'
+          }
+          cargo test --locked windows_pc::publisher::tests::verify_google_signature_on_the_runner -- --ignored --exact
+      - run: cargo build --locked --no-default-features --release
+      - name: Query Windows without opening Google Play or a dialog
+        shell: pwsh
+        run: |
+          & ./target/release/tapshift.exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & (Join-Path $env:LOCALAPPDATA 'TapShift/phone/scrcpy-win64-v5.0.1/scrcpy.exe') --version
-      - run: cargo build --release --locked --features windows-gui
-      - name: Build and verify Windows Setup
+          & ./target/release/tapshift.exe status
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - run: cargo build --locked --release
+      - name: Package native Windows build
         shell: pwsh
         run: |
-          packaging/windows/build-installer.ps1
-          packaging/windows/test-installer.ps1
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item target/release/tapshift.exe dist/TapShift.exe
+          Copy-Item README.md,LICENSE,packaging/THIRD-PARTY.txt -Destination dist
+          $files = Get-ChildItem dist -File
+          $files | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Set-Content dist/SHA256SUMS -Encoding ascii
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TapShift-Windows-x64
-          path: dist/TapShift-x64-Setup.exe
-          compression-level: 0
+          path: dist/
           if-no-files-found: error
-
-  draft-release:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [rustsec, linux, windows]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 8
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: TapShift-*
-          path: dist
-          merge-multiple: true
-      - name: Prepare release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
-          test "$TAG" = "v$version"
-          (
-            cd dist
-            sha256sum TapShift-x86_64.AppImage TapShift-x86_64.AppImage.zsync \
-              TapShift-x86_64-120Hz.AppImage TapShift-x86_64-120Hz.AppImage.zsync \
-              TapShift-QEMU-120Hz-source.tar.zst \
-              TapShift-Guesthouse-screen-source.tar.zst TapShift-x64-Setup.exe > SHA256SUMS
-          )
-          gh release create "$TAG" --verify-tag --draft --prerelease --generate-notes --title "TapShift $TAG" dist/*

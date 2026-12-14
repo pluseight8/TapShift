@@ -65,7 +65,7 @@ python3 tools/a13-vulkan/build.py \
 
 ## Подготовка всех прокси для Waydroid 13
 
-`stage.py` воспроизводит комплект из [офлайн-испытания Waydroid GAPPS](../../docs/arm64-runtime.md#google-play). Нужны Python 3.11+, GNU `readelf`, результат `build.py` и локальный ZIP [Teto A13 v1.0.0](https://github.com/YuryenUcahh/teto-waydroid-a13/releases/tag/v1.0.0) с SHA-256 `8a70cd0129ab9a6fedc3c53088ae031e9e3db0797df41e99990463080b085030`. Запустите из корня репозитория и укажите новый каталог в `STAGE`.
+`stage.py` воспроизводит комплект из [офлайн-испытания Waydroid GAPPS](../a13-art/README.md#границы-проверки). Нужны Python 3.11+, GNU `readelf`, результат `build.py` и локальный ZIP [Teto A13 v1.0.0](https://github.com/YuryenUcahh/teto-waydroid-a13/releases/tag/v1.0.0) с SHA-256 `8a70cd0129ab9a6fedc3c53088ae031e9e3db0797df41e99990463080b085030`. Запустите из корня репозитория и укажите новый каталог в `STAGE`.
 
 ```bash
 python3 -B tools/a13-vulkan/stage.py \
