@@ -62,10 +62,11 @@ jobs:
           find tools packaging/linux -name '*.sh' -print0 | xargs -0 -n1 bash -n
           python3 tools/a13-art/test_images.py -v
           python3 tools/a13-vulkan/test_stage.py -v
-          tools/waydroid-launch/build.sh "$RUNNER_TEMP/waydroid-launch"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+          bash tools/arm64-probe/build.sh "$RUNNER_TEMP/arm64-probe.apk" --no-extract
       - name: Build and verify the desktop package and its rollback
         run: |
-          packaging/linux/build.sh dist
+          packaging/linux/build.sh dist --with-waydroid
           packaging/linux/check.sh dist/TapShift-Linux-x86_64.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

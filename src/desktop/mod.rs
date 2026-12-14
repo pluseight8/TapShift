@@ -96,6 +96,7 @@ fn page(section: Destination, open: &gtk::Button) -> gtk::Box {
 #[derive(Clone, Copy)]
 enum Job {
     Inspect,
+    CheckGame,
     Open(Destination),
     Install,
     Rollback,
@@ -104,14 +105,16 @@ enum Job {
 
 enum Message {
     Progress(&'static str),
-    Result(Result<&'static str>, bool),
+    Result(Result<&'static str>, bool, Option<bool>),
 }
 
 struct Controls {
     source: linux::Source,
     busy: Cell<bool>,
+    returning_from_store: Cell<bool>,
     buttons: [gtk::Button; 2],
     store_link: gtk::Button,
+    game_link: gtk::Button,
     refresh: gtk::Button,
     manage: gtk::Button,
     stop: gtk::Button,
@@ -127,6 +130,7 @@ impl Controls {
             button.set_sensitive(!busy);
         }
         self.store_link.set_sensitive(!busy);
+        self.game_link.set_sensitive(!busy);
         self.manage.set_sensitive(!busy);
         self.refresh.set_sensitive(!busy);
         self.stop.set_sensitive(!busy);
@@ -135,12 +139,14 @@ impl Controls {
         self.indicator.set_visible(!busy);
     }
 
-    fn result(&self, outcome: Result<&'static str>) {
+    fn result(&self, outcome: Result<&'static str>, game: Option<bool>) {
         self.working(false);
+        self.game_link.set_visible(game == Some(true));
         self.store_link.set_visible(
-            outcome
-                .as_ref()
-                .is_err_and(|e| e.is::<linux::GameMissing>()),
+            game == Some(false)
+                || outcome
+                    .as_ref()
+                    .is_err_and(|e| e.is::<linux::GameMissing>()),
         );
         self.indicator.remove_css_class("warning");
         match outcome {
@@ -159,6 +165,64 @@ impl Controls {
     }
 
     fn submit(self: &Rc<Self>, request: Job) {
+        if matches!(request, Job::Open(_)) && linux::install::can_prepare(&self.source) {
+            self.offer_setup(request);
+            return;
+        }
+        self.start(request, linux::Start::OfferControls);
+    }
+
+    fn offer_setup(self: &Rc<Self>, request: Job) {
+        let Some(window) = self.detail.root().and_downcast::<adw::ApplicationWindow>() else {
+            return;
+        };
+        let dialog = adw::AlertDialog::new(
+            Some("Подключить Waydroid к TapShift?"),
+            Some(
+                "TapShift проверит установленные образы Android и создаст отдельный профиль с ARM64. Система запросит права администратора.\n\nШтатная служба Waydroid будет зарезервирована для TapShift на всём компьютере до снятия привязки. Данные прежнего профиля сохранятся. Для магазина нужен установленный образ с Google Play.",
+            ),
+        );
+        dialog.add_response("cancel", "Отмена");
+        dialog.add_response("setup", "Подключить");
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        let weak = Rc::downgrade(self);
+        dialog.connect_response(Some("setup"), move |_, _| {
+            if let Some(gui) = weak.upgrade() {
+                gui.start(request, linux::Start::SetUp);
+            }
+        });
+        dialog.present(Some(&window));
+    }
+
+    fn offer_restart(self: &Rc<Self>, request: Job, previous: linux::Previous) {
+        let Some(window) = self.detail.root().and_downcast::<adw::ApplicationWindow>() else {
+            return;
+        };
+        let dialog = adw::AlertDialog::new(
+            Some("Подключить управление TapShift?"),
+            Some(
+                "В текущем сеансе Android нет связи со службой ввода. Перезапуск подключит клавиатуру, мышь и геймпад. Если в Google Play идёт загрузка, дождитесь её окончания или продолжите без перезапуска.",
+            ),
+        );
+        dialog.add_response("cancel", "Отмена");
+        dialog.add_response("keep", "Продолжить без перезапуска");
+        dialog.add_response("restart", "Перезапустить Android");
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        let weak = Rc::downgrade(self);
+        dialog.connect_response(None, move |_, reply| {
+            let Some(gui) = weak.upgrade() else { return };
+            match reply {
+                "keep" => gui.start(request, linux::Start::Keep),
+                "restart" => gui.start(request, linux::Start::Restart(previous.clone())),
+                _ => (),
+            }
+        });
+        dialog.present(Some(&window));
+    }
+
+    fn start(self: &Rc<Self>, request: Job, choice: linux::Start) {
         if self.busy.get() {
             return;
         }
@@ -174,13 +238,19 @@ impl Controls {
         let launch = thread::Builder::new()
             .name("android".into())
             .spawn(move || {
+                let mut game = None;
                 let (result, running) = match request {
-                    Job::Inspect => match linux::status(&source) {
-                        Ok(state) => (Ok(state.message), state.running),
-                        Err(error) => (Err(error), false),
-                    },
+                    Job::Inspect | Job::CheckGame => {
+                        match linux::inspect(&source, matches!(request, Job::CheckGame)) {
+                            Ok((state, found)) => {
+                                game = found;
+                                (Ok(state.message), state.running)
+                            }
+                            Err(error) => (Err(error), false),
+                        }
+                    }
                     Job::Open(destination) => {
-                        let outcome = linux::open(&source, destination, |message| {
+                        let outcome = linux::open(&source, destination, choice, |message| {
                             let _ = sender.send(Message::Progress(message));
                         });
                         let running =
@@ -202,10 +272,10 @@ impl Controls {
                         (outcome, running)
                     }
                 };
-                let _ = sender.send(Message::Result(result, running));
+                let _ = sender.send(Message::Result(result, running, game));
             });
         if let Err(e) = launch {
-            self.result(Err(e.into()));
+            self.result(Err(e.into()), None);
             return;
         }
         let weak = Rc::downgrade(self);
@@ -216,17 +286,29 @@ impl Controls {
             loop {
                 match receiver.try_recv() {
                     Ok(Message::Progress(text)) => gui.detail.set_label(text),
-                    Ok(Message::Result(result, running)) => {
+                    Ok(Message::Result(result, running, game)) => {
                         if result.is_ok() && matches!(request, Job::Install | Job::Rollback) {
                             gui.manage.set_visible(false);
                         }
+                        if let Job::Open(target) = request {
+                            gui.returning_from_store
+                                .set(result.is_ok() && target == Destination::Play);
+                        }
+                        if !running || game == Some(true) {
+                            gui.returning_from_store.set(false);
+                        }
                         gui.stop.set_visible(running);
-                        gui.result(result);
+                        if let Err(error) = &result
+                            && let Some(previous) = error.downcast_ref::<linux::Previous>()
+                        {
+                            gui.offer_restart(request, previous.clone());
+                        }
+                        gui.result(result, game);
                         return glib::ControlFlow::Break;
                     }
                     Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        gui.result(Err(anyhow::anyhow!("Проверка Android прервана.")));
+                        gui.result(Err(anyhow::anyhow!("Проверка Android прервана.")), None);
                         return glib::ControlFlow::Break;
                     }
                 }
@@ -297,14 +379,20 @@ fn build(app: &adw::Application, source: linux::Source) {
     bar.set_title_widget(Some(&tabs));
     let play = button("Открыть Google Play", "go-next-symbolic");
     let game = button("Запустить игру", "media-playback-start-symbolic");
-    stack.add_titled(&page(Destination::Play, &play), Some("play"), "Google Play");
+    let play_page = page(Destination::Play, &play);
     let game_page = page(Destination::Game, &game);
-    let store_link = gtk::Button::with_label("Проверить в Google Play");
-    store_link.add_css_class("flat");
-    store_link.set_halign(Align::Center);
-    store_link.set_margin_top(6);
-    store_link.set_visible(false);
-    game_page.append(&store_link);
+    let link = |page: &gtk::Box, label: &str| {
+        let button = gtk::Button::with_label(label);
+        button.add_css_class("flat");
+        button.set_halign(Align::Center);
+        button.set_margin_top(6);
+        button.set_visible(false);
+        page.append(&button);
+        button
+    };
+    let store_link = link(&game_page, "Проверить в Google Play");
+    let game_link = link(&play_page, "Запустить Brawl Stars");
+    stack.add_titled(&play_page, Some("play"), "Google Play");
     stack.add_titled(&game_page, Some("game"), "Brawl Stars");
     let content = gtk::Box::new(Orientation::Vertical, 0);
     stack.set_margin_top(20);
@@ -355,8 +443,10 @@ fn build(app: &adw::Application, source: linux::Source) {
     let panel = Rc::new(Controls {
         source,
         busy: Cell::new(false),
+        returning_from_store: Cell::new(false),
         buttons: [play, game],
         store_link,
+        game_link,
         spinner,
         indicator,
         detail,
@@ -398,20 +488,34 @@ fn build(app: &adw::Application, source: linux::Source) {
             }
         });
     }
-    let weak = Rc::downgrade(&panel);
-    let tabs = stack.downgrade();
-    panel.store_link.connect_clicked(move |_| {
-        if let Some(tabs) = tabs.upgrade() {
-            tabs.set_visible_child_name("play");
-        }
-        if let Some(panel) = weak.upgrade() {
-            panel.submit(Job::Open(Destination::Play));
-        }
-    });
+    for (link, name, target) in [
+        (&panel.store_link, "play", Destination::Play),
+        (&panel.game_link, "game", Destination::Game),
+    ] {
+        let weak = Rc::downgrade(&panel);
+        let tabs = stack.downgrade();
+        link.connect_clicked(move |_| {
+            if let Some(tabs) = tabs.upgrade() {
+                tabs.set_visible_child_name(name);
+            }
+            if let Some(panel) = weak.upgrade() {
+                panel.submit(Job::Open(target));
+            }
+        });
+    }
     let weak = Rc::downgrade(&panel);
     panel.refresh.connect_clicked(move |_| {
         if let Some(panel) = weak.upgrade() {
-            panel.submit(Job::Inspect);
+            panel.submit(Job::CheckGame);
+        }
+    });
+    let weak = Rc::downgrade(&panel);
+    window.connect_is_active_notify(move |window| {
+        if window.is_active()
+            && let Some(panel) = weak.upgrade()
+            && panel.returning_from_store.get()
+        {
+            panel.submit(Job::CheckGame);
         }
     });
     let weak = Rc::downgrade(&panel);

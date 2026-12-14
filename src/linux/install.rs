@@ -1,6 +1,7 @@
 //! Per-user, side-by-side installation. Publish one desktop file only after
 //! the GUI, worker and any site-specific activator are durably in place.
-//! No root operations, runtime restart or modification of Android data.
+//! Menu updates never start Android. The opt-in local build also carries
+//! a sealed input for an independent first-time administrator operation.
 use super::{Lock, Source, activation::session_binary};
 use anyhow::{Context, Result, bail, ensure};
 use rustix::{fs::OFlags, process::getuid};
@@ -9,9 +10,10 @@ use std::{
     collections::BTreeMap,
     env,
     fs::{self, File, OpenOptions},
-    io::{ErrorKind, Read, Write},
+    io::{ErrorKind, Read, Seek, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
 };
 use tempfile::NamedTempFile;
 
@@ -19,6 +21,8 @@ const ID: &str = "io.github.pluseight8.TapShift";
 const CHANGED: &str = "Ярлык или файлы установки были изменены. Переключение отменено.";
 const APP: &str = "tapshift";
 const WORKER: Option<&str> = option_env!("TAPSHIFT_SESSION_SHA256");
+const LOCAL: Option<&str> = option_env!("TAPSHIFT_LOCAL_SHA256");
+const KIT_ERROR: &str = "Локальный комплект Android не прошёл проверку. Распакуйте сборку целиком.";
 const MAX_RECORD: u64 = 64 * 1024;
 
 fn hash(bytes: &[u8]) -> String {
@@ -27,6 +31,67 @@ fn hash(bytes: &[u8]) -> String {
 
 fn digest(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn local_archive(dir: &Path, pin: &str) -> Result<(String, Vec<u8>)> {
+    ensure!(digest(pin), KIT_ERROR);
+    let name = format!("Android-{}.tar.gz", &pin[..16]);
+    let bytes = read(&dir.join(&name), 32 << 20)?.context(KIT_ERROR)?;
+    ensure!(!bytes.is_empty() && hash(&bytes) == pin, KIT_ERROR);
+    Ok((name, bytes))
+}
+
+pub fn can_prepare(source: &Source) -> bool {
+    LOCAL.is_some() && WORKER.is_some() && source.unconfigured()
+}
+
+/// This operation requires a dedicated, initialized Waydroid host. The
+/// private package has no Google software, account state or system image.
+pub(super) fn prepare(source: &Source) -> Result<()> {
+    ensure!(
+        can_prepare(source),
+        "Профиль Android уже существует. Подготовка отменена."
+    );
+    let pin = LOCAL.context(KIT_ERROR)?;
+    let exe = env::current_exe()?;
+    session_binary(exe.clone(), WORKER)?;
+    let (_, bytes) = local_archive(exe.parent().context(KIT_ERROR)?, pin)?;
+    let mut archive = tempfile::tempfile()?;
+    archive.write_all(&bytes)?;
+    drop(bytes);
+    archive.rewind()?;
+    let result = Command::new("/usr/bin/pkexec")
+        .args([
+            "--disable-internal-agent",
+            "/usr/bin/bash",
+            "--noprofile",
+            "--norc",
+            "-c",
+            include_str!("../../packaging/linux/initialise.sh"),
+            "TapShift",
+            pin,
+            &getuid().as_raw().to_string(),
+        ])
+        .stdin(Stdio::from(archive))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .current_dir("/")
+        .status()
+        .context("Не удалось вызвать системную авторизацию.")?;
+    match result.code() {
+        Some(0) => Ok(()),
+        Some(11) => bail!("Нужна система с Waydroid 1.6.3 и SELinux Enforcing."),
+        Some(12) => bail!("Уже существует профиль TapShift. Его данные сохранены."),
+        Some(13) => bail!(KIT_ERROR),
+        Some(14) => bail!("Проверьте совместимость установленных образов Waydroid со слоем ARM64."),
+        Some(15) => bail!("Waydroid занят. Завершите текущий сеанс и повторите подготовку."),
+        Some(17) => {
+            bail!("Не удалось возобновить штатную службу Waydroid. Проверьте её состояние.")
+        }
+        Some(126) => bail!("Подготовка Android отменена."),
+        Some(127) => bail!("Система не подтвердила права администратора."),
+        _ => bail!("Не удалось подготовить профиль. Проверьте состояние Waydroid."),
+    }
 }
 
 fn data() -> Result<PathBuf> {
@@ -323,6 +388,10 @@ impl Bundle {
             "THIRD-PARTY.txt".into(),
             include_bytes!("../../packaging/THIRD-PARTY.txt").to_vec(),
         );
+        if let Some(pin) = LOCAL {
+            let (name, bytes) = local_archive(dir, pin)?;
+            bundle.files.insert(name, bytes);
+        }
         bundle.helper(source, dir)?;
         // An update from an archive keeps the existing verified activator.
         // Never fall back to another Android data directory on upgrade.
@@ -357,6 +426,29 @@ pub fn portable() -> bool {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn optional_profile_is_pinned_before_install_or_system_authorization() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = b"checked components";
+        let pin = hash(content);
+        let name = format!("Android-{}.tar.gz", &pin[..16]);
+        let archive = dir.path().join(&name);
+        assert!(local_archive(dir.path(), "other").is_err());
+        assert!(local_archive(dir.path(), &pin).is_err());
+        fs::write(&archive, content).unwrap();
+        assert_eq!(
+            local_archive(dir.path(), &pin).unwrap(),
+            (name, content.to_vec())
+        );
+        fs::write(&archive, b"different contents").unwrap();
+        assert!(local_archive(dir.path(), &pin).is_err());
+        let other = dir.path().join("other");
+        fs::write(&other, content).unwrap();
+        fs::remove_file(&archive).unwrap();
+        symlink(other, archive).unwrap();
+        assert!(local_archive(dir.path(), &pin).is_err());
+    }
 
     fn package(bytes: &[u8]) -> Bundle {
         let mut b = Bundle::default();

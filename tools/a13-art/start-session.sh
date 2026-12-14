@@ -1,6 +1,6 @@
 #!/usr/bin/bash
-# Administrator entry point for a dedicated Waydroid host. The desktop app
-# never elevates privileges, installs a service or stops the stock container.
+# Administrator entry point for an already provisioned Waydroid host.
+# Normal launches never install units or stop the stock container.
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin
 umask 077
@@ -309,20 +309,14 @@ fi
 if [[ -n $drm_device ]]; then
     sed -i "/^\[waydroid\]$/a drm_device = $drm_device" "$profile/work/waydroid.cfg"
 fi
-# On GNOME the first launch otherwise boots all of Android twice to change
-# HWC mode. Provide the default on every freshly staged system, including
-# resumes. Android loads saved settings and TapShift checks the live value.
-desktop=${XDG_CURRENT_DESKTOP:-}
-if [[ -z $desktop ]]; then
-    display=$(loginctl show-user "$desktop_uid" -p Display --value 2>/dev/null || true)
-    if [[ $display =~ ^[a-zA-Z0-9]+$ ]]; then
-        desktop=$(loginctl show-session "$display" -p Desktop --value 2>/dev/null || true)
-    fi
-fi
-case ":${desktop,,}:" in
-    *:gnome:*|*:gnome-classic:*)
-        echo 'persist.waydroid.use_subsurface = false' >>"$profile/work/waydroid.cfg" ;;
-esac
+# A socket-activated service has no desktop environment and even a GNOME
+# Wayland session may have an empty logind Desktop property. Use a single
+# composited window by default in this private profile on every desktop.
+# Existing Android /data properties take precedence. Never edit them here.
+cat >>"$profile/work/waydroid.cfg" <<'WINDOW'
+persist.waydroid.multi_windows = false
+persist.waydroid.use_subsurface = false
+WINDOW
 if [[ $# == 1 ]]; then
     data=$profile/user
     install -d -o "$desktop_uid" -m 0700 "$data"

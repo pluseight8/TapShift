@@ -88,13 +88,21 @@ def ready_apps(platform, entry, container, session_pid):
 
 def dispatch(container, session_pid, entry):
     require_launcher()
-    if not re.fullmatch(r"io\.tapshift\.(play|game)\.c[0-9a-f]{64}", entry):
+    if entry != "query" and not re.fullmatch(r"io\.tapshift\.(play|game)\.c[0-9a-f]{64}", entry):
         finish("invalid")
     check_session(container, session_pid)
     platform = IPlatform.get_service(SimpleNamespace(config="/var/lib/waydroid/waydroid.cfg"))
     if not platform:
         finish("binder")
     read = platform.getprop
+    if entry == "query":
+        # A one-shot lookup when returning from Play. Never start, wake,
+        # enumerate packages, change immersive mode or open an activity.
+        if read("sys.boot_completed", "") != "1":
+            finish("booting")
+        found = available(platform, GAME)
+        check_session(container, session_pid)
+        finish("found" if found else "absent")
     until = time.monotonic() + 55
     while read("sys.boot_completed", "") != "1":
         require_launcher()

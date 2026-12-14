@@ -44,9 +44,27 @@ impl std::fmt::Display for Status {
 }
 
 pub fn status(source: &Source) -> Result<Status> {
+    inspect(source, false).map(|(state, _)| state)
+}
+
+/// Check a single launchable package only after returning from the store
+/// or requesting a refresh. Presence is not verification of the publisher.
+pub fn inspect(source: &Source, check_game: bool) -> Result<(Status, Option<bool>)> {
+    #[cfg(feature = "desktop")]
+    if install::can_prepare(source) {
+        return Ok((
+            Status {
+                message: "При первом запуске TapShift предложит подключить установленный Waydroid.",
+                running: false,
+            },
+            None,
+        ));
+    }
     let profile = source.profile()?;
+    let mut game = None;
     let (message, running) = if profile.active {
-        let (state, display) = Service::connect()?.inspect(&profile.identity)?;
+        let service = Service::connect()?;
+        let (state, display) = service.inspect(&profile.identity)?;
         match state {
             State::Idle => ("Профиль подключён. Сеанс Android остановлен.", false),
             State::Booting => ("Android меняет состояние.", false),
@@ -61,7 +79,21 @@ pub fn status(source: &Source) -> Result<Status> {
             State::Ready { frozen: true, .. } => {
                 ("Android приостановлен. Можно продолжить сеанс.", true)
             }
-            State::Ready { frozen: false, .. } => ("Android работает.", true),
+            State::Ready { frozen: false, pid } => {
+                if check_game {
+                    game = activation::presence(&service, &profile.identity, pid);
+                }
+                let message = match game {
+                    Some(true) => {
+                        "Android нашёл Brawl Stars. Подпись и источник установки проверю при запуске."
+                    }
+                    Some(false) => {
+                        "Android не нашёл Brawl Stars. Доступность игры можно проверить в Google Play."
+                    }
+                    None => "Android работает.",
+                };
+                (message, true)
+            }
         }
     } else {
         (
@@ -69,7 +101,7 @@ pub fn status(source: &Source) -> Result<Status> {
             false,
         )
     };
-    Ok(Status { message, running })
+    Ok((Status { message, running }, game))
 }
 
 struct Lock(fs::File);
@@ -109,16 +141,110 @@ fn exclusive(runtime: &std::path::Path) -> Result<Lock> {
     )
 }
 
+#[cfg(feature = "desktop")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Previous {
+    profile: registration::Identity,
+    owner: String,
+    pid: u32,
+}
+
+#[cfg(feature = "desktop")]
+impl std::fmt::Display for Previous {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Для подключения управления нужен перезапуск Android.")
+    }
+}
+
+#[cfg(feature = "desktop")]
+impl std::error::Error for Previous {}
+
+pub enum Start {
+    Keep,
+    #[cfg(feature = "desktop")]
+    SetUp,
+    #[cfg(feature = "desktop")]
+    OfferControls,
+    #[cfg(feature = "desktop")]
+    Restart(Previous),
+}
+
+#[cfg(feature = "desktop")]
+fn prepare_start(
+    source: &Source,
+    profile: Profile,
+    choice: Start,
+    update: &impl Fn(&'static str),
+) -> Result<Profile> {
+    const CHANGED: &str = "Сеанс Android сменился. Повторите запуск.";
+    if matches!(choice, Start::Keep) {
+        return Ok(profile);
+    }
+    if let Start::Restart(previous) = &choice {
+        ensure!(
+            previous.profile == profile.identity
+                && profile.active
+                && profile.panel != Panel::Direct,
+            CHANGED
+        );
+    }
+    if !profile.active || profile.panel == Panel::Direct {
+        return Ok(profile);
+    }
+    let service = Service::connect()?;
+    let (state, display) = service.inspect(&profile.identity)?;
+    if let Start::Restart(previous) = &choice {
+        ensure!(
+            service.name == previous.owner
+                && matches!(state, State::Ready { pid, .. } if pid == previous.pid),
+            CHANGED
+        );
+    }
+    let State::Ready { pid, .. } = state else {
+        return Ok(profile);
+    };
+    if relay::foreground::online(display.as_deref(), pid) {
+        return Ok(profile);
+    }
+    if !source.can_reopen(&profile.identity)? {
+        ensure!(!matches!(choice, Start::Restart(_)), CHANGED);
+        return Ok(profile);
+    }
+    let Start::Restart(expected) = choice else {
+        return Err(Previous {
+            profile: profile.identity,
+            owner: service.name,
+            pid,
+        }
+        .into());
+    };
+    // No locks are held while the user decides. Revalidate the exact
+    // container and session under the same lock as the subsequent start.
+    update("Перезапускаю Android с управлением TapShift…");
+    stop_session(&profile, &service, Some(pid))?;
+    let next = source.profile()?;
+    ensure!(next.identity == expected.profile, CHANGED);
+    Ok(next)
+}
+
 pub fn open(
     source: &Source,
     destination: Destination,
+    #[cfg_attr(not(feature = "desktop"), allow(unused_variables))] choice: Start,
     update: impl Fn(&'static str),
 ) -> Result<&'static str> {
     let (runtime, screen) = display()?;
     let _guard = exclusive(&runtime)?;
 
+    #[cfg(feature = "desktop")]
+    if matches!(choice, Start::SetUp) {
+        update("Подключаю Waydroid и проверяю файлы Android…");
+        install::prepare(source)?;
+    }
     update("Проверяю профиль Android…");
     let profile = source.profile()?;
+    #[cfg(feature = "desktop")]
+    let profile = prepare_start(source, profile, choice, &update)?;
     if !profile.active {
         update("Подготавливаю ARM64 и графику…")
     }
@@ -182,8 +308,16 @@ pub fn stop(source: &Source) -> Result<&'static str> {
     if service.state(&profile.identity)? == State::Idle {
         return Ok("Сеанс Android уже остановлен.");
     }
+    stop_session(&profile, &service, None)
+}
+
+fn stop_session(
+    profile: &Profile,
+    service: &Service,
+    expected: Option<u32>,
+) -> Result<&'static str> {
     let temporary = service.temporary_active();
-    service.stop(&profile.identity)?;
+    service.stop(&profile.identity, expected)?;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(30) {
         thread::sleep(Duration::from_millis(200));

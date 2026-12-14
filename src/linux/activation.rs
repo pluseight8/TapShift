@@ -195,14 +195,15 @@ pub(super) fn begin(identity: &Identity, runtime: &Path, screen: &str) -> Result
     Ok(())
 }
 
-pub(super) fn dispatch(
+fn call_platform(
     service: &Service,
     identity: &Identity,
     pid: u32,
-    destination: Destination,
-) -> Result<()> {
+    destination: Option<Destination>,
+) -> Result<String> {
     identity.check()?;
-    let answer = receipt(
+    let entry = destination.map_or_else(|| "query".into(), |target| identity.entry(target));
+    receipt(
         Command::new("/usr/bin/python3")
             // Hold the write end until the dispatch finishes. If the
             // launcher exits while booting, the receiver observes EOF.
@@ -210,11 +211,29 @@ pub(super) fn dispatch(
             .args(["-I", "-B", "-c", include_str!("dispatch.py")])
             .arg(&service.name)
             .arg(pid.to_string())
-            .arg(identity.entry(destination))
+            .arg(entry)
             .env("XDG_DATA_HOME", &identity.home),
-        85,
-    )?;
-    interpret(&answer)
+        if destination.is_some() { 85 } else { 3 },
+    )
+}
+
+pub(super) fn dispatch(
+    service: &Service,
+    identity: &Identity,
+    pid: u32,
+    destination: Destination,
+) -> Result<()> {
+    interpret(&call_platform(service, identity, pid, Some(destination))?)
+}
+
+pub(super) fn presence(service: &Service, identity: &Identity, pid: u32) -> Option<bool> {
+    let receipt = call_platform(service, identity, pid, None).ok()?;
+    identity.check().ok()?;
+    match receipt.as_str() {
+        "found\n" => Some(true),
+        "absent\n" => Some(false),
+        _ => None,
+    }
 }
 
 #[derive(Debug)]

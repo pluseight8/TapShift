@@ -71,6 +71,31 @@ struct Temporary {
 }
 
 impl Source {
+    #[cfg(feature = "desktop")]
+    pub(super) fn unconfigured(&self) -> bool {
+        self.0.is_none()
+            && !getuid().is_root()
+            && [BASE, SELECTOR, ACTIVE, CONNECTION]
+                .iter()
+                .all(|path| matches!(stat(Path::new(path)), Ok(None)))
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(super) fn can_reopen(&self, identity: &Identity) -> Result<bool> {
+        if let Some(selected) = selection(Path::new(SELECTOR))? {
+            return Ok(selected == identity.home
+                && stat(Path::new(CONNECTION))?.is_some_and(|s| {
+                    s.file_type().is_socket()
+                        && s.uid() == getuid().as_raw()
+                        && s.mode() & 0o777 == 0o600
+                }));
+        }
+        Ok(self
+            .0
+            .as_ref()
+            .is_some_and(|local| local.identity == *identity && local.script().is_ok()))
+    }
+
     pub fn temporary(session: &str, signing_key: &str, digest: &str) -> Result<Self> {
         let home = Path::new(BASE).join(session).join("user");
         ensure!(

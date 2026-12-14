@@ -198,14 +198,17 @@ impl Service {
         }
     }
 
-    pub fn stop(&self, identity: &Identity) -> Result<()> {
+    pub fn stop(&self, identity: &Identity, expected: Option<u32>) -> Result<()> {
         let State::Ready { pid, .. } = self.state(identity)? else {
             bail!("Нет работающего сеанса TapShift.");
         };
         let (owner,) = dbus(&self.desktop, "GetNameOwner", SESSION)?
             .get::<(String,)>()
             .context(CHANGED)?;
-        ensure!(pid_of(&self.desktop, &owner)? == pid, CHANGED);
+        ensure!(
+            expected.is_none_or(|value| value == pid) && pid_of(&self.desktop, &owner)? == pid,
+            CHANGED
+        );
         identity.check()?;
         request(
             &self.desktop,

@@ -76,7 +76,9 @@ fn main() -> Result<()> {
             };
             println!(
                 "{}",
-                linux::open(&source, target, |status| eprintln!("{status}"))?
+                linux::open(&source, target, linux::Start::Keep, |status| eprintln!(
+                    "{status}"
+                ))?
             );
         }
         #[cfg(target_os = "linux")]

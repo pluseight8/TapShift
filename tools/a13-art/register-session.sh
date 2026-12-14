@@ -8,18 +8,19 @@ die() { echo "TapShift: $*" >&2; exit 1; }
 [[ $EUID == 0 ]] || die 'administrator required'
 base=/var/lib/tapshift-a13
 deploy=
+refresh=false
 launchers=
 if [[ ${1:-} == --launchers ]]; then
-    [[ $# -ge 4 && $3 =~ ^[0-9a-f]{64}$ && ( $4 == --install || $4 == --update ) ]] ||
-        die 'usage: register-session.sh --launchers DIRECTORY MANIFEST_SHA256 --install|--update ...'
+    [[ $# -ge 4 && $3 =~ ^[0-9a-f]{64}$ && ( $4 == --install || $4 == --update || $4 == --refresh ) ]] ||
+        die 'usage: register-session.sh --launchers DIRECTORY MANIFEST_SHA256 --install|--update|--refresh ...'
     launchers=$(realpath -e -- "$2")
     launcher_digest=$3
     shift 3
 fi
 case ${1:-} in
     --install|--update)
-        # Explicit administrator operation. The UI and the socket handler
-        # never invoke this path. No code from the Android layer is run.
+        # First-time installation requires explicit system authorization.
+        # Socket activation never runs the installer or an Android binary.
         [[ ($1 == --install && $# == 4) || ($1 == --update && $# == 5) ]] ||
             die 'usage: register-session.sh --install UID BINARY LAYER | --update UID BINARY LAYER session.XXXXXXXX'
         [[ $1 == --update || -n $launchers ]] || die 'use --launchers DIRECTORY MANIFEST_SHA256 before --install'
@@ -36,6 +37,20 @@ case ${1:-} in
         fi
         ;;
 esac
+if [[ ${1:-} == --refresh || ${1:-} == --restore ]]; then
+    [[ $# == 3 ]] || die 'usage: --refresh UID BINARY | --restore UID release.XXXXXXXX'
+    refresh=true
+    deploy=$1
+    if [[ $deploy == --refresh ]]; then
+        binary=$(realpath -e -- "$3")
+        helper=$(dirname -- "$(realpath -e -- "$0")")/start-session.sh
+        [[ -f $binary && -x $binary && -f $helper ]] || die 'incomplete installation source'
+    else
+        [[ $3 =~ ^release\.[a-zA-Z0-9]{8}$ ]] || die 'invalid release name'
+        backup=$base/$3
+    fi
+    set -- "$2"
+fi
 cd /
 selected=/etc/tapshift-waydroid-a13
 units=/etc/systemd/system
@@ -51,23 +66,31 @@ condition() {
 }
 [[ $(systemctl show tapshift-waydroid-a13.service -p ActiveState --value) == inactive ]] ||
     die 'stop the private Android session before changing the binding'
-if [[ $# == 1 && $1 == --remove ]]; then
+check_binding() {
     [[ -L $selected && $(readlink "$selected") =~ ^/var/lib/tapshift-a13/session\.[a-zA-Z0-9]{8}/user$ ]] ||
         die 'no managed binding'
+    local unit
     for unit in "$socket" "$handler"; do
         [[ ! -L $units/$unit ]] && cmp -s "$base/$unit" "$units/$unit" || die 'unexpected service definition'
     done
     [[ ! -L $dropin ]] && condition | cmp -s - "$dropin" || die 'unexpected service condition'
+}
+quiesce() {
     # Close the listener before checking for an in-flight connection. A
-    # refused removal must leave an existing listener usable for retries.
+    # refused operation must leave an existing listener usable for retries.
+    local pending
+    systemctl stop "$socket"
+    pending=$(systemctl list-units --plain --no-legend --state=activating,active 'tapshift-waydroid-a13-start@*.service')
+    [[ -z $pending ]] || die 'wait for activation to finish'
+    [[ $(systemctl show tapshift-waydroid-a13.service -p ActiveState --value) == inactive ]] ||
+        die 'stop the private Android session before changing the binding'
+}
+if [[ $# == 1 && $1 == --remove ]]; then
+    check_binding
     if systemctl is-active --quiet "$socket"; then
         trap 'systemctl start "$socket"' EXIT
     fi
-    systemctl stop "$socket"
-    pending=$(systemctl list-units --plain --no-legend --state=activating,active 'tapshift-waydroid-a13-start@*.service')
-    [[ -z $pending ]] || die 'wait for activation to finish before removal'
-    [[ $(systemctl show tapshift-waydroid-a13.service -p ActiveState --value) == inactive ]] ||
-        die 'stop the private Android session before removal'
+    quiesce
     systemctl disable "$socket"
     trap - EXIT
     for unit in "$socket" "$handler"; do
@@ -94,19 +117,37 @@ if [[ $deploy != --install ]]; then
     [[ -x $base/bin/tapshift && -f $base/bin/start-session.sh && -d $base/layer ]] ||
         die 'incomplete installation'
 fi
-for path in "$selected" "$units/$socket" "$units/$handler" "$base/$socket" "$base/$handler" "$dropin" \
-    "$units/sockets.target.wants/$socket" /run/tapshift-waydroid-a13.sock; do
-    [[ ! -e $path && ! -L $path ]] || die "refusing to replace $path"
-done
+if $refresh; then
+    check_binding
+    systemctl is-active --quiet "$socket" || die 'Android activation is not enabled'
+    session=$(basename "$(dirname "$(readlink "$selected")")")
+    grep -Fxq "ExecStart=/usr/bin/bash $base/bin/start-session.sh $uid $session" "$base/$handler" &&
+        grep -Fxq "SocketUser=$uid" "$base/$socket" || die 'unexpected owner or profile'
+    set -- "$uid" "$session"
+else
+    for path in "$selected" "$units/$socket" "$units/$handler" "$base/$socket" "$base/$handler" "$dropin" \
+        "$units/sockets.target.wants/$socket" /run/tapshift-waydroid-a13.sock; do
+        [[ ! -e $path && ! -L $path ]] || die "refusing to replace $path"
+    done
+fi
 [[ ! -L ${dropin%/*} ]] || die 'unexpected service directory'
 created=()
 fresh=
 enabling=false
+resume=false
 staging=
 declare -A candidate=()
+fingerprint() (
+    cd "$1"
+    for path in bin bin/launchers bin/tapshift bin/start-session.sh bin/launchers/{actions,TapShiftPlay.apk,TapShiftGame.apk}; do
+        [[ ! -L $path && $(stat -c %u "$path") == 0 ]] &&
+            (( (8#$(stat -c %a "$path") & 0022) == 0 )) || exit 1
+    done
+    sha256sum bin/tapshift bin/start-session.sh bin/launchers/{actions,TapShiftPlay.apk,TapShiftGame.apk}
+)
 swap_component() {
     local part=$1
-    if [[ $deploy == --update ]]; then
+    if $refresh || [[ $deploy == --update ]]; then
         mv -T --no-copy --exchange "$staging/$part" "$base/$part"
     elif [[ ${2:-} == undo ]]; then
         mv -T --no-copy "$base/$part" "$staging/$part"
@@ -141,6 +182,7 @@ rollback() {
     done
     if [[ -n $staging ]]; then rm -rf --one-file-system -- "$staging"; fi
     if [[ $deploy == --install ]]; then rmdir "$base" 2>/dev/null || true; fi
+    if $resume; then systemctl start "$socket" || exit 1; fi
     exit "$status"
 }
 trap rollback EXIT
@@ -153,6 +195,16 @@ if [[ $# == 2 ]]; then
 fi
 if [[ -n $deploy ]]; then
     staging=$(mktemp -d "$base/release.XXXXXXXX")
+    if [[ $deploy == --restore ]]; then
+        [[ -d $backup && ! -L $backup && $(stat -c %u:%a "$backup") == 0:700 &&
+            -f $backup/previous.sha256 && ! -L $backup/previous.sha256 ]] ||
+            die 'expected a managed system component backup'
+        fingerprint "$backup" | cmp -s - "$backup/previous.sha256" || die 'saved components have changed'
+        binary=$backup/bin/tapshift
+        helper=$backup/bin/start-session.sh
+        launchers=$backup/bin/launchers
+        launcher_digest=$(sha256sum <"$launchers/actions" | cut -d' ' -f1)
+    fi
     install -Dm755 "$binary" "$staging/bin/tapshift"
     install -m755 "$helper" "$staging/bin/start-session.sh"
     if [[ -n $launchers ]]; then
@@ -165,22 +217,33 @@ if [[ -n $deploy ]]; then
         done
         printf '%s  %s\n' "$launcher_digest" "$staging/bin/launchers/actions" |
             sha256sum --strict --quiet -c -
-    elif [[ $deploy == --update && -d $base/bin/launchers ]]; then
+    elif [[ ( $deploy == --update || $deploy == --refresh ) && -d $base/bin/launchers ]]; then
         # A graphics update alone must not silently disable the Android checks.
         cp -a -- "$base/bin/launchers" "$staging/bin/launchers"
     else
         die 'provide the TapShift entry points with --launchers'
     fi
-    # Use Rust's checked descriptor-relative copy. Preserve the manifest
-    # and notices. No third-party APK, device data or system images enter the release.
-    images=$(/usr/bin/bash "$staging/bin/start-session.sh" --images)
-    systemd-run --quiet --scope -p MemoryHigh=256M -p MemorySwapMax=0 -- \
-        "$staging/bin/tapshift" pc arm64 prepare-waydroid "$images" "$layer" "$staging/work" >/dev/null
-    mv -T "$staging/work/notice" "$staging/layer"
-    mv -T "$staging/work/overlay/system" "$staging/layer/system"
-    unlink "$staging/work/waydroid.cfg"
-    rmdir "$staging/work/overlay/vendor" "$staging/work/overlay" "$staging/work"
-    for part in bin layer; do
+    parts=(bin)
+    if $refresh; then
+        # A registered profile never changes layer or data directories here.
+        # Exchange one whole bin directory, including both Android launchers.
+        fingerprint "$base" >"$staging/previous.sha256"
+        fingerprint "$staging" >/dev/null
+        resume=true
+        quiesce
+    else
+        # Preserve the manifest and notices. No third-party APK, device data
+        # or system images enter the release.
+        images=$(/usr/bin/bash "$staging/bin/start-session.sh" --images)
+        systemd-run --quiet --scope -p MemoryHigh=256M -p MemorySwapMax=0 -- \
+            "$staging/bin/tapshift" pc arm64 prepare-waydroid "$images" "$layer" "$staging/work" >/dev/null
+        mv -T "$staging/work/notice" "$staging/layer"
+        mv -T "$staging/work/overlay/system" "$staging/layer/system"
+        unlink "$staging/work/waydroid.cfg"
+        rmdir "$staging/work/overlay/vendor" "$staging/work/overlay" "$staging/work"
+        parts+=(layer)
+    fi
+    for part in "${parts[@]}"; do
         candidate[$part]=$(stat -c %d:%i "$staging/$part")
         swap_component "$part"
     done
@@ -190,6 +253,14 @@ fi
 systemd-run --quiet --collect --wait --pipe -p MemoryHigh=256M -p MemorySwapMax=0 \
     -p NoNewPrivileges=yes -p Wants=dev-binderfs.mount -p After=dev-binderfs.mount \
     -- /usr/bin/bash "$base/bin/start-session.sh" "$uid" --check </dev/null 2>&1 | cat >&2
+if $refresh; then
+    # Once the listener opens a new activation could race any exchange.
+    # The validated release is committed at this point.
+    trap - EXIT
+    printf 'Previous components saved in %s\n' "$staging"
+    systemctl start "$socket"
+    exit 0
+fi
 if [[ $# == 1 ]]; then
     profile=$(mktemp -d "$base/session.XXXXXXXX")
     fresh=$profile
